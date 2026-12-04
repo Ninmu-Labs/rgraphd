@@ -1,0 +1,242 @@
+//! In-process Git reading via `gix` (zero `git` subprocesses).
+//!
+//! Reads HEAD trees and blobs directly from `.git/objects`, and computes
+//! worktree deltas in milliseconds using the git index + file mtime/size stat.
+
+use crate::parse::git_blob_hash;
+use crate::types::{BlobHash, Lang, is_ignored_path};
+use anyhow::{Context, Result};
+use gix::bstr::ByteSlice;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+use walkdir::WalkDir;
+
+#[derive(Debug, Clone)]
+pub struct BaseFileEntry {
+    pub rel_path: String,
+    pub blob_hash: BlobHash,
+    pub lang: Lang,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorktreeDelta {
+    pub head_commit: BlobHash,
+    /// Files added or modified relative to base (with their current blob hash + optional disk bytes if dirty).
+    pub changed: HashMap<String, (BlobHash, Option<Vec<u8>>)>,
+    /// Files present in base but absent in this worktree.
+    pub deleted: Vec<String>,
+}
+
+/// Open a git repository or linked worktree via `gix`.
+pub fn open_repo(path: &Path) -> Result<gix::Repository> {
+    gix::discover(path).with_context(|| format!("failed to open git repo at {}", path.display()))
+}
+
+/// Resolve any path (primary checkout or linked worktree) to its primary repo root.
+pub fn primary_repo_root(path: &Path) -> Result<PathBuf> {
+    let repo = open_repo(path)?;
+    let common = repo.common_dir();
+    let root = if common.file_name().is_some_and(|n| n == ".git") {
+        common.parent().unwrap_or(common).to_path_buf()
+    } else {
+        repo.work_dir().unwrap_or(path).to_path_buf()
+    };
+    Ok(fs::canonicalize(&root).unwrap_or(root))
+}
+
+/// Read the 20-byte HEAD commit OID, or zeroed bytes for non-git / unborn repos.
+pub fn head_commit_oid(repo: &gix::Repository) -> Result<BlobHash> {
+    let id = repo.head_id().context("HEAD has no commit")?;
+    Ok(oid_to_bytes(id.detach()))
+}
+
+fn oid_to_bytes(id: gix::ObjectId) -> BlobHash {
+    let mut out = [0u8; 20];
+    let slice = id.as_bytes();
+    let n = slice.len().min(20);
+    out[..n].copy_from_slice(&slice[..n]);
+    out
+}
+
+/// List all supported source files at HEAD directly from the git tree (no disk reads!).
+/// Falls back to a filtered filesystem walk if the directory is not a git repo.
+pub fn list_base_files(repo_root: &Path) -> Result<(BlobHash, Vec<BaseFileEntry>)> {
+    if let Ok(repo) = gix::open(repo_root)
+        && let Ok(head_id) = repo.head_id()
+    {
+        let commit_oid = oid_to_bytes(head_id.detach());
+        let commit = head_id.object()?.into_commit();
+        let tree = commit.tree()?;
+        let mut files = Vec::new();
+        walk_gix_tree(&repo, &tree, "", &mut files)?;
+        return Ok((commit_oid, files));
+    }
+
+    // Fallback for non-git or unborn repos: walk working tree.
+    let mut files = Vec::new();
+    for entry in WalkDir::new(repo_root)
+        .into_iter()
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            !crate::types::IGNORED_DIRS.contains(&name.as_ref())
+        })
+        .flatten()
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(repo_root) else {
+            continue;
+        };
+        let Some(lang) = Lang::from_path(rel) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if is_ignored_path(&rel_str) {
+            continue;
+        }
+        if let Ok(bytes) = fs::read(entry.path()) {
+            files.push(BaseFileEntry {
+                rel_path: rel_str,
+                blob_hash: git_blob_hash(&bytes),
+                lang,
+            });
+        }
+    }
+    Ok(([0u8; 20], files))
+}
+
+fn walk_gix_tree(
+    repo: &gix::Repository,
+    tree: &gix::Tree<'_>,
+    prefix: &str,
+    out: &mut Vec<BaseFileEntry>,
+) -> Result<()> {
+    for entry in tree.iter() {
+        let entry = entry?;
+        let name = entry.filename().to_str_lossy();
+        if crate::types::IGNORED_DIRS.contains(&name.as_ref()) {
+            continue;
+        }
+        let rel = if prefix.is_empty() {
+            name.into_owned()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let mode = entry.mode();
+        if mode.is_tree() {
+            let sub = repo.find_object(entry.oid())?.into_tree();
+            walk_gix_tree(repo, &sub, &rel, out)?;
+        } else if mode.is_blob()
+            && let Some(lang) = Lang::from_path(Path::new(&rel))
+        {
+            out.push(BaseFileEntry {
+                rel_path: rel,
+                blob_hash: oid_to_bytes(entry.oid().to_owned()),
+                lang,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Read blob bytes from an already-open `gix::Repository` (avoids re-parsing pack indices per file).
+pub fn read_blob_from_open_repo(repo: &gix::Repository, hash: BlobHash) -> Option<Vec<u8>> {
+    let oid = gix::ObjectId::Sha1(hash);
+    let obj = repo.find_object(oid).ok()?;
+    Some(obj.data.clone())
+}
+
+/// Read blob bytes directly from `.git/objects` (opens repo once; prefer `read_blob_from_open_repo` in loops).
+pub fn read_blob_from_git(repo_root: &Path, hash: BlobHash) -> Option<Vec<u8>> {
+    let repo = gix::open(repo_root).ok()?;
+    read_blob_from_open_repo(&repo, hash)
+}
+
+/// Compute the delta between a worktree (its HEAD + dirty working files) and a base file map.
+///
+/// Zero `git` subprocesses: compares HEAD tree OIDs in-memory, then stats index entries
+/// to detect dirty working-tree files in milliseconds.
+pub fn worktree_delta(
+    worktree_root: &Path,
+    base_files: &HashMap<String, BlobHash>,
+) -> Result<WorktreeDelta> {
+    let repo = gix::open(worktree_root)
+        .with_context(|| format!("failed to open worktree at {}", worktree_root.display()))?;
+    let head_id = repo.head_id().context("worktree HEAD has no commit")?;
+    let head_commit = oid_to_bytes(head_id.detach());
+    let tree = head_id.object()?.into_commit().tree()?;
+
+    let mut head_entries = Vec::new();
+    walk_gix_tree(&repo, &tree, "", &mut head_entries)?;
+
+    let mut head_map: HashMap<String, BlobHash> = HashMap::with_capacity(head_entries.len());
+    let mut changed: HashMap<String, (BlobHash, Option<Vec<u8>>)> = HashMap::new();
+
+    for e in head_entries {
+        if base_files.get(&e.rel_path) != Some(&e.blob_hash) {
+            changed.insert(e.rel_path.clone(), (e.blob_hash, None));
+        }
+        head_map.insert(e.rel_path, e.blob_hash);
+    }
+
+    let mut deleted: Vec<String> = base_files
+        .keys()
+        .filter(|p| !head_map.contains_key(*p))
+        .cloned()
+        .collect();
+
+    // Check git index against working tree via fast stat (mtime + size).
+    let mut deleted_set: HashSet<String> = deleted.iter().cloned().collect();
+    if let Ok(index) = repo.index() {
+        for entry in index.entries() {
+            let rel = entry.path(&index).to_str_lossy();
+            if is_ignored_path(&rel) || Lang::from_path(Path::new(rel.as_ref())).is_none() {
+                continue;
+            }
+            let full = worktree_root.join(rel.as_ref());
+            match fs::metadata(&full) {
+                Ok(meta) => {
+                    let mtime_secs = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs() as u32)
+                        .unwrap_or(0);
+                    let size = meta.len() as u32;
+                    let stat = &entry.stat;
+                    let idx_hash = oid_to_bytes(entry.id);
+                    // Staged change (index != base) or dirty working tree (mtime/size != index).
+                    if size != stat.size || mtime_secs != stat.mtime.secs {
+                        if let Ok(bytes) = fs::read(&full) {
+                            let disk_hash = git_blob_hash(&bytes);
+                            if base_files.get(rel.as_ref()) != Some(&disk_hash) {
+                                changed.insert(rel.into_owned(), (disk_hash, Some(bytes)));
+                            } else {
+                                changed.remove(rel.as_ref());
+                            }
+                        }
+                    } else if base_files.get(rel.as_ref()) != Some(&idx_hash) {
+                        changed.insert(rel.into_owned(), (idx_hash, None));
+                    }
+                }
+                Err(_) => {
+                    // Deleted in working tree.
+                    let rel_owned = rel.into_owned();
+                    changed.remove(&rel_owned);
+                    if base_files.contains_key(&rel_owned) && deleted_set.insert(rel_owned.clone()) {
+                        deleted.push(rel_owned);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(WorktreeDelta {
+        head_commit,
+        changed,
+        deleted,
+    })
+}

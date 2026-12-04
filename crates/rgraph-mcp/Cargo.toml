@@ -1,0 +1,8 @@
+[package]
+name = "rgraph-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ultra-lightweight stdio-to-Unix-socket MCP shim for rgraphd (~2 MB RSS)"
+
+[dependencies]

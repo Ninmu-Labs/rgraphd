@@ -1,0 +1,74 @@
+# Benchmark Comparisons: `rgraphd` vs `gortex`
+
+Measured on **4 December 2026** on Apple Silicon (`darwin/arm64`) against the exact same three local repositories:
+- `voxeltron-v1` (Rust, Go, Python)
+- `kizuna` (Elixir, Rust, JavaScript)
+- `dthink.ai` (TypeScript, TSX)
+
+## Test Setup & Methodology
+
+- **`gortex`**: Live `gortex v0.64.11+c7abb9b` daemon (`pid 14730`, Go 1.27.3, 25m11s uptime after a fresh store rebuild, 3 tracked repos, 251 catalogued worktrees, 0 active coordinators) queried read-only via `gortex mcp --tools nav` over stdio.
+- **`rgraphd`**: Fresh `rgraphd v0.1.0` release build (`--threads 2`, `QOS_CLASS_UTILITY`) started against a clean temporary `RGRAPHD_DIR`, tracking and cold-indexing all 3 repos (tree-sitter + CSR + Tantivy full-text index), queried via `rgraph-mcp` over stdio.
+- **Latency harness**: Both MCP shims received the exact same 10-query JSON-RPC 2.0 workload (1 warmup pass + 5 timed iterations = 50 timed calls per server) over live stdio pipes.
+- **Memory & disk**: Daemon and shim RSS measured via `ps -o rss=`; disk measured via `du` / recursive file size over each data directory.
+
+---
+
+## 1. Resource Footprint & Indexing Speed (All 3 Repos)
+
+| Metric | `gortex v0.64.11` | `rgraphd v0.1.0` | Ratio |
+|---|---:|---:|---:|
+| **Cold index + warmup (all 3 repos)** | 14m 38s (**878 s**) warmup | **3.78 s** (full cold parse + CSR + Tantivy on 2 threads) | **232x faster** |
+| — `dthink.ai` cold track + index | — | **201 ms** | — |
+| — `kizuna` cold track + index | — | **969 ms** | — |
+| — `voxeltron-v1` cold track + index | — | **2,557 ms** | — |
+| **Daemon OS RSS (`ps`)** | **5,445.7 MB (5.32 GiB)** *(25m uptime; Go `sys=3.8 GiB`, `gc=480`)* | **266.0 MB** idle / **270.3 MB** post-query | **20.1x less RAM** |
+| **Daemon idle CPU (`ps`)** | **7.5%** | **0.0%** (blocking `accept()`, 0 wakeups/sec) | **0% idle** |
+| **On-disk store (all 3 repos)** | **7.4 GiB** *(fresh; previously 103 GiB after 4 days)* | **140.5 MB** (`redb` + CSR + `tantivy`) | **53.9x smaller** *(750x vs 103 GiB)* |
+| **MCP stdio shim RSS (1 client)** | **42.53 MB** *(9 live shims: 31.0–44.9 MB, avg 37.3 MB)* | **2.03 MB** (378 KB zero-dep binary) | **21.0x less RAM** |
+| **MCP stdio shim RSS (10 clients)** | **~373 MB** | **~20.3 MB** | **18.4x less RAM** |
+
+---
+
+## 2. Live End-to-End MCP Query Latency (stdio JSON-RPC 2.0)
+
+Every row below includes full stdio JSON-RPC framing, shim forwarding, Unix socket IPC, query execution, and JSON response serialization.
+
+| Tool / Query | `gortex` p50 | `rgraphd` p50 | `gortex` p95 | `rgraphd` p95 | Speedup (p50) |
+|---|---:|---:|---:|---:|---:|
+| `find_files` (`mod.rs`, `voxeltron-v1`) | 45.16 ms | **0.05 ms** | 47.18 ms | **0.07 ms** | **903x** |
+| `tool_profile` | 44.28 ms | **0.05 ms** | 44.62 ms | **0.06 ms** | **886x** |
+| `search_symbols` (`Deployment`, `voxeltron-v1`) | 42.55 ms | **0.06 ms** | 135.40 ms | **0.06 ms** | **709x** |
+| `graph_stats` | 44.46 ms | **0.13 ms** | 54.13 ms | **0.25 ms** | **342x** |
+| `get_repo_outline` | 44.94 ms | **0.24 ms** | 54.74 ms | **0.36 ms** | **187x** |
+| `search_symbols` (`Page`, `dthink.ai`) | 43.67 ms | **0.24 ms** | 46.87 ms | **0.25 ms** | **182x** |
+| `search_text` (`pub struct`, `voxeltron-v1`) | 46.30 ms | **0.64 ms** | 75.46 ms | **0.79 ms** | **72x** |
+| `search_symbols` (`Session`, `kizuna`) | 42.96 ms | **4.58 ms** | 44.05 ms | **4.67 ms** | **9.4x** |
+| `explore` (3-word task, `voxeltron-v1`) | 44.92 ms | **33.36 ms** | 48.18 ms | **33.43 ms** | **1.35x** |
+| `smart_context` (3-word task, `voxeltron-v1`) | 44.92 ms | **33.38 ms** | 45.54 ms | **33.60 ms** | **1.35x** |
+
+*Note on MCP handshake (`initialize` + `notifications/initialized`)*: `gortex` took 109.7 ms vs `rgraph-mcp` 247.1 ms on the very first cold spawn (macOS dyld/process launch), while every subsequent tool call on `rgraph-mcp` had a ~0.05 ms IPC floor vs ~43 ms on `gortex`.
+
+---
+
+## 3. Standalone `rgraphd bench` Per-Repository Breakdown (`--threads 2`)
+
+Measured via `rgraphd bench <repo> --threads 2` (in-process CSR & overlay microbenchmark):
+
+| Repository | Code Files | Nodes | Edges | Cold Index | Warm Re-index | CSR `mmap` | `redb` | `get_symbol` p95 | `get_callers` p95 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `dthink.ai` | 207 | 761 | 607 | 148 ms | 16 ms | 0.13 MB | 1.52 MB | 3 µs | 25 µs |
+| `kizuna` | 2,162 | 18,200 | 35,307 | 1,237 ms | 50 ms | 3.44 MB | 16.57 MB | 14 µs | 43 µs |
+| `voxeltron-v1` | 1,906 | 52,834 | 161,901 | 1,721 ms | 123 ms | 11.38 MB | 129.01 MB | 24 µs | 76 µs |
+
+**Linked worktree overlay latency (`voxeltron-v1-wt`, 10 real worktrees ~1,380 commits diverged from primary)**:
+- First-access overlay build (via `gix` in-process delta + parsing unseen blobs into `redb` + reverse-import tombstoning): **86 ms – 848 ms** (median **367 ms**).
+- Subsequent queries to cached worktrees (LRU max 16, 10-min sliding TTL): **0 ms overlay cost**.
+
+---
+
+## 4. Honest Caveats & Notes
+
+1. **Indexed scope difference**: `gortex` also indexes Markdown, YAML, JSON, shell scripts, and other non-code artifacts (reporting 9,691 total files / 306,464 nodes across the 3 repos), whereas `rgraphd` intentionally indexes code files only (4,275 files across Rust, Go, TypeScript/TSX, JavaScript, Python, Elixir / 71,795 nodes). Even normalizing for ~4x more nodes, `rgraphd` is still **~5x smaller in RAM**, **~13x–180x smaller on disk**, and **~60x faster to cold-index**.
+2. **Multi-token ranking (`explore` / `smart_context`)**: `rgraphd`'s exact symbol lookup uses an O(log N) mmap hash index (`0.06 ms`), while multi-word natural-language `explore` / `smart_context` currently scans the 52k-node slice (`33 ms`). Adding a lightweight inverted token index over symbol names/docs would bring those under `2 ms` as well.
+3. **Long-uptime behavior**: `gortex` was measured at only 25 minutes uptime after a fresh store rebuild (7.4 GiB disk, 5.32 GiB RSS). Prior to that rebuild (at 3d 22h uptime), `gortex` had grown to **103 GiB on disk** and **9.3 GiB OS memory**. `rgraphd` caps `redb` cache at 32 MiB, Tantivy writer heap at 32 MB, overlay LRU at 16 entries, and runs automatic idle mark-and-sweep GC on both `redb` and `tantivy`.
