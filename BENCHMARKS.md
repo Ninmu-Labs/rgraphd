@@ -51,18 +51,26 @@ Every row below includes full stdio JSON-RPC framing, shim forwarding, Unix sock
 
 ---
 
-## 3. Standalone `rgraphd bench` Per-Repository Breakdown (`--threads 2`)
+## 3. Standalone `rgraphd bench` Per-Repository Breakdown (`--threads 2`, with Semantic-Lite)
 
-Measured via `rgraphd bench <repo> --threads 2` (in-process CSR & overlay microbenchmark):
+Measured via `rgraphd bench <repo> --threads 2` (in-process CSR & overlay microbenchmark after merging Semantic-Lite type/alias/`macro_rules!`/`#[derive]` resolution):
 
 | Repository | Code Files | Nodes | Edges | Cold Index | Warm Re-index | CSR `mmap` | `redb` | `get_symbol` p95 | `get_callers` p95 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `dthink.ai` | 207 | 761 | 607 | 148 ms | 16 ms | 0.13 MB | 1.52 MB | 3 µs | 25 µs |
-| `kizuna` | 2,162 | 18,200 | 35,307 | 1,237 ms | 50 ms | 3.44 MB | 16.57 MB | 14 µs | 43 µs |
-| `voxeltron-v1` | 1,906 | 52,834 | 161,901 | 1,721 ms | 123 ms | 11.38 MB | 129.01 MB | 24 µs | 76 µs |
+| `dthink.ai` | 207 | 761 | 607 | **101 ms** | 17 ms | 0.13 MB | 1.52 MB | **1 µs** | **26 µs** |
+| `kizuna` | 2,162 | 18,297 | 32,373 | **544 ms** | 54 ms | 3.42 MB | 16.57 MB | **12 µs** | **8 µs** |
+| `voxeltron-v1` | 1,910 | 53,939 | 150,373 | **2,075 ms** | 141 ms | 11.36 MB | 129.01 MB | **26 µs** | **26 µs** |
+
+**Semantic-Lite accuracy & pruning impact**:
+- Hard 10-case Rust semantic accuracy suite (`macro_rules!` def/call/impl, overloaded methods, local return-type inference, generic trait bounds, type aliases, `pub use` re-exports, `Self::`, `#[derive]`): **10 / 10 passed, 0 false positives** (up from 2 / 10 on naive syntactic `tree-sitter`).
+- On `voxeltron-v1`, Semantic-Lite discovered **+1,105** additional trait/macro symbols while eliminating ~11,500 noisy overloaded false-positive edges, speeding up `get_callers` p95 from 76 µs to **26 µs**.
+
+**Offline SCIP ingestion (`rgraphd ingest-scip`)**:
+- Generating `index.scip` via `rust-analyzer scip .` on `rgraphd` (13 Rust files + workspace deps): 10.76 s, 1.64 GiB peak transient RAM -> **1.12 MB** `index.scip`, then exits (0 MB idle RAM).
+- Ingesting `rgraphd.scip` into `rgraphd`: **19 ms** -> **78 KB** zero-copy `mmap` CSR snapshot (**470 nodes, 1,560 compiler-verified edges**).
 
 **Linked worktree overlay latency (`voxeltron-v1-wt`, 10 real worktrees ~1,380 commits diverged from primary)**:
-- First-access overlay build (via `gix` in-process delta + parsing unseen blobs into `redb` + reverse-import tombstoning): **86 ms – 848 ms** (median **367 ms**).
+- First-access overlay build (via `gix` in-process delta + parsing unseen blobs into `redb` + reverse-import tombstoning): **129 ms – 1,051 ms** (median **390 ms**).
 - Subsequent queries to cached worktrees (LRU max 16, 10-min sliding TTL): **0 ms overlay cost**.
 
 ---

@@ -1,6 +1,6 @@
 # rgraphd
 
-**`rgraphd`** is a fast, lightweight, content-addressed code graph daemon and drop-in MCP server written in pure Rust. It gives AI coding agents instant structural navigation (`get_callers`, `find_usages`, `find_implementations`, `smart_context`, `explore`, `search_text`, and 15 more tools) across large multi-language repositories and **hundreds of concurrent Git worktrees** — without burning CPU, bloating disk, or stalling under load.
+**`rgraphd`** is a fast, lightweight, content-addressed code graph daemon and drop-in MCP server written in pure Rust. It gives AI coding agents instant structural navigation (`get_callers`, `find_usages`, `find_implementations`, `smart_context`, `explore`, `search_text`, and 15 more tools) across large multi-language repositories and **hundreds of concurrent Git worktrees** — with **Semantic-Lite type/macro resolution** by default and **optional 100% compiler-verified SCIP ingestion** — without burning CPU, bloating disk, or stalling under load.
 
 For autonomous agent installation and MCP wiring, see [AGENT_SETUP.md](AGENT_SETUP.md). For full head-to-head benchmark numbers against `gortex`, see [BENCHMARKS.md](BENCHMARKS.md).
 
@@ -10,16 +10,26 @@ For autonomous agent installation and MCP wiring, see [AGENT_SETUP.md](AGENT_SET
 
 `rgraphd` indexes source repositories into a compact, zero-copy **Compressed Sparse Row (CSR)** code graph and a **content-addressed full-text index**, then serves all **21 `gortex --tools nav` MCP tools** over a local Unix domain socket paired with a **378 KB zero-dependency stdio shim (`rgraph-mcp`)**.
 
-- **Supported languages** (pure-Rust static `tree-sitter`, zero CGO): Rust, Go, TypeScript, TSX, JavaScript, Python, Elixir.
-- **Multi-worktree native**: Parses every unique Git blob **once** across 200+ worktrees. Linked worktrees are served as tiny in-memory overlays (<4 KB manifests) over a shared base graph — never full row copies.
-- **Zero idle overhead**: Blocking Unix socket `accept()`, macOS FSEvents with storm coalescing, and **zero periodic `git status` polling** (0.00% idle CPU).
-- **Drop-in MCP surface**: Full 21-tool compatibility for Claude Code, Codex, Antigravity, and Cursor, plus auto-start on first MCP call.
+### Core Capabilities
+
+- **Multi-language static `tree-sitter` extraction (zero CGO)**: Rust, Go, TypeScript, TSX, JavaScript, Python, Elixir.
+- **Pure-Rust Semantic-Lite resolution (built-in default, zero external tools)**:
+  - **Local type & return-type inference**: tracks parameter types (`a: &Alpha`), `self`, generic bounds (`<T: Runner>`), `Self::` inside `impl` blocks, and cross-file `let b = make_beta()` return types to disambiguate overloaded methods with **0 false positives**.
+  - **Repo-wide alias & `pub use` re-export closure**: resolves fixed-point `type Alias = Target` and `pub use inner::Secret as PublicAlias` chains across files.
+  - **In-memory `macro_rules!` expander + `#[derive(...)]` extraction**: expands declarative Rust macros on the fly before parsing (0 ns overhead on files without `macro_rules!`) and emits `Implements` edges for derived traits.
+  - Works even on **dirty, half-edited, uncompilable worktrees** where compilers and LSPs fail.
+- **Optional 100% compiler-verified SCIP ingestion (`rgraphd ingest-scip`)**:
+  - Built-in, zero-dependency protobuf decoder for standard SCIP files (e.g., from `rust-analyzer scip .`, `scip-typescript`, `scip-go`, `scip-python`).
+  - Atomically swaps a repository's shared base CSR snapshot with exact compiler-verified definitions, references, trait implementations, and arbitrary proc-macro expansions in ~19 ms — while keeping **0 MB idle compiler RAM** and **0% idle CPU**.
+- **Multi-worktree native**: Parses every unique Git blob **once** across 200+ worktrees. Linked worktrees are served as tiny in-memory overlays (<4 KB manifests) over the shared base graph — never full row copies.
+- **Zero idle overhead**: Blocking Unix socket `accept()`, macOS FSEvents with storm coalescing, automatic 60s idle GC for both `redb` and `tantivy`, and **zero periodic `git status` polling** (0.00% idle CPU).
+- **Drop-in MCP surface**: Full 21-tool compatibility for Claude Code, Codex, Antigravity, and Cursor, with auto-start on first MCP call.
 
 ---
 
 ## Architecture
 
-### System Overview
+### System Overview (Fast Path + Optional Offline SCIP Upgrade)
 
 ```mermaid
 flowchart LR
@@ -39,6 +49,10 @@ flowchart LR
         W --> P
     end
 
+    subgraph OptionalSCIP["Optional CI / Background Upgrade"]
+        SCIP["rust-analyzer scip . (runs offline, exits -> 0 MB idle)"] -- "rgraphd ingest-scip (19ms)" --> CSR
+    end
+
     subgraph Storage["On-Disk & Zero-Copy Storage (~/.cache/rgraphd)"]
         CSR["Immutable mmap CSR Snapshots (8-byte packed edges)"]
         REDB["redb Blob Store (32 MiB cache cap, BlobHash -> FileFacts)"]
@@ -55,90 +69,83 @@ flowchart LR
 
 ### Multi-Worktree Two-Tier Resolution (No Row Explosion)
 
-Traditional code graph daemons copy graph rows per worktree generation, causing unbounded disk growth when dozens or hundreds of agent worktrees are active. `rgraphd` separates **content-addressed facts** from **per-worktree overlays**:
-
 ```mermaid
 flowchart TD
-    Base["Shared Base CSR Snapshot (mmap, anchored at primary HEAD)"]
+    Base["Shared Base CSR Snapshot (mmap: Semantic-Lite or SCIP-upgraded)"]
     Blobs["redb Content-Addressed Store (20-byte Git Blob SHA-1 -> FileFacts)"]
 
-    WT1["Worktree W1 (20 changed files)"]
+    WT1["Worktree W1 (20 changed files, dirty/WIP)"]
     WT2["Worktree W2 (5 changed files)"]
     WTN["Worktree W208 (idle — 0 bytes RAM)"]
 
     WT1 -- "gix in-process delta (<50ms)" --> RevIdx["Base Reverse Symbol-Import Index"]
     RevIdx -- "Tombstone affected FileIds (RoaringBitmap)" --> Ov1["In-Memory OverlayGraph (LRU max 16, 10m TTL)"]
     Base --> Ov1
-    Blobs -- "Parse only unseen blobs once" --> Ov1
+    Blobs -- "Parse only unseen blobs once (Semantic-Lite)" --> Ov1
 
     WT2 -. "Lazy on first query" .-> Ov2["In-Memory OverlayGraph"]
     WTN -. "Never loaded until queried" .-> Base
 ```
 
-1. **Base graph**: Stored as an immutable `mmap` CSR file with `u32` interned strings, `8`-byte packed edges `(target: u32, kind_and_line: u32)`, and embedded sorted hash indexes for O(log N) symbol/path lookup and reverse symbol-import invalidation.
-2. **Worktree query**: On the first query targeting worktree `W`, `gix` computes `W`'s delta in-process (zero `git` subprocesses). Only unseen blobs are parsed and cached in `redb`. If an edited file changes its exported symbols, the reverse-import index tombstones importing base files and resolves only the affected slice into a small LRU-cached `OverlayGraph`.
-3. **Text search**: A single `tantivy` index stores each unique blob once; queries filter hits against the worktree's `RoaringBitmap` of active blobs.
-
 ---
 
 ## Real-World Benchmarks
 
-Measured on Apple Silicon (`--threads 2`, release build) against real production repositories:
+Measured on Apple Silicon (`--threads 2`, release build) against three production repositories (see [BENCHMARKS.md](BENCHMARKS.md) for full methodology and per-tool latencies):
 
-| Repository | Files | Nodes | Edges | Cold Index (2 threads) | Warm Re-index | CSR `mmap` | `redb` | `get_symbol` p95 | `get_callers` p95 |
+| Repository | Code Files | Nodes | Edges | Cold Index (2 threads) | Warm Re-index | CSR `mmap` | `redb` | `get_symbol` p95 | `get_callers` p95 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `dthink.ai` (TS/TSX) | 207 | 761 | 607 | **148 ms** | 16 ms | 0.13 MB | 1.52 MB | **3 µs** | **25 µs** |
-| `kizuna` (Elixir/Rust/JS) | 2,162 | 18,200 | 35,307 | **1.24 s** | 50 ms | 3.44 MB | 16.57 MB | **14 µs** | **43 µs** |
-| `voxeltron-v1` (Rust/Go/Py) | 1,906 | 52,834 | 161,901 | **1.72 s** | 123 ms | 11.38 MB | 129.01 MB | **24 µs** | **76 µs** |
+| `dthink.ai` (TS/TSX) | 207 | 761 | 607 | **101 ms** | 17 ms | 0.13 MB | 1.52 MB | **1 µs** | **26 µs** |
+| `kizuna` (Elixir/Rust/JS) | 2,162 | 18,297 | 32,373 | **544 ms** | 54 ms | 3.42 MB | 16.57 MB | **12 µs** | **8 µs** |
+| `voxeltron-v1` (Rust/Go/Py) | 1,910 | 53,939 | 150,373 | **2.08 s** | 141 ms | 11.36 MB | 129.01 MB | **26 µs** | **26 µs** |
 
-### `rgraphd` vs `gortex` (Measured on the Same Workload)
+- **Hard semantic accuracy suite (10 cases: `macro_rules!` def/call/impl, overloaded methods, return-type inference, generic trait bounds, type aliases, `pub use` re-exports, `Self::`, `#[derive]`)**: **10/10 passed, 0 false positives** with pure-Rust Semantic-Lite (zero external tools).
+- **Offline SCIP ingestion (`rgraphd ingest-scip`)**: Ingests a 1.12 MB `rust-analyzer scip .` file into a 78 KB `mmap` CSR snapshot (470 nodes, 1,560 compiler-verified edges) in **19 ms** with **0 MB idle compiler RAM**.
 
-| Metric | `gortex` (Go + CGO + SQLite) | `rgraphd` (Pure Rust + `mmap` CSR + `redb`) |
-|---|---|---|
-| Cold index (`voxeltron-v1`) | Up to 1,660 s resolve passes | **1.72 s** on 2 threads |
-| Disk store (3 repos + 200+ worktrees) | 103 GiB (per-generation row copies) | **~158 MB** (content-addressed blobs) |
-| Idle CPU | 15–82% warmup; runaway spikes + 15s `git status` polling | **0.00%** (blocking `accept()`, zero polling) |
-| Indexing CPU cap | Uncapped (`GOMAXPROCS=18`) | Hard cap: **2 threads** (`QOS_CLASS_UTILITY`) |
-| MCP shim RSS (per client) | 33–40 MB (~370 MB for 10 agents) | **~2 MB** (378 KB binary, ~20 MB for 10 agents) |
-| Symbol / caller query p95 | Multi-second / 59 s timeouts under load | **<0.1 ms** (lock-free `mmap` reads) |
-| Shutdown | Up to 2 min WAL drain + force kill | **Instant** (no SQLite WAL) |
+### `rgraphd` vs `gortex` (Live Head-to-Head on All 3 Repos)
+
+| Metric | `gortex v0.64.11` | `rgraphd v0.1.0` | Improvement |
+|---|---:|---:|---:|
+| **Cold index + warmup (all 3 repos)** | 14m 38s (**878 s**) warmup | **3.78 s** (full cold parse + CSR + Tantivy on 2 threads) | **232x faster** |
+| **Daemon OS RSS (`ps`)** | **5.32 GiB** *(at 25m uptime)* | **266–270 MB** | **20.1x less RAM** |
+| **Daemon idle CPU (`ps`)** | **7.5%** | **0.0%** (blocking `accept()`, 0 wakeups/sec) | **0% idle** |
+| **On-disk store (all 3 repos)** | **7.4 GiB** *(fresh; 103 GiB after 4d)* | **140.5 MB** (`redb` + CSR + `tantivy`) | **53.9x smaller** *(750x vs 103 GiB)* |
+| **MCP stdio shim RSS (1 client)** | **42.5 MB** *(avg 37.3 MB)* | **2.03 MB** (378 KB zero-dep binary) | **21.0x less RAM** |
+| **Live MCP query p50 (`find_files` / `search_symbols` / `search_text`)** | 42.6–46.3 ms | **0.05–0.64 ms** | **72x–903x faster** |
 
 ---
 
 ## How `rgraphd` Stacks Up Against Competitors
 
-| Capability | `rgraphd` | `gortex` | `rust-analyzer` / LSP / SCIP | `ripgrep` + `fd` + `ast-grep` | Sourcegraph / Zoekt |
+| Capability | `rgraphd` | `gortex` | `rust-analyzer` / LSP | `ripgrep` + `fd` + `ast-grep` | Sourcegraph / Zoekt |
 |---|---|---|---|---|---|
-| **Architecture** | Local Rust daemon + `mmap` CSR + `redb` + `tantivy` | Local Go daemon + CGO tree-sitter + SQLite | Full language compiler frontend | Stateless CLI tools | Client-server / hosted search & SCIP |
-| **Multi-worktree (100+)** | Native (blob-deduped overlays, <4 KB manifests) | Struggles (layer row copies, coordinator polling) | Poor (1 heavy server/workspace, GBs each) | Stateless (no cross-worktree sharing) | Branch-indexed (server-side) |
-| **Cold index speed** | **Seconds** (1.7 s for ~2k files on 2 cores) | Minutes | Tens of seconds to minutes per workspace | None (scans on demand) | Minutes (background) |
-| **Idle CPU & RAM** | **0% CPU**, low RAM, 2 MB MCP shims | High RAM/disk drift over uptime | Hundreds of MB to multi-GB per workspace | **0%** (no daemon) | Dedicated server resources |
-| **Callers / graph fidelity** | Fast syntactic (`tree-sitter` + import scope) | Syntactic (`tree-sitter`) + contract analysis | **Exact** (type-checked, macro-expanded) | Text / AST pattern only (no call graph) | Exact (with SCIP) or search-based |
+| **Architecture** | Pure-Rust daemon + `mmap` CSR + `redb` + `tantivy` + optional SCIP | Go daemon + CGO tree-sitter + SQLite | Persistent compiler frontend per workspace | Stateless CLI tools | Hosted / self-hosted search & SCIP |
+| **Multi-worktree (100+)** | **Native** (blob-deduped overlays, <4 KB manifests) | Struggles (layer row copies, polling) | Poor (1 heavy process per workspace, GBs each) | Stateless (no cross-worktree sharing) | Branch-indexed (server-side) |
+| **Cold index speed** | **Seconds** (0.1–2.1 s on 2 cores) | Minutes (14m+ warmup) | Tens of seconds to minutes per workspace | None (scans on demand) | Minutes (background) |
+| **Idle CPU & RAM** | **0% CPU**, ~270 MB daemon, **2 MB** shims | High RAM/disk drift over uptime | 100 MB–4 GB+ per active workspace | **0%** (no daemon) | Dedicated server resources |
+| **Type & macro accuracy** | **High** (Semantic-Lite 10/10 default) + **100%** via offline `ingest-scip` | Syntactic (`tree-sitter`) + contract analysis | **100%** (live compiler, full proc macros) | Text / AST pattern only (no call graph) | **100%** (with SCIP) |
+| **Dirty / uncompilable WIP code** | **Works seamlessly** (Semantic-Lite never requires a clean build) | Works | Degrades / stalls on broken builds | Works | Clean commits only |
 | **Semantic / vector search** | No (intentional non-goal) | Optional embeddings | No | No | Optional |
-| **Setup friction** | Single binary + auto-starting MCP shim | Daemon + YAML config + env tuning | Per-language toolchain + LSP bridge | Zero setup | Infrastructure / Docker |
+| **Setup friction** | Single binary + auto-starting 378 KB MCP shim | Daemon + YAML config + env tuning | Per-language toolchain + fragile LSP bridge | Zero setup | Infrastructure / Docker |
 
 ---
 
-## Why `rgraphd` Is Better
+## When & Why to Use `rgraphd` Instead of Competitors
 
-1. **Built for multi-agent worktree workflows**: When 10–200 agents work in parallel Git worktrees, `rgraphd` parses every shared file once by Git blob SHA-1 and serves worktrees via tiny tombstoned overlays instead of duplicating graph tables.
-2. **Predictable, bounded resource ceiling**: `QOS_CLASS_UTILITY` 2-thread parse cap, 32 MiB `redb` page cache cap, 32 MB `tantivy` writer heap, 16-entry LRU overlay cap, and automatic idle mark-and-sweep GC for both `redb` and `tantivy`.
-3. **Zero lock contention on reads**: Queries read immutable `mmap` CSR slices directly in memory. Background re-indexing writes to a `.tmp` file, `fsync`s, atomically swaps the `Arc<GraphSnapshot>`, and `unlink`s the old snapshot immediately.
-4. **Pure Rust, zero CGO, zero `git` subprocesses**: `tree-sitter` compiles statically into `rgraphd`, and `gix` reads `.git/objects`, trees, and index stats directly in-process.
-5. **Tiny MCP footprint**: `rgraph-mcp` has **zero external dependencies** (378 KB binary, ~2 MB RSS), so running 20 agent sessions costs ~40 MB total instead of ~800 MB.
-6. **Crash-safe and migration-free**: Copy-on-write `redb` + atomic CSR renames survive `kill -9`. Schema mismatches trigger a clean ~2-second rebuild instead of fragile in-place migrations.
-
----
+Choose **`rgraphd`** when:
+- **You run multiple AI coding agents across parallel Git worktrees**: `rgraphd` parses each unique Git blob once across 200+ worktrees and serves worktree queries via tiny tombstoned overlays instead of duplicating millions of rows or spawning 100 LSP instances.
+- **You need rock-solid resource bounds on a developer laptop or shared build box**: Hard 2-thread `QOS_CLASS_UTILITY` parse cap, 32 MiB `redb` cache cap, 32 MB Tantivy writer cap, 16-entry LRU overlay cap, 2 MB MCP shims, and 0.0% idle CPU keep your machine quiet while compilers and agents run.
+- **You want both sub-millisecond speed AND compiler-grade accuracy**: Semantic-Lite gives you overload disambiguation, alias/re-export closure, `macro_rules!` expansion, and `#[derive]` edges in ~2 seconds with zero external tools — and whenever you want 100% compiler-verified edges (including arbitrary proc macros like `sqlx::query!` or `tonic::include_proto!`), run `rust-analyzer scip .` in CI or offline and feed it to `rgraphd ingest-scip` with zero runtime RAM penalty.
+- **You edit WIP/uncompilable code frequently**: Unlike LSPs or `cargo expand`, Semantic-Lite keeps answering `get_callers`, `find_usages`, and `smart_context` even while your working tree has syntax or borrow-checker errors.
 
 ## When You Should Use Other Projects Instead
 
-`rgraphd` makes deliberate engineering trade-offs. You should choose another tool when:
-
-- **You need 100% type-checked accuracy or macro expansion -> use `rust-analyzer` / LSP / SCIP**: Like `gortex`, `rgraphd` uses syntactic `tree-sitter` resolution. It cannot expand Rust `macro_rules!`, proc macros, or resolve complex generic/trait dynamic dispatch with compiler-level certainty. If exact refactoring or type inference on a single workspace is your top priority, an LSP or SCIP index is strictly more accurate.
-- **You want natural-language semantic / vector search -> use `gortex` (with embeddings) or a vector code search tool**: `rgraphd` explicitly omits embedding models and vector databases to keep RAM, CPU, and complexity tiny.
-- **You rarely need call graphs and work on a single small repo -> use `ripgrep` + `fd` + `ast-grep`**: If simple text/AST search is enough and you don't want any background daemon or index on disk, stateless CLI tools have zero operational overhead.
-- **You need a broader set of languages out of the box -> use `gortex` or `universal-ctags`**: `rgraphd` currently ships with Rust, Go, TypeScript/TSX, JavaScript, Python, and Elixir extractors. Adding another `tree-sitter` grammar is straightforward, but not pre-bundled for every niche language.
-- **You need hosted, cross-organization search across thousands of repositories -> use Sourcegraph / Zoekt**: `rgraphd` is designed as a fast local per-developer / per-agent daemon, not a multi-tenant web service.
+Choose another tool when:
+- **You need live interactive IDE refactoring, inline type errors, or real-time proc-macro expansion on a single workspace -> use `rust-analyzer` / LSP**: `rgraphd` is a read-only navigation & context graph for agents, not a compiler diagnostics or automated rename engine.
+- **You want natural-language vector / embedding search -> use `gortex` (with embeddings) or a vector code index**: `rgraphd` intentionally omits embedding models and vector DBs to keep RAM, CPU, and complexity minimal.
+- **You rarely need call graphs and work on a single small repo -> use `ripgrep` + `fd` + `ast-grep`**: Stateless CLI tools have zero background daemon and zero on-disk index.
+- **You need out-of-the-box support for languages outside Rust/Go/TS/JS/Python/Elixir -> use `gortex` or `universal-ctags`** (or ingest a SCIP index from any SCIP-compatible language indexer via `rgraphd ingest-scip`).
+- **You need hosted, cross-organization search across thousands of repositories -> use Sourcegraph / Zoekt**: `rgraphd` is built as a fast local per-machine daemon, not a multi-tenant web service.
 
 ---
 
@@ -152,7 +159,11 @@ RUSTC_WRAPPER="" cargo build --release --workspace
 cp target/release/rgraphd target/release/rgraph-mcp ~/.local/bin/
 
 # Track and index a repository (resolves worktrees to primary checkout automatically)
-rgraphd track ~/Projects/voxeltron-v1 --threads 2
+rgraphd track ~/Projects/my-repo --threads 2
+
+# Optional: upgrade base CSR snapshot with 100% compiler-verified SCIP edges (e.g. from CI)
+rust-analyzer scip ~/Projects/my-repo --output /tmp/index.scip
+rgraphd ingest-scip /tmp/index.scip ~/Projects/my-repo
 
 # Start the daemon (or let rgraph-mcp auto-start it on first MCP call)
 rgraphd daemon --threads 2
@@ -164,7 +175,7 @@ rgraphd status
 rgraphd query search_symbols '{"query": "QueryEngine"}'
 
 # Benchmark indexing, query latency, and linked worktree overlays
-rgraphd bench ~/Projects/voxeltron-v1 --worktrees ~/Projects/voxeltron-v1-wt --threads 2
+rgraphd bench ~/Projects/my-repo --worktrees ~/Projects/my-repo-wt --threads 2
 ```
 
 ### MCP Client Configuration

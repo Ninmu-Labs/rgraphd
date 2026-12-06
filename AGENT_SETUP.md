@@ -123,6 +123,7 @@ Do **not** run `rgraphd track` on individual linked worktrees — track only the
 |---|---|
 | Check status / RSS / disk | `rgraphd status` |
 | Run any MCP tool from CLI | `rgraphd query search_symbols '{"query":"Foo"}'` |
+| Upgrade base snapshot with SCIP | `rust-analyzer scip <REPO_PATH> --output /tmp/index.scip && rgraphd ingest-scip /tmp/index.scip <REPO_PATH>` |
 | Untrack a repository | `rgraphd untrack <repo_name>` |
 | Stop daemon cleanly | `rgraphd stop` |
 | Clean rebuild of store | `rgraphd stop && rm -rf ~/.cache/rgraphd && rgraphd track <REPO_PATH>` |
