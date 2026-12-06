@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// Bump when extractor output format changes; forces clean rebuild of cached facts.
-pub const EXTRACTOR_VERSION: u16 = 1;
+pub const EXTRACTOR_VERSION: u16 = 2;
 /// Bump when on-disk schema or CSR layout changes; daemon wipes and rebuilds cleanly.
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -177,6 +177,10 @@ pub struct FileFacts {
     pub symbols: Vec<RawSymbol>,
     pub imports: Vec<RawImport>,
     pub refs: Vec<RawRef>,
+    /// Type aliases and `use ... as Alias` renames: `(alias_name, target_type)`.
+    pub type_aliases: Vec<(String, String)>,
+    /// Function/method return types for local `let x = foo()` inference: `(fn_name, return_type)`.
+    pub fn_return_types: Vec<(String, String)>,
     pub line_count: u32,
 }
 

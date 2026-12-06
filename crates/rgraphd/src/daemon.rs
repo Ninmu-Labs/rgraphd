@@ -367,6 +367,37 @@ fn dispatch_jsonrpc(
                 watchers.lock().remove(name);
                 Ok(json!({ "untracked": name }))
             }
+            "rgraphd/ingest_scip" => {
+                let scip_path = PathBuf::from(params.get("scip").and_then(Value::as_str).unwrap_or(""));
+                let repo_path = PathBuf::from(params.get("repo").and_then(Value::as_str).unwrap_or(""));
+                let root = git::primary_repo_root(&repo_path).unwrap_or(repo_path);
+                let name = params
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+                    .unwrap_or_else(|| {
+                        root.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "repo".to_string())
+                    });
+                let generation = gen_counter.fetch_add(1, Ordering::Relaxed);
+                let snap_path = snapshot_path_for(data_dir, &name, generation);
+                let (snap, stats) =
+                    crate::scip::ingest_scip(&scip_path, &name, &root, &snap_path)?;
+                let prev = engine.snapshots.read().get(&name).cloned();
+                engine.insert_snapshot(snap);
+                if let Some(old) = prev {
+                    let _ = fs::remove_file(&old.path);
+                }
+                Ok(json!({
+                    "repo": name,
+                    "source": "scip",
+                    "files": stats.files,
+                    "nodes": stats.nodes,
+                    "edges": stats.edges,
+                    "elapsed_ms": stats.elapsed_ms,
+                }))
+            }
             "rgraphd/status" => engine.call_tool("graph_stats", &json!({})),
             "rgraphd/shutdown" => {
                 shutdown.store(true, Ordering::Relaxed);

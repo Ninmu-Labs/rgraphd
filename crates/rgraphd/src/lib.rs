@@ -5,6 +5,7 @@ pub mod git;
 pub mod parse;
 pub mod query;
 pub mod resolve;
+pub mod scip;
 pub mod store;
 pub mod text;
 pub mod types;

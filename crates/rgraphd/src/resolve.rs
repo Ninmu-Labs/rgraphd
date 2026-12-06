@@ -161,6 +161,8 @@ pub fn build_csr_snapshot(
     let mut by_qual: HashMap<String, Vec<u32>> = HashMap::new();
     let mut by_file_and_name: HashMap<(u32, String), u32> = HashMap::new();
     let mut rev_imports: HashMap<u64, Vec<u32>> = HashMap::new();
+    let mut type_aliases: HashMap<String, String> = HashMap::new();
+    let mut fn_return_types: HashMap<String, String> = HashMap::new();
 
     for (file_idx, entry) in entries.iter().enumerate() {
         let file_id = file_idx as u32;
@@ -224,6 +226,12 @@ pub fn build_csr_snapshot(
                         .push(file_id);
                 }
             }
+            for (alias, target) in &f.type_aliases {
+                type_aliases.entry(alias.clone()).or_insert_with(|| target.clone());
+            }
+            for (fn_name, ret_ty) in &f.fn_return_types {
+                fn_return_types.entry(fn_name.clone()).or_insert_with(|| ret_ty.clone());
+            }
         }
 
         let sym_end = nodes.len() as u32;
@@ -284,9 +292,17 @@ pub fn build_csr_snapshot(
             if (from_id as usize) >= num_nodes {
                 continue;
             }
+            let norm_qual = r.qualifier.as_deref().map(|q| {
+                let base = if let Some(fn_name) = q.strip_prefix("@ret:") {
+                    fn_return_types.get(fn_name).map(String::as_str).unwrap_or(q)
+                } else {
+                    q
+                };
+                resolve_type_alias(base, &type_aliases)
+            });
             if let Some(target_id) = resolve_target(
                 &r.target_name,
-                r.qualifier.as_deref(),
+                norm_qual.as_deref(),
                 file_id,
                 &imported_names,
                 &by_file_and_name,
@@ -343,6 +359,18 @@ pub fn build_csr_snapshot(
     }
 }
 
+fn resolve_type_alias(ty: &str, aliases: &HashMap<String, String>) -> String {
+    let mut cur = ty;
+    for _ in 0..8 {
+        if let Some(next) = aliases.get(cur) {
+            cur = next.as_str();
+        } else {
+            break;
+        }
+    }
+    cur.to_string()
+}
+
 fn resolve_target(
     name: &str,
     qualifier: Option<&str>,
@@ -352,11 +380,18 @@ fn resolve_target(
     by_qual: &HashMap<String, Vec<u32>>,
     by_name: &HashMap<String, Vec<u32>>,
 ) -> Option<u32> {
-    // 1. Exact qualified match (`Type::method` or `mod::func`).
-    if let Some(q) = qualifier {
+    // 1. Exact qualified match (`Type::method` or `Trait::method` or `mod::func`).
+    if let Some(q) = qualifier
+        && !q.starts_with("@ret:")
+    {
         let qual = format!("{q}::{name}");
         if let Some(ids) = by_qual.get(&qual) {
             return ids.first().copied();
+        }
+        // If `q` is a known type/trait symbol in the graph, do not fall back to an
+        // unrelated type's method with the same name (prevents false positives on overloads).
+        if by_name.contains_key(q) {
+            return None;
         }
     }
     // 2. Same-file definition.

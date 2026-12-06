@@ -62,6 +62,13 @@ enum Cmd {
         #[arg(default_value = "{}")]
         args: String,
     },
+    /// Ingest an offline `index.scip` (e.g. from `rust-analyzer scip .`) into a repo's CSR snapshot.
+    IngestScip {
+        scip: PathBuf,
+        repo: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+    },
     /// Run the M0 benchmark (cold index, warm re-index, worktree deltas, query latency).
     Bench {
         path: PathBuf,
@@ -204,6 +211,39 @@ fn main() -> Result<()> {
                 json!({ "name": tool, "arguments": parsed_args }),
             )?;
             println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        Cmd::IngestScip { scip, repo, name } => {
+            let root = git::primary_repo_root(&repo)
+                .unwrap_or_else(|_| fs::canonicalize(&repo).unwrap_or(repo));
+            let repo_name = name.unwrap_or_else(|| {
+                root.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "repo".to_string())
+            });
+            if is_daemon_running(&data_dir) {
+                let res = rpc_call(
+                    &data_dir,
+                    "rgraphd/ingest_scip",
+                    json!({ "scip": scip, "repo": root, "name": repo_name }),
+                )?;
+                println!("{}", serde_json::to_string_pretty(&res)?);
+                return Ok(());
+            }
+            let snap_path = snapshot_path_for(&data_dir, &repo_name, 1);
+            let (snap, stats) = rgraphd::scip::ingest_scip(&scip, &repo_name, &root, &snap_path)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "repo": repo_name,
+                    "source": "scip",
+                    "files": stats.files,
+                    "nodes": stats.nodes,
+                    "edges": stats.edges,
+                    "csr_bytes": snap.disk_bytes(),
+                    "elapsed_ms": stats.elapsed_ms,
+                }))?
+            );
             Ok(())
         }
         Cmd::Bench { path, worktrees, threads } => run_bench(&data_dir, &path, worktrees.as_deref(), threads),

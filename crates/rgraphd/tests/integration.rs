@@ -246,3 +246,216 @@ fn daemon_unix_socket_mcp_roundtrip() {
     let _ = rpc_call(&data_dir, "rgraphd/shutdown", json!({})).unwrap();
     handle.join().unwrap();
 }
+
+#[test]
+fn semantic_lite_resolves_macros_overloads_aliases_generics_and_derives() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("sem-repo");
+    let data_dir = tmp.path().join("sem-data");
+    fs::create_dir_all(repo_dir.join("src")).unwrap();
+    fs::write(
+        repo_dir.join("src/lib.rs"),
+        r#"
+pub mod inner {
+    pub struct Secret;
+    impl Secret {
+        pub fn run(&self) -> i32 { 7 }
+    }
+}
+pub mod mid {
+    pub use crate::inner::Secret as PublicAlias;
+}
+pub trait Runner { fn execute(&self) -> i32; }
+pub trait MyClone { fn dup(&self); }
+pub struct Alpha;
+pub struct Beta;
+pub type EngineAlias = Alpha;
+
+impl Alpha {
+    pub fn process(&self) -> i32 { 1 }
+    pub fn helper(&self) -> i32 { Self::process(self) }
+}
+impl Beta {
+    pub fn process(&self) -> i32 { 2 }
+}
+pub fn make_beta() -> Beta { Beta }
+pub fn target_fn() -> i32 { 99 }
+
+macro_rules! define_handler {
+    ($name:ident) => {
+        pub fn $name() -> i32 { target_fn() }
+    };
+}
+macro_rules! invoke_target {
+    ($fn_name:ident) => { $fn_name() };
+}
+macro_rules! impl_runner {
+    ($ty:ident) => {
+        pub struct $ty;
+        impl Runner for $ty {
+            fn execute(&self) -> i32 { 42 }
+        }
+    };
+}
+
+define_handler!(alpha_handler);
+impl_runner!(MacroWorker);
+
+#[derive(MyClone)]
+pub struct DerivedItem;
+
+pub fn c1() -> i32 { alpha_handler() }
+pub fn c2() -> i32 { invoke_target!(target_fn) }
+pub fn c4(a: &Alpha) -> i32 { a.process() }
+pub fn c5() -> i32 { let b = make_beta(); b.process() }
+pub fn c6<T: Runner>(x: &T) -> i32 { x.execute() }
+pub fn c7(e: &EngineAlias) -> i32 { e.process() }
+pub fn c8(p: &mid::PublicAlias) -> i32 { p.run() }
+"#,
+    )
+    .unwrap();
+    git(&repo_dir, &["init", "-b", "main"]);
+    git(&repo_dir, &["add", "."]);
+    git(&repo_dir, &["commit", "-m", "init"]);
+
+    let store = Arc::new(BlobStore::open(&data_dir).unwrap());
+    let text = Arc::new(TextIndex::open(&data_dir).unwrap());
+    let pool = build_parse_pool(2).unwrap();
+    let snap_path = snapshot_path_for(&data_dir, "sem-repo", 1);
+    let (snap, _) =
+        resolve::index_repository("sem-repo", &repo_dir, &store, &snap_path, &pool).unwrap();
+    let engine = QueryEngine::new(data_dir, store, text);
+    engine.insert_snapshot(snap);
+
+    let callers_of = |id: &str| -> String {
+        engine
+            .call_tool("get_callers", &json!({"id": id, "depth": 1, "compact": true}))
+            .unwrap()
+            .to_string()
+    };
+    let impls_of = |id: &str| -> String {
+        engine
+            .call_tool("find_implementations", &json!({"id": id}))
+            .unwrap()
+            .to_string()
+    };
+
+    // C1: macro_rules! generated fn def
+    assert!(callers_of("src/lib.rs::alpha_handler").contains("src/lib.rs::c1"));
+    // C2: macro_rules! generated call site
+    assert!(callers_of("src/lib.rs::target_fn").contains("src/lib.rs::c2"));
+    // C3: macro_rules! generated impl Trait for Type
+    assert!(impls_of("src/lib.rs::Runner").contains("MacroWorker"));
+    // C4, C7, C9: Alpha::process called by c4, c7 (type alias), Alpha::helper (Self::), NOT c5
+    let alpha_callers = callers_of("src/lib.rs::Alpha::process");
+    assert!(alpha_callers.contains("src/lib.rs::c4"));
+    assert!(alpha_callers.contains("src/lib.rs::c7"));
+    assert!(alpha_callers.contains("src/lib.rs::Alpha::helper"));
+    assert!(!alpha_callers.contains("src/lib.rs::c5"), "false positive on Beta::process: {alpha_callers}");
+    // C5: Beta::process called by c5 (let b = make_beta()), NOT c4 or c7
+    let beta_callers = callers_of("src/lib.rs::Beta::process");
+    assert!(beta_callers.contains("src/lib.rs::c5"));
+    assert!(!beta_callers.contains("src/lib.rs::c4"));
+    assert!(!beta_callers.contains("src/lib.rs::c7"));
+    // C6: generic trait bound <T: Runner>
+    assert!(callers_of("src/lib.rs::Runner::execute").contains("src/lib.rs::c6"));
+    // C8: pub use re-export rename
+    assert!(callers_of("src/lib.rs::Secret::run").contains("src/lib.rs::c8"));
+    // C10: #[derive(MyClone)] attribute
+    assert!(impls_of("src/lib.rs::MyClone").contains("DerivedItem"));
+}
+
+#[test]
+fn scip_ingest_builds_queryable_csr_snapshot() {
+    fn pb_varint(mut v: u64, out: &mut Vec<u8>) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+    fn pb_bytes(field: u32, data: &[u8], out: &mut Vec<u8>) {
+        pb_varint(((field as u64) << 3) | 2, out);
+        pb_varint(data.len() as u64, out);
+        out.extend_from_slice(data);
+    }
+    fn pb_u64(field: u32, v: u64, out: &mut Vec<u8>) {
+        pb_varint((field as u64) << 3, out);
+        pb_varint(v, out);
+    }
+    fn encode_occ(line: u64, sym: &str, def: bool) -> Vec<u8> {
+        let mut o = Vec::new();
+        pb_u64(1, line, &mut o);
+        pb_u64(1, 0, &mut o);
+        pb_u64(1, 10, &mut o);
+        pb_bytes(2, sym.as_bytes(), &mut o);
+        if def {
+            pb_u64(3, 1, &mut o);
+        }
+        o
+    }
+
+    // Build minimal valid SCIP Index: `callee()`, `caller()` calling `callee()`, `Worker` impl `Runner`.
+    let sym_callee = "rust-analyzer cargo demo 0.1.0 callee().";
+    let sym_caller = "rust-analyzer cargo demo 0.1.0 caller().";
+    let sym_trait = "rust-analyzer cargo demo 0.1.0 Runner#";
+    let sym_worker = "rust-analyzer cargo demo 0.1.0 Worker#";
+
+    let mut rel = Vec::new();
+    pb_bytes(1, sym_trait.as_bytes(), &mut rel);
+    pb_u64(3, 1, &mut rel); // is_implementation = true
+
+    let mut sym_info = Vec::new();
+    pb_bytes(1, sym_worker.as_bytes(), &mut sym_info);
+    pb_bytes(4, &rel, &mut sym_info);
+
+    let mut doc = Vec::new();
+    pb_bytes(1, b"src/lib.rs", &mut doc);
+    pb_bytes(2, &encode_occ(0, sym_trait, true), &mut doc);
+    pb_bytes(2, &encode_occ(2, sym_worker, true), &mut doc);
+    pb_bytes(2, &encode_occ(4, sym_callee, true), &mut doc);
+    pb_bytes(2, &encode_occ(8, sym_caller, true), &mut doc);
+    pb_bytes(2, &encode_occ(9, sym_callee, false), &mut doc); // call inside caller()
+    pb_bytes(3, &sym_info, &mut doc);
+
+    let mut index = Vec::new();
+    pb_bytes(2, &doc, &mut index);
+
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("scip-repo");
+    let data_dir = tmp.path().join("scip-data");
+    fs::create_dir_all(repo_dir.join("src")).unwrap();
+    fs::write(repo_dir.join("src/lib.rs"), "\n".repeat(15)).unwrap();
+    let scip_file = tmp.path().join("index.scip");
+    fs::write(&scip_file, &index).unwrap();
+
+    let snap_path = snapshot_path_for(&data_dir, "scip-repo", 1);
+    let (snap, stats) =
+        rgraphd::scip::ingest_scip(&scip_file, "scip-repo", &repo_dir, &snap_path).unwrap();
+    assert_eq!(stats.files, 1);
+    assert_eq!(stats.nodes, 4);
+    assert!(stats.edges >= 2);
+
+    let store = Arc::new(BlobStore::open(&data_dir).unwrap());
+    let text = Arc::new(TextIndex::open(&data_dir).unwrap());
+    let engine = QueryEngine::new(data_dir, store, text);
+    engine.insert_snapshot(snap);
+
+    let callers = engine
+        .call_tool("get_callers", &json!({"id": "src/lib.rs::callee", "compact": true}))
+        .unwrap()
+        .to_string();
+    assert!(callers.contains("src/lib.rs::caller"), "expected SCIP caller: {callers}");
+
+    let impls = engine
+        .call_tool("find_implementations", &json!({"id": "src/lib.rs::Runner"}))
+        .unwrap()
+        .to_string();
+    assert!(impls.contains("Worker"), "expected SCIP impl: {impls}");
+}

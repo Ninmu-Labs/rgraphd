@@ -2,7 +2,9 @@
 
 use crate::types::{BlobHash, EdgeKind, FileFacts, Lang, RawImport, RawRef, RawSymbol, SymKind};
 use sha1::{Digest, Sha1};
+use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use tree_sitter::{Language, Node, Parser};
 
 /// Compute the 20-byte Git blob SHA-1: `sha1("blob <len>\0" + bytes)`.
@@ -35,17 +37,21 @@ thread_local! {
 /// Parse source bytes into path-independent `FileFacts`.
 pub fn extract_facts(lang: Lang, source: &[u8]) -> FileFacts {
     let line_count = source.iter().filter(|&&b| b == b'\n').count() as u32 + 1;
-    let tree = PARSER.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        if guard.0 != Some(lang) {
-            if guard.1.set_language(&ts_language(lang)).is_err() {
-                return None;
-            }
-            guard.0 = Some(lang);
+    // E04: Expand simple in-file `macro_rules!` invocations before parsing (0 overhead if absent).
+    let effective: Cow<'_, [u8]> = if lang == Lang::Rust
+        && source.windows(12).any(|w| w == b"macro_rules!")
+        && let Ok(s) = std::str::from_utf8(source)
+    {
+        match expand_rust_macro_rules(s) {
+            Some(expanded) => Cow::Owned(expanded.into_bytes()),
+            None => Cow::Borrowed(source),
         }
-        guard.1.parse(source, None)
-    });
+    } else {
+        Cow::Borrowed(source)
+    };
+    let src_bytes: &[u8] = effective.as_ref();
 
+    let tree = parse_with_tls(lang, src_bytes);
     let Some(tree) = tree else {
         return FileFacts {
             line_count,
@@ -54,13 +60,14 @@ pub fn extract_facts(lang: Lang, source: &[u8]) -> FileFacts {
     };
 
     let mut ctx = ExtractCtx {
-        src: source,
+        src: src_bytes,
         facts: FileFacts {
             line_count,
             ..Default::default()
         },
         scope_stack: Vec::new(),
         parent_stack: Vec::new(),
+        local_env: HashMap::new(),
     };
 
     let root = tree.root_node();
@@ -75,11 +82,26 @@ pub fn extract_facts(lang: Lang, source: &[u8]) -> FileFacts {
     ctx.facts
 }
 
+fn parse_with_tls(lang: Lang, source: &[u8]) -> Option<tree_sitter::Tree> {
+    PARSER.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.0 != Some(lang) {
+            if guard.1.set_language(&ts_language(lang)).is_err() {
+                return None;
+            }
+            guard.0 = Some(lang);
+        }
+        guard.1.parse(source, None)
+    })
+}
+
 struct ExtractCtx<'a> {
     src: &'a [u8],
     facts: FileFacts,
     scope_stack: Vec<u32>,
     parent_stack: Vec<String>,
+    /// Per-function variable -> resolved type (or `@ret:<fn>` for cross-file return inference).
+    local_env: HashMap<String, String>,
 }
 
 impl<'a> ExtractCtx<'a> {
@@ -163,7 +185,7 @@ impl<'a> ExtractCtx<'a> {
     fn walk_rust(&mut self, node: Node, in_test_mod: bool) {
         let kind = node.kind();
         match kind {
-            "function_item" => {
+            "function_item" | "function_signature_item" => {
                 if let Some(name_node) = node.child_by_field_name("name") {
                     let name = self.text(name_node).to_string();
                     let exported = has_rust_pub(node);
@@ -173,6 +195,12 @@ impl<'a> ExtractCtx<'a> {
                     } else {
                         SymKind::Method
                     };
+                    if let Some(ret) = node.child_by_field_name("return_type") {
+                        let rty = last_ident(self.text(ret));
+                        if !rty.is_empty() && !is_rust_builtin_type(&rty) {
+                            self.facts.fn_return_types.push((name.clone(), rty));
+                        }
+                    }
                     let idx = self.push_sym(RawSymbol {
                         name,
                         parent: self.current_parent(),
@@ -184,14 +212,18 @@ impl<'a> ExtractCtx<'a> {
                         exported,
                         is_test,
                     });
+                    let saved_env = std::mem::take(&mut self.local_env);
+                    self.seed_rust_fn_env(node);
                     self.scope_stack.push(idx);
                     self.walk_rust_children(node, is_test);
                     self.scope_stack.pop();
+                    self.local_env = saved_env;
                     return;
                 }
             }
             "struct_item" | "enum_item" | "trait_item" | "type_item" | "const_item" | "static_item" => {
                 if let Some(name_node) = node.child_by_field_name("name") {
+                    let sym_name = self.text(name_node).to_string();
                     let sym_kind = match kind {
                         "struct_item" => SymKind::Struct,
                         "enum_item" => SymKind::Enum,
@@ -199,8 +231,16 @@ impl<'a> ExtractCtx<'a> {
                         "type_item" => SymKind::TypeAlias,
                         _ => SymKind::Const,
                     };
+                    if kind == "type_item"
+                        && let Some(ty_n) = node.child_by_field_name("type")
+                    {
+                        let target = last_ident(self.text(ty_n));
+                        if !target.is_empty() {
+                            self.facts.type_aliases.push((sym_name.clone(), target));
+                        }
+                    }
                     let idx = self.push_sym(RawSymbol {
-                        name: self.text(name_node).to_string(),
+                        name: sym_name.clone(),
                         parent: self.current_parent(),
                         kind: sym_kind,
                         signature: self.first_line_sig(node),
@@ -210,8 +250,26 @@ impl<'a> ExtractCtx<'a> {
                         exported: has_rust_pub(node),
                         is_test: in_test_mod,
                     });
+                    if matches!(kind, "struct_item" | "enum_item") {
+                        let line = node.start_position().row as u32 + 1;
+                        for tr in extract_rust_derives(node, self.src) {
+                            self.facts.refs.push(RawRef {
+                                from_sym: Some(idx),
+                                target_name: tr,
+                                qualifier: None,
+                                kind: EdgeKind::Implements,
+                                line,
+                            });
+                        }
+                    }
                     self.scope_stack.push(idx);
-                    self.walk_rust_children(node, in_test_mod);
+                    if kind == "trait_item" {
+                        self.parent_stack.push(sym_name);
+                        self.walk_rust_children(node, in_test_mod);
+                        self.parent_stack.pop();
+                    } else {
+                        self.walk_rust_children(node, in_test_mod);
+                    }
                     self.scope_stack.pop();
                     return;
                 }
@@ -291,18 +349,58 @@ impl<'a> ExtractCtx<'a> {
                     .trim()
                     .trim_end_matches(';')
                     .trim();
+                let alias_pair = cleaned.split_once(" as ").and_then(|(lhs, rhs)| {
+                    let orig = last_ident(lhs);
+                    let alias = rhs.trim().to_string();
+                    (!orig.is_empty() && !alias.is_empty() && alias != "_").then_some((alias, orig))
+                });
                 let names = extract_rust_use_names(cleaned);
+                let path = cleaned.to_string();
+                if let Some(pair) = alias_pair {
+                    self.facts.type_aliases.push(pair);
+                }
                 self.facts.imports.push(RawImport {
-                    path: cleaned.to_string(),
+                    path,
                     names,
                     is_reexport,
                     line: node.start_position().row as u32 + 1,
                 });
                 return;
             }
+            "let_declaration" => {
+                // E02: Track local variable types (`let x: Ty = ...` or `let x = make_foo()`).
+                if let Some(pat) = node.child_by_field_name("pattern") {
+                    let var = pat.utf8_text(self.src).unwrap_or("").trim().to_string();
+                    if let Some(ty_n) = node.child_by_field_name("type") {
+                        let ty = last_ident(self.text(ty_n));
+                        if !ty.is_empty() {
+                            self.local_env.insert(var, ty);
+                        }
+                    } else if let Some(val) = node.child_by_field_name("value")
+                        && val.kind() == "call_expression"
+                        && let Some(fn_n) = val.child_by_field_name("function")
+                    {
+                        let (callee, _) = split_callee(self.text(fn_n));
+                        if !callee.is_empty() {
+                            self.local_env.insert(var, format!("@ret:{callee}"));
+                        }
+                    }
+                }
+            }
             "call_expression" => {
                 if let Some(func) = node.child_by_field_name("function") {
-                    let (target, qual) = split_callee(self.text(func));
+                    let raw = self.text(func).trim();
+                    let (target, mut qual) = split_callee(raw);
+                    if raw.contains('.') {
+                        let recv = raw.rsplit_once('.').map(|(r, _)| r.trim()).unwrap_or("");
+                        if let Some(inferred_ty) = self.local_env.get(recv) {
+                            qual = Some(inferred_ty.clone());
+                        }
+                    } else if qual.as_deref() == Some("Self")
+                        && let Some(parent_ty) = self.current_parent()
+                    {
+                        qual = Some(parent_ty);
+                    }
                     self.push_ref(
                         target,
                         qual,
@@ -342,6 +440,41 @@ impl<'a> ExtractCtx<'a> {
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
             self.walk_rust(child, in_test_mod);
+        }
+    }
+
+    fn seed_rust_fn_env(&mut self, fn_node: Node) {
+        let mut generic_bounds: HashMap<String, String> = HashMap::new();
+        if let Some(tp) = fn_node.child_by_field_name("type_parameters") {
+            let ttext = self.text(tp);
+            for part in ttext.trim_matches(|c| c == '<' || c == '>').split(',') {
+                if let Some((gvar, bound)) = part.split_once(':') {
+                    let b = last_ident(bound.split('+').next().unwrap_or(bound));
+                    if !b.is_empty() {
+                        generic_bounds.insert(gvar.trim().to_string(), b);
+                    }
+                }
+            }
+        }
+        if let Some(params) = fn_node.child_by_field_name("parameters") {
+            let mut pc = params.walk();
+            for p in params.children(&mut pc) {
+                if p.kind() == "parameter"
+                    && let Some(pat) = p.child_by_field_name("pattern")
+                    && let Some(ty_n) = p.child_by_field_name("type")
+                {
+                    let var = self.text(pat).trim().to_string();
+                    let raw_ty = last_ident(self.text(ty_n));
+                    let resolved = generic_bounds.get(&raw_ty).cloned().unwrap_or(raw_ty);
+                    if !var.is_empty() && !resolved.is_empty() {
+                        self.local_env.insert(var, resolved);
+                    }
+                } else if p.kind() == "self_parameter"
+                    && let Some(parent_ty) = self.current_parent()
+                {
+                    self.local_env.insert("self".to_string(), parent_ty);
+                }
+            }
         }
     }
 
@@ -984,4 +1117,117 @@ fn first_elixir_fn_name(call_node: Node, src: &[u8]) -> String {
     let arg = first_elixir_arg_name(call_node, src);
     // e.g. `foo(a, b) when ...` -> `foo`
     arg.split(['(', ' ', ',']).next().unwrap_or("").trim().to_string()
+}
+
+/// Extract trait names from preceding `#[derive(TraitA, TraitB)]` attributes on a Rust item.
+fn extract_rust_derives(node: Node, src: &[u8]) -> Vec<String> {
+    let mut traits = Vec::new();
+    let mut cur = node.prev_sibling();
+    while let Some(prev) = cur {
+        if prev.kind() == "attribute_item" {
+            let t = prev.utf8_text(src).unwrap_or("");
+            if let Some(rest) = t.split("derive(").nth(1)
+                && let Some(inner) = rest.split(')').next()
+            {
+                for part in inner.split(',') {
+                    let tr = last_ident(part);
+                    if !tr.is_empty() {
+                        traits.push(tr);
+                    }
+                }
+            }
+            cur = prev.prev_sibling();
+        } else {
+            break;
+        }
+    }
+    traits
+}
+
+/// Lightweight in-file `macro_rules!` expander for simple `($x:ident|ty|expr) => { ... }` rules.
+fn expand_rust_macro_rules(src: &str) -> Option<String> {
+    let bytes = src.as_bytes();
+    let tree = parse_with_tls(Lang::Rust, bytes)?;
+    let root = tree.root_node();
+
+    let mut macros: HashMap<String, (String, String)> = HashMap::new();
+    let mut cursor = root.walk();
+    for child in root.children(&mut cursor) {
+        if child.kind() == "macro_definition"
+            && let Some(name_n) = child.child_by_field_name("name")
+        {
+            let mname = name_n.utf8_text(bytes).unwrap_or("").to_string();
+            let full = child.utf8_text(bytes).unwrap_or("");
+            if let Some(arrow) = full.find("=>") {
+                let lhs = &full[..arrow];
+                let rhs = &full[arrow + 2..];
+                if let Some(dollar) = lhs.find('$') {
+                    let param: String = lhs[dollar + 1..]
+                        .chars()
+                        .take_while(|c| c.is_alphanumeric() || *c == '_')
+                        .collect();
+                    if let Some(b_start) = rhs.find('{')
+                        && let Some(b_end) = rhs.rfind('}')
+                        && b_end > b_start
+                    {
+                        let inner = rhs[b_start + 1..b_end].trim();
+                        let body = inner
+                            .rsplit_once('}')
+                            .map(|(before, _)| before.trim())
+                            .unwrap_or(inner)
+                            .to_string();
+                        if !param.is_empty() && !body.is_empty() {
+                            macros.insert(mname, (param, body));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if macros.is_empty() {
+        return None;
+    }
+
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    collect_rust_macro_invocations(root, bytes, &macros, &mut replacements);
+    if replacements.is_empty() {
+        return None;
+    }
+    replacements.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let mut expanded = src.to_string();
+    for (s, e, rep) in replacements {
+        if e <= expanded.len() && s <= e && expanded.is_char_boundary(s) && expanded.is_char_boundary(e) {
+            expanded.replace_range(s..e, &rep);
+        }
+    }
+    Some(expanded)
+}
+
+fn collect_rust_macro_invocations(
+    node: Node,
+    bytes: &[u8],
+    macros: &HashMap<String, (String, String)>,
+    out: &mut Vec<(usize, usize, String)>,
+) {
+    if node.kind() == "macro_invocation"
+        && let Some(m) = node.child_by_field_name("macro")
+    {
+        let mname = m.utf8_text(bytes).unwrap_or("");
+        if let Some((param, body)) = macros.get(mname) {
+            let full = node.utf8_text(bytes).unwrap_or("");
+            if let Some(open) = full.find('(')
+                && let Some(close) = full.rfind(')')
+                && close > open
+            {
+                let arg = full[open + 1..close].trim();
+                let replaced = body.replace(&format!("${param}"), arg);
+                out.push((node.start_byte(), node.end_byte(), replaced));
+                return;
+            }
+        }
+    }
+    let mut c = node.walk();
+    for child in node.children(&mut c) {
+        collect_rust_macro_invocations(child, bytes, macros, out);
+    }
 }
