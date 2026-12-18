@@ -29,13 +29,36 @@ pub(crate) struct Hunk {
     end_line: u32,
 }
 
+pub(crate) struct MappedSnapshot {
+    inner: Option<GraphSnapshot>,
+    disk: Arc<Mutex<DiskCache>>,
+    entry_id: u64,
+}
+
+impl std::ops::Deref for MappedSnapshot {
+    type Target = GraphSnapshot;
+
+    fn deref(&self) -> &Self::Target {
+        self.inner.as_ref().expect("snapshot available until drop")
+    }
+}
+
+impl Drop for MappedSnapshot {
+    fn drop(&mut self) {
+        // Release the memory mapping first so the kernel can reclaim unlinked blocks
+        // before crediting the bytes back to DiskCache.
+        drop(self.inner.take());
+        self.disk.lock().unpin(self.entry_id);
+    }
+}
+
 pub(crate) struct Index {
     pub root: PathBuf,
-    disk: Mutex<DiskCache>,
+    disk: Arc<Mutex<DiskCache>>,
     cache_bytes: usize,
     cold_indexes: ColdIndexes,
     locks: Vec<Mutex<()>>,
-    snapshots: Mutex<lru::LruCache<String, Arc<GraphSnapshot>>>,
+    snapshots: Mutex<lru::LruCache<String, Arc<MappedSnapshot>>>,
 }
 
 impl Index {
@@ -48,7 +71,7 @@ impl Index {
     ) -> Self {
         Self {
             root,
-            disk: Mutex::new(disk),
+            disk: Arc::new(Mutex::new(disk)),
             cache_bytes,
             cold_indexes: ColdIndexes {
                 available: Mutex::new(max_concurrent_indexes.get()),
@@ -84,7 +107,7 @@ impl Index {
         id: &str,
         repo: &gix::Repository,
         oid: &str,
-    ) -> Result<Arc<GraphSnapshot>> {
+    ) -> Result<Arc<MappedSnapshot>> {
         validate_oid(oid)?;
         let oid = oid.to_ascii_lowercase();
         let _guard = self.lock(id);
@@ -98,20 +121,30 @@ impl Index {
         {
             return Ok(Arc::clone(snapshot));
         }
-        let (dir, path) = {
+        let (dir, path, hit) = {
             let mut disk = self.disk.lock();
             let dir = disk.repo_dir(id)?;
             let path = dir.join(filename);
             if disk.has(&path) {
-                let snapshot = GraphSnapshot::open(id.into(), repo.git_dir().into(), path.clone())?;
-                if snapshot.has_module_import_index() {
-                    lookup_commit(repo, &oid)?.tree()?;
-                    return Ok(self.remember(id, snapshot));
+                let mapped = self.open_pinned(&mut disk, id, repo.git_dir(), path.clone())?;
+                if mapped.has_module_import_index() {
+                    (dir, path, Some(mapped))
+                } else {
+                    disk.evict(&path)?;
+                    // Drop `mapped` after releasing `disk` to avoid re-locking `self.disk`.
+                    drop(disk);
+                    drop(mapped);
+                    let disk = self.disk.lock();
+                    (disk.repo_dir(id)?, path, None)
                 }
-                disk.evict(&path)?;
+            } else {
+                (dir, path, None)
             }
-            (dir, path)
         };
+        if let Some(mapped) = hit {
+            lookup_commit(repo, &oid)?.tree()?;
+            return Ok(self.remember(id, mapped));
+        }
 
         let _permit = self.cold_indexes.acquire();
         let tree = lookup_commit(repo, &oid)?.tree()?;
@@ -146,69 +179,152 @@ impl Index {
         }
         drop(object_ids);
         if !fresh.is_empty() {
-            let mut disk = self.disk.lock();
-            let allowance = disk.blob_write_allowance(&store_path)?;
-            let mut encoded_bytes = 0;
-            let mut cacheable = Vec::new();
-            for key in fresh {
-                encoded_bytes += bincode::serialized_size(&facts[&key])? + 64;
-                if encoded_bytes > allowance {
-                    break;
+            let mut evicted_idle = Vec::new();
+            let (accounted, result) = {
+                let mut disk = self.disk.lock();
+                let allowance = disk.blob_write_allowance(&store_path)?;
+                let mut encoded_bytes = 0;
+                let mut cacheable = Vec::new();
+                for key in fresh {
+                    encoded_bytes += bincode::serialized_size(&facts[&key])? + 64;
+                    if encoded_bytes > allowance {
+                        break;
+                    }
+                    cacheable.push(key);
                 }
-                cacheable.push(key);
-            }
-            if !cacheable.is_empty() {
-                let result = BlobStore::open_bare(&store_dir, self.cache_bytes).and_then(|store| {
-                    store.put_facts(cacheable.into_iter().map(|key| (key, &facts[&key])))
-                });
-                let accounted = disk.update_blob_store(&store_path);
-                self.prune_snapshots(&disk);
-                accounted?;
-                result?;
-            }
+                if !cacheable.is_empty() {
+                    let result =
+                        BlobStore::open_bare(&store_dir, self.cache_bytes).and_then(|store| {
+                            store.put_facts(cacheable.into_iter().map(|key| (key, &facts[&key])))
+                        });
+                    let accounted = disk.update_blob_store(&store_path);
+                    evicted_idle = self.detach_evicted_snapshots(&disk);
+                    (accounted, result)
+                } else {
+                    (Ok(()), Ok(()))
+                }
+            };
+            drop(evicted_idle);
+            accounted?;
+            result?;
         }
         let commit = oid_to_bytes(gix::ObjectId::from_hex(oid.as_bytes())?);
         let builder = build_csr_snapshot(commit, &entries, &facts);
         drop(facts);
         drop(entries);
-        let mut disk = self.disk.lock();
-        let saved = disk.write(&path, builder.disk_size(), || builder.write_atomic(&path));
-        self.prune_snapshots(&disk);
-        saved?;
-        Ok(self.remember(
-            id,
-            GraphSnapshot::open(id.into(), repo.git_dir().into(), path)?,
-        ))
+        let mapped = self.write_with_reclaim(
+            &path,
+            builder.disk_size(),
+            || builder.write_atomic(&path),
+            |disk| self.open_pinned(disk, id, repo.git_dir(), path.clone()),
+        )?;
+        Ok(self.remember(id, mapped))
     }
 
-    fn remember(&self, id: &str, snapshot: GraphSnapshot) -> Arc<GraphSnapshot> {
+    fn open_pinned(
+        &self,
+        disk: &mut DiskCache,
+        id: &str,
+        repo_root: &Path,
+        path: PathBuf,
+    ) -> Result<MappedSnapshot> {
+        let entry_id = disk.pin(&path)?;
+        match GraphSnapshot::open(id.into(), repo_root.into(), path) {
+            Ok(inner) => Ok(MappedSnapshot {
+                inner: Some(inner),
+                disk: Arc::clone(&self.disk),
+                entry_id,
+            }),
+            Err(error) => {
+                disk.unpin(entry_id);
+                Err(error)
+            }
+        }
+    }
+
+    fn write_with_reclaim<T>(
+        &self,
+        path: &Path,
+        bytes: u64,
+        mut write: impl FnMut() -> Result<()>,
+        after: impl FnOnce(&mut DiskCache) -> Result<T>,
+    ) -> Result<T> {
+        if self.disk.lock().needs_trim(bytes, Some(path)) {
+            self.reclaim_idle_snapshots();
+        }
+        for attempt in 0..2 {
+            let (saved, evicted_idle): (Result<()>, _) = {
+                let mut disk = self.disk.lock();
+                let saved = disk.write(path, bytes, &mut write);
+                let evicted_idle = self.detach_evicted_snapshots(&disk);
+                match saved {
+                    Ok(()) => {
+                        let value = after(&mut disk);
+                        drop(disk);
+                        drop(evicted_idle);
+                        return value;
+                    }
+                    Err(error) => (Err(error), evicted_idle),
+                }
+            };
+            drop(evicted_idle);
+            if attempt == 0 && self.reclaim_idle_snapshots() {
+                continue;
+            }
+            return Err(saved.unwrap_err());
+        }
+        unreachable!()
+    }
+
+    fn reclaim_idle_snapshots(&self) -> bool {
+        let idle: Vec<Arc<MappedSnapshot>> = {
+            let mut snapshots = self.snapshots.lock();
+            let keys: Vec<String> = snapshots
+                .iter()
+                .filter(|(_, snapshot)| Arc::strong_count(snapshot) == 1)
+                .map(|(id, _)| id.clone())
+                .collect();
+            keys.into_iter()
+                .filter_map(|id| snapshots.pop(&id))
+                .collect()
+        };
+        let reclaimed = !idle.is_empty();
+        drop(idle);
+        reclaimed
+    }
+
+    fn remember(&self, id: &str, snapshot: MappedSnapshot) -> Arc<MappedSnapshot> {
         let snapshot = Arc::new(snapshot);
-        self.snapshots.lock().put(id.into(), Arc::clone(&snapshot));
+        let displaced = self.snapshots.lock().put(id.into(), Arc::clone(&snapshot));
+        drop(displaced);
         snapshot
     }
 
-    fn prune_snapshots(&self, disk: &DiskCache) {
+    fn detach_evicted_snapshots(&self, disk: &DiskCache) -> Vec<Arc<MappedSnapshot>> {
         let mut snapshots = self.snapshots.lock();
         let evicted: Vec<_> = snapshots
             .iter()
             .filter(|(_, snapshot)| !disk.has(&snapshot.path))
             .map(|(id, _)| id.clone())
             .collect();
-        for id in evicted {
-            snapshots.pop(&id);
-        }
+        evicted
+            .into_iter()
+            .filter_map(|id| snapshots.pop(&id))
+            .collect()
     }
 
     pub fn persist_scip(&self, id: &str, oid: &str, bytes: &[u8]) -> Result<()> {
-        let mut disk = self.disk.lock();
-        let destination = disk
+        let destination = self
+            .disk
+            .lock()
             .repo_dir(id)?
             .join(format!("{}.scip", oid.to_ascii_lowercase()));
-        let saved = disk.write(&destination, bytes.len() as u64, || {
-            write_atomic(&destination, "scip.tmp", |file| file.write_all(bytes))
-        });
-        self.prune_snapshots(&disk);
-        saved
+        self.write_with_reclaim(
+            &destination,
+            bytes.len() as u64,
+            || write_atomic(&destination, "scip.tmp", |file| file.write_all(bytes)),
+            |_| Ok(()),
+        )
     }
 }
 
@@ -366,11 +482,9 @@ pub(crate) fn impact(
     head_oid: &str,
     paths: &[String],
 ) -> Result<Value> {
-    let base = lookup_commit(repo, base_oid)?;
-    let head = lookup_commit(repo, head_oid)?;
+    let base = lookup_commit(repo, base_oid)?.tree()?;
+    let head = lookup_commit(repo, head_oid)?.tree()?;
     let snapshot = index.snapshot(repo_id, repo, head_oid)?;
-    let base = base.tree()?;
-    let head = head.tree()?;
     let mut changed = BTreeSet::new();
     let mut files = BTreeSet::new();
     let mut targets = BTreeSet::new();
@@ -413,7 +527,17 @@ pub(crate) fn impact(
         }
     }
     let mut impacted = BTreeSet::new();
-    let mut graphs = vec![(None, pending, modules)];
+    traverse_impact(
+        &snapshot,
+        pending,
+        modules,
+        &changed,
+        &mut impacted,
+        &mut files,
+        &mut targets,
+    );
+    // Drop the head snapshot before loading base so impact never pins both mappings at once.
+    drop(snapshot);
     if !deleted.is_empty() {
         let base_snapshot = index.snapshot(repo_id, repo, base_oid)?;
         let mut pending = Vec::new();
@@ -423,64 +547,15 @@ pub(crate) fn impact(
             pending.extend(seeds(&base_snapshot, path, &names));
             modules.extend_from_slice(base_snapshot.files_importing_module(path));
         }
-        graphs.push((Some(base_snapshot), pending, modules));
-    }
-    for (graph, mut pending, mut modules) in graphs {
-        let graph = graph.as_deref().unwrap_or(&snapshot);
-        let mut seen = HashSet::new();
-        let mut imported = HashSet::new();
-        while !pending.is_empty() || !modules.is_empty() {
-            while let Some(file_id) = modules.pop() {
-                if imported.insert(file_id) {
-                    let path = graph.file_path(file_id);
-                    files.insert(path.to_owned());
-                    let file = &graph.files()[file_id as usize];
-                    pending.extend(file.sym_start..file.sym_end);
-                    modules.extend_from_slice(graph.files_importing_module(path));
-                }
-            }
-            let Some(id) = pending.pop() else { break };
-            if !seen.insert(id) {
-                continue;
-            }
-            let node = &graph.nodes()[id as usize];
-            let path = graph.file_path(node.file_id);
-            let name = qualified(path, graph.get_str(node.qual_str));
-            if !changed.contains(&name) {
-                impacted.insert(name.clone());
-            }
-            if node.flags & FLAG_IS_TEST != 0 {
-                targets.insert(name);
-            }
-            files.insert(path.to_owned());
-            modules.extend_from_slice(graph.files_importing_module(path));
-            // The original name index provides an approximation for languages whose
-            // imports are not resolved to repository-relative paths.
-            if !matches!(
-                Lang::from_path(Path::new(path)),
-                Some(Lang::TypeScript | Lang::Tsx | Lang::JavaScript)
-            ) {
-                modules.extend(
-                    graph
-                        .files_importing_name(graph.get_str(node.name_str))
-                        .iter()
-                        .copied()
-                        .filter(|file| *file != node.file_id),
-                );
-            }
-            pending.extend(
-                graph
-                    .node_incoming(id)
-                    .iter()
-                    .filter(|edge| {
-                        matches!(
-                            edge.kind(),
-                            EdgeKind::Calls | EdgeKind::References | EdgeKind::Imports
-                        )
-                    })
-                    .map(|edge| edge.target),
-            );
-        }
+        traverse_impact(
+            &base_snapshot,
+            pending,
+            modules,
+            &changed,
+            &mut impacted,
+            &mut files,
+            &mut targets,
+        );
     }
     let mut manifests = HashSet::new();
     for path in &files {
@@ -516,6 +591,71 @@ pub(crate) fn impact(
         "changed_symbols": capped(changed), "impacted_symbols": capped(impacted),
         "affected_files": capped(files), "affected_targets": capped(targets)
     }))
+}
+
+fn traverse_impact(
+    graph: &GraphSnapshot,
+    mut pending: Vec<u32>,
+    mut modules: Vec<u32>,
+    changed: &BTreeSet<String>,
+    impacted: &mut BTreeSet<String>,
+    files: &mut BTreeSet<String>,
+    targets: &mut BTreeSet<String>,
+) {
+    let mut seen = HashSet::new();
+    let mut imported = HashSet::new();
+    while !pending.is_empty() || !modules.is_empty() {
+        while let Some(file_id) = modules.pop() {
+            if imported.insert(file_id) {
+                let path = graph.file_path(file_id);
+                files.insert(path.to_owned());
+                let file = &graph.files()[file_id as usize];
+                pending.extend(file.sym_start..file.sym_end);
+                modules.extend_from_slice(graph.files_importing_module(path));
+            }
+        }
+        let Some(id) = pending.pop() else { break };
+        if !seen.insert(id) {
+            continue;
+        }
+        let node = &graph.nodes()[id as usize];
+        let path = graph.file_path(node.file_id);
+        let name = qualified(path, graph.get_str(node.qual_str));
+        if !changed.contains(&name) {
+            impacted.insert(name.clone());
+        }
+        if node.flags & FLAG_IS_TEST != 0 {
+            targets.insert(name);
+        }
+        files.insert(path.to_owned());
+        modules.extend_from_slice(graph.files_importing_module(path));
+        // The original name index provides an approximation for languages whose
+        // imports are not resolved to repository-relative paths.
+        if !matches!(
+            Lang::from_path(Path::new(path)),
+            Some(Lang::TypeScript | Lang::Tsx | Lang::JavaScript)
+        ) {
+            modules.extend(
+                graph
+                    .files_importing_name(graph.get_str(node.name_str))
+                    .iter()
+                    .copied()
+                    .filter(|file| *file != node.file_id),
+            );
+        }
+        pending.extend(
+            graph
+                .node_incoming(id)
+                .iter()
+                .filter(|edge| {
+                    matches!(
+                        edge.kind(),
+                        EdgeKind::Calls | EdgeKind::References | EdgeKind::Imports
+                    )
+                })
+                .map(|edge| edge.target),
+        );
+    }
 }
 
 fn seeds(graph: &GraphSnapshot, path: &str, names: &BTreeSet<&str>) -> Vec<u32> {

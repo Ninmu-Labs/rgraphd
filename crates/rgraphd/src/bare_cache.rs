@@ -10,6 +10,7 @@ const RETAIN_PER_KIND: usize = 4;
 const MIN_FILE_CHARGE: u64 = 4096;
 
 struct Entry {
+    id: u64,
     bytes: u64,
     written: u64,
 }
@@ -21,6 +22,8 @@ pub(crate) struct DiskCache {
     sequence: u64,
     files: BTreeMap<PathBuf, Entry>,
     oldest: BTreeMap<u64, PathBuf>,
+    pinned: BTreeMap<u64, (usize, u64)>,
+    unlinked_pinned: BTreeMap<u64, u64>,
     _lock: File,
 }
 
@@ -41,6 +44,8 @@ impl DiskCache {
             sequence: 0,
             files: BTreeMap::new(),
             oldest: BTreeMap::new(),
+            pinned: BTreeMap::new(),
+            unlinked_pinned: BTreeMap::new(),
             _lock: lock,
         };
         let mut files = Vec::new();
@@ -174,6 +179,46 @@ impl DiskCache {
         self.files.contains_key(path)
     }
 
+    pub fn pin(&mut self, path: &Path) -> Result<u64> {
+        let entry = self
+            .files
+            .get(path)
+            .context("cannot pin untracked bare cache file")?;
+        let slot = self.pinned.entry(entry.id).or_insert((0, entry.bytes));
+        slot.0 += 1;
+        Ok(entry.id)
+    }
+
+    pub fn unpin(&mut self, entry_id: u64) {
+        let mut released = false;
+        if let Some((count, _)) = self.pinned.get_mut(&entry_id) {
+            *count -= 1;
+            if *count == 0 {
+                released = true;
+            }
+        }
+        if released {
+            self.pinned.remove(&entry_id);
+            if let Some(bytes) = self.unlinked_pinned.remove(&entry_id) {
+                self.bytes -= bytes;
+            }
+        }
+    }
+
+    pub fn needs_trim(&self, bytes: u64, replacing: Option<&Path>) -> bool {
+        let replaced = replacing
+            .and_then(|path| self.files.get(path))
+            .filter(|entry| !self.pinned.contains_key(&entry.id))
+            .map_or(0, |entry| entry.bytes);
+        self.bytes - replaced + bytes.max(MIN_FILE_CHARGE) > self.limit
+    }
+
+    pub fn is_pinned(&self, path: &Path) -> bool {
+        self.files
+            .get(path)
+            .is_some_and(|entry| self.pinned.contains_key(&entry.id))
+    }
+
     pub fn evict(&mut self, path: &Path) -> Result<()> {
         match fs::remove_file(path) {
             Ok(()) => {}
@@ -181,8 +226,13 @@ impl DiskCache {
             Err(error) => return Err(error.into()),
         }
         if let Some(entry) = self.files.remove(path) {
-            self.bytes -= entry.bytes;
             self.oldest.remove(&entry.written);
+            if self.pinned.contains_key(&entry.id) {
+                // Active memory mappings retain the unlinked inode's disk blocks until unmapped.
+                self.unlinked_pinned.insert(entry.id, entry.bytes);
+            } else {
+                self.bytes -= entry.bytes;
+            }
         }
         for dir in path.ancestors().skip(1).take_while(|dir| *dir != self.root) {
             self.remove_empty_dir(dir);
@@ -193,17 +243,23 @@ impl DiskCache {
     fn record(&mut self, path: &Path, bytes: u64) {
         let bytes = bytes.max(MIN_FILE_CHARGE);
         self.sequence += 1;
+        let id = self.sequence;
         let entry = Entry {
+            id,
             bytes,
-            written: self.sequence,
+            written: id,
         };
         let previous = self.files.insert(path.to_owned(), entry);
         self.bytes += bytes;
         if let Some(previous) = previous {
-            self.bytes -= previous.bytes;
             self.oldest.remove(&previous.written);
+            if self.pinned.contains_key(&previous.id) {
+                self.unlinked_pinned.insert(previous.id, previous.bytes);
+            } else {
+                self.bytes -= previous.bytes;
+            }
         }
-        self.oldest.insert(self.sequence, path.to_owned());
+        self.oldest.insert(id, path.to_owned());
     }
 
     fn retain_recent(&mut self, path: &Path) -> Result<()> {
@@ -230,12 +286,13 @@ impl DiskCache {
     fn trim(&mut self, bytes: u64, replacing: Option<&Path>) -> Result<()> {
         let replaced = replacing
             .and_then(|path| self.files.get(path))
+            .filter(|entry| !self.pinned.contains_key(&entry.id))
             .map_or(0, |entry| entry.bytes);
         while self.bytes - replaced + bytes > self.limit {
             let path = self
                 .oldest
                 .values()
-                .find(|path| Some(path.as_path()) != replacing)
+                .find(|path| Some(path.as_path()) != replacing && !self.is_pinned(path))
                 .context("bare cache budget exhausted")?
                 .clone();
             self.evict(&path)?;
@@ -245,5 +302,58 @@ impl DiskCache {
 
     fn remove_empty_dir(&self, dir: &Path) {
         let _ = fs::remove_dir(dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evicted_pinned_file_keeps_disk_charge_until_unpinned() {
+        let root = tempfile::tempdir().unwrap();
+        let mut cache = DiskCache::open(root.path().to_path_buf(), 12 * 1024).unwrap();
+        let dir = cache.repo_dir("repo").unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        let first = dir.join(format!("{}.csr", "a".repeat(40)));
+        let second = dir.join(format!("{}.csr", "b".repeat(40)));
+
+        cache
+            .write(&first, 8 * 1024, || {
+                fs::write(&first, vec![1u8; 8 * 1024])?;
+                Ok(())
+            })
+            .unwrap();
+        let pin = cache.pin(&first).unwrap();
+
+        // While `first` is pinned by an active mmap, a second 8 KiB file cannot exceed the 12 KiB budget.
+        assert!(
+            cache
+                .write(&second, 8 * 1024, || {
+                    fs::write(&second, vec![2u8; 8 * 1024])?;
+                    Ok(())
+                })
+                .is_err()
+        );
+        // Even if explicitly unlinked, its disk blocks remain charged until unpinned.
+        cache.evict(&first).unwrap();
+        assert!(
+            cache
+                .write(&second, 8 * 1024, || {
+                    fs::write(&second, vec![2u8; 8 * 1024])?;
+                    Ok(())
+                })
+                .is_err()
+        );
+
+        // Once the mapping drops, the bytes are credited back and `second` fits.
+        cache.unpin(pin);
+        cache
+            .write(&second, 8 * 1024, || {
+                fs::create_dir_all(&dir)?;
+                fs::write(&second, vec![2u8; 8 * 1024])?;
+                Ok(())
+            })
+            .unwrap();
     }
 }
