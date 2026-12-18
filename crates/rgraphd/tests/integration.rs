@@ -108,18 +108,27 @@ fn index_query_and_worktree_overlay() {
 
     // Verify core navigation, search, and meta tools.
     let sym = engine
-        .call_tool("get_symbol", &json!({"id": "src/traits.rs::helper_util", "detail": "full"}))
+        .call_tool(
+            "get_symbol",
+            &json!({"id": "src/traits.rs::helper_util", "detail": "full"}),
+        )
         .unwrap();
     assert_eq!(sym["name"], "helper_util");
     assert!(sym["caller_count"].as_u64().unwrap() >= 1);
 
     let callers = engine
-        .call_tool("get_callers", &json!({"id": "src/traits.rs::helper_util", "depth": 2}))
+        .call_tool(
+            "get_callers",
+            &json!({"id": "src/traits.rs::helper_util", "depth": 2}),
+        )
         .unwrap();
     assert!(callers["count"].as_u64().unwrap() >= 1);
 
     let impls = engine
-        .call_tool("find_implementations", &json!({"id": "src/traits.rs::Runner"}))
+        .call_tool(
+            "find_implementations",
+            &json!({"id": "src/traits.rs::Runner"}),
+        )
         .unwrap();
     assert_eq!(impls["implementations"].as_array().unwrap().len(), 1);
 
@@ -329,7 +338,10 @@ pub fn c8(p: &mid::PublicAlias) -> i32 { p.run() }
 
     let callers_of = |id: &str| -> String {
         engine
-            .call_tool("get_callers", &json!({"id": id, "depth": 1, "compact": true}))
+            .call_tool(
+                "get_callers",
+                &json!({"id": id, "depth": 1, "compact": true}),
+            )
             .unwrap()
             .to_string()
     };
@@ -351,7 +363,10 @@ pub fn c8(p: &mid::PublicAlias) -> i32 { p.run() }
     assert!(alpha_callers.contains("src/lib.rs::c4"));
     assert!(alpha_callers.contains("src/lib.rs::c7"));
     assert!(alpha_callers.contains("src/lib.rs::Alpha::helper"));
-    assert!(!alpha_callers.contains("src/lib.rs::c5"), "false positive on Beta::process: {alpha_callers}");
+    assert!(
+        !alpha_callers.contains("src/lib.rs::c5"),
+        "false positive on Beta::process: {alpha_callers}"
+    );
     // C5: Beta::process called by c5 (let b = make_beta()), NOT c4 or c7
     let beta_callers = callers_of("src/lib.rs::Beta::process");
     assert!(beta_callers.contains("src/lib.rs::c5"));
@@ -448,10 +463,16 @@ fn scip_ingest_builds_queryable_csr_snapshot() {
     engine.insert_snapshot(snap);
 
     let callers = engine
-        .call_tool("get_callers", &json!({"id": "src/lib.rs::callee", "compact": true}))
+        .call_tool(
+            "get_callers",
+            &json!({"id": "src/lib.rs::callee", "compact": true}),
+        )
         .unwrap()
         .to_string();
-    assert!(callers.contains("src/lib.rs::caller"), "expected SCIP caller: {callers}");
+    assert!(
+        callers.contains("src/lib.rs::caller"),
+        "expected SCIP caller: {callers}"
+    );
 
     let impls = engine
         .call_tool("find_implementations", &json!({"id": "src/lib.rs::Runner"}))

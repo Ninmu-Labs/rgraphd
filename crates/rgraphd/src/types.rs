@@ -254,9 +254,7 @@ pub const IGNORED_DIRS: &[&str] = &[
 ];
 
 pub fn is_ignored_path(rel_path: &str) -> bool {
-    rel_path
-        .split('/')
-        .any(|seg| IGNORED_DIRS.contains(&seg))
+    rel_path.split('/').any(|seg| IGNORED_DIRS.contains(&seg))
 }
 
 /// Default data directory: `~/.cache/rgraphd` (overridable via `RGRAPHD_DIR`).

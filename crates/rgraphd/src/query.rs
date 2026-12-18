@@ -3,7 +3,9 @@
 use crate::resolve::{OverlayCache, WorktreeOverlay};
 use crate::store::{BlobStore, GraphSnapshot};
 use crate::text::TextIndex;
-use crate::types::{BlobHash, EdgeKind, FLAG_EXPORTED, FLAG_IS_TEST, SymKind, blob_u32_id, hex_encode};
+use crate::types::{
+    BlobHash, EdgeKind, FLAG_EXPORTED, FLAG_IS_TEST, SymKind, blob_u32_id, hex_encode,
+};
 use anyhow::{Context, Result, bail};
 use globset::Glob;
 use parking_lot::RwLock;
@@ -53,14 +55,14 @@ impl QueryEngine {
     }
 
     /// Resolve an optional `view.root` / `view.worktree` path into a cached `WorktreeOverlay`.
-    fn resolve_overlay(
-        &self,
-        args: &Value,
-        snap: &GraphSnapshot,
-    ) -> Option<Arc<WorktreeOverlay>> {
+    fn resolve_overlay(&self, args: &Value, snap: &GraphSnapshot) -> Option<Arc<WorktreeOverlay>> {
         let wt = args
             .get("view")
-            .and_then(|v| v.get("worktree").or_else(|| v.get("root")).or_else(|| v.get("path")))
+            .and_then(|v| {
+                v.get("worktree")
+                    .or_else(|| v.get("root"))
+                    .or_else(|| v.get("path"))
+            })
             .and_then(Value::as_str)?;
         let wt_path = Path::new(wt);
         if !wt_path.exists() {
@@ -126,8 +128,12 @@ impl QueryEngine {
             let mut item = format_node_brief(&snap, sym_id);
             item["score"] = json!(score);
             if char_budget > 120
-                && let Ok(snippet) =
-                    read_lines_from_disk(&snap.repo_root.join(rel_path), n.start_line, n.end_line, 0)
+                && let Ok(snippet) = read_lines_from_disk(
+                    &snap.repo_root.join(rel_path),
+                    n.start_line,
+                    n.end_line,
+                    0,
+                )
             {
                 let take = snippet.floor_char_boundary(snippet.len().min(char_budget));
                 item["source"] = json!(&snippet[..take]);
@@ -161,7 +167,10 @@ impl QueryEngine {
             candidates.push((snap, sid, 1000u32));
         }
         for hit in self.rank_symbols(task, repo, path_filter, None, max_symbols * 2) {
-            if !candidates.iter().any(|(s, id, _)| s.repo_name == hit.0.repo_name && *id == hit.1) {
+            if !candidates
+                .iter()
+                .any(|(s, id, _)| s.repo_name == hit.0.repo_name && *id == hit.1)
+            {
                 candidates.push(hit);
             }
             if candidates.len() >= max_symbols {
@@ -179,8 +188,12 @@ impl QueryEngine {
             let mut item = format_node_brief(&snap, sym_id);
             item["score"] = json!(score);
             if char_budget > 120
-                && let Ok(src) =
-                    read_lines_from_disk(&snap.repo_root.join(rel_path), n.start_line, n.end_line, 2)
+                && let Ok(src) = read_lines_from_disk(
+                    &snap.repo_root.join(rel_path),
+                    n.start_line,
+                    n.end_line,
+                    2,
+                )
             {
                 let take = src.floor_char_boundary(src.len().min(char_budget));
                 item["source"] = json!(&src[..take]);
@@ -253,7 +266,8 @@ impl QueryEngine {
             .resolve_overlay(args, &snap)
             .map(|o| o.worktree_root.clone())
             .unwrap_or_else(|| snap.repo_root.clone());
-        let source = read_lines_from_disk(&root.join(rel_path), n.start_line, n.end_line, ctx_lines)?;
+        let source =
+            read_lines_from_disk(&root.join(rel_path), n.start_line, n.end_line, ctx_lines)?;
         Ok(json!({
             "id": snap.node_id_string(sym_id),
             "file": rel_path,
@@ -362,7 +376,14 @@ impl QueryEngine {
         if compact {
             let lines: Vec<String> = usages
                 .iter()
-                .map(|u| format!("{}:{} [{}]", u["id"].as_str().unwrap_or(""), u["line"], u["kind"].as_str().unwrap_or("")))
+                .map(|u| {
+                    format!(
+                        "{}:{} [{}]",
+                        u["id"].as_str().unwrap_or(""),
+                        u["line"],
+                        u["kind"].as_str().unwrap_or("")
+                    )
+                })
                 .collect();
             return Ok(json!({ "id": id, "count": lines.len(), "lines": lines }));
         }
@@ -658,7 +679,16 @@ impl QueryEngine {
             bail!("symbol not found: {id}");
         };
         let overlay = self.resolve_overlay(args, &snap);
-        let results = bfs_traverse(&snap, overlay.as_deref(), start_id, depth, limit, false, false, None);
+        let results = bfs_traverse(
+            &snap,
+            overlay.as_deref(),
+            start_id,
+            depth,
+            limit,
+            false,
+            false,
+            None,
+        );
         Ok(format_traversal_result(&snap, id, results, compact))
     }
 
@@ -672,7 +702,16 @@ impl QueryEngine {
             bail!("symbol not found: {id}");
         };
         let overlay = self.resolve_overlay(args, &snap);
-        let results = bfs_traverse(&snap, overlay.as_deref(), start_id, depth, limit, true, false, None);
+        let results = bfs_traverse(
+            &snap,
+            overlay.as_deref(),
+            start_id,
+            depth,
+            limit,
+            true,
+            false,
+            None,
+        );
         Ok(format_traversal_result(&snap, id, results, compact))
     }
 
@@ -680,7 +719,10 @@ impl QueryEngine {
         let path_arg = req_str(args, "path")?;
         let offset = arg_usize(args, "offset", 1).max(1) as u32;
         let limit = args.get("limit").and_then(Value::as_u64).map(|v| v as u32);
-        let max_chars = args.get("max_chars").and_then(Value::as_u64).map(|v| v as usize);
+        let max_chars = args
+            .get("max_chars")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize);
         let physical = arg_bool(args, "physical_evidence", false);
 
         let full_path = self.resolve_disk_path(path_arg, args)?;
@@ -913,7 +955,8 @@ impl QueryEngine {
                                 score += 25;
                             } else if sig_l.contains(tok) {
                                 score += 10;
-                            } else if doc_l.contains(tok) || path.to_ascii_lowercase().contains(tok) {
+                            } else if doc_l.contains(tok) || path.to_ascii_lowercase().contains(tok)
+                            {
                                 score += 5;
                             }
                         }
@@ -927,7 +970,7 @@ impl QueryEngine {
                 }
             }
         }
-        scored.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+        scored.sort_unstable_by_key(|item| std::cmp::Reverse(item.2));
         let mut seen = HashSet::new();
         scored.retain(|(s, id, _)| seen.insert((s.repo_name.clone(), *id)));
         scored.truncate(limit);
@@ -1082,7 +1125,9 @@ fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
 }
 
 fn arg_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
-    args.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+    args.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
 }
 
 fn arg_usize(args: &Value, key: &str, default: usize) -> usize {
@@ -1127,7 +1172,13 @@ pub fn current_rss_bytes() -> u64 {
         unsafe {
             let mut info: MachTaskBasicInfo = std::mem::zeroed();
             let mut count = MACH_TASK_BASIC_INFO_COUNT;
-            if task_info(mach_task_self(), MACH_TASK_BASIC_INFO, &mut info, &mut count) == 0 {
+            if task_info(
+                mach_task_self(),
+                MACH_TASK_BASIC_INFO,
+                &mut info,
+                &mut count,
+            ) == 0
+            {
                 return info.resident_size;
             }
         }
@@ -1155,27 +1206,84 @@ pub fn current_rss_bytes() -> u64 {
 // -----------------------------------------------------------------------------
 
 pub const TOOL_CATALOG: &[(&str, &str)] = &[
-    ("explore", "Explore a task or question across the code graph and return ranked symbols with source"),
-    ("smart_context", "Assemble focused symbol source and neighbor context for a task"),
-    ("get_symbol", "Inspect a symbol node by ID (signature, location, callers/callees)"),
-    ("get_symbol_source", "Read source lines of a symbol node from disk"),
-    ("get_callers", "Traverse incoming callers of a function/method up to depth"),
-    ("get_call_chain", "Traverse outgoing callees of a function/method up to depth"),
-    ("find_usages", "Find all references and call sites of a symbol"),
-    ("find_implementations", "Find types implementing a trait or interface"),
+    (
+        "explore",
+        "Explore a task or question across the code graph and return ranked symbols with source",
+    ),
+    (
+        "smart_context",
+        "Assemble focused symbol source and neighbor context for a task",
+    ),
+    (
+        "get_symbol",
+        "Inspect a symbol node by ID (signature, location, callers/callees)",
+    ),
+    (
+        "get_symbol_source",
+        "Read source lines of a symbol node from disk",
+    ),
+    (
+        "get_callers",
+        "Traverse incoming callers of a function/method up to depth",
+    ),
+    (
+        "get_call_chain",
+        "Traverse outgoing callees of a function/method up to depth",
+    ),
+    (
+        "find_usages",
+        "Find all references and call sites of a symbol",
+    ),
+    (
+        "find_implementations",
+        "Find types implementing a trait or interface",
+    ),
     ("find_overrides", "Find overridden or overriding methods"),
-    ("get_editing_context", "Return file symbols, external callers, and worktree diff summary"),
-    ("search_symbols", "Search symbols by name, kind, path, or keywords"),
-    ("search_text", "Full-text or regex search across active worktree blobs"),
-    ("find_files", "Find files by substring, glob, or fuzzy match"),
-    ("get_file_summary", "List symbols and signatures in a source file"),
-    ("get_repo_outline", "Return top-level directory and symbol counts per repository"),
-    ("get_dependencies", "Traverse outgoing dependencies of a symbol"),
+    (
+        "get_editing_context",
+        "Return file symbols, external callers, and worktree diff summary",
+    ),
+    (
+        "search_symbols",
+        "Search symbols by name, kind, path, or keywords",
+    ),
+    (
+        "search_text",
+        "Full-text or regex search across active worktree blobs",
+    ),
+    (
+        "find_files",
+        "Find files by substring, glob, or fuzzy match",
+    ),
+    (
+        "get_file_summary",
+        "List symbols and signatures in a source file",
+    ),
+    (
+        "get_repo_outline",
+        "Return top-level directory and symbol counts per repository",
+    ),
+    (
+        "get_dependencies",
+        "Traverse outgoing dependencies of a symbol",
+    ),
     ("get_dependents", "Traverse incoming dependents of a symbol"),
-    ("read_file", "Read lines of a file from disk with optional line range and digest"),
-    ("graph_stats", "Return graph counts and daemon resource telemetry (RSS, disk, dedup, cache)"),
-    ("tool_profile", "Report enabled status and scope for navigation tools"),
-    ("tools_search", "Search available MCP tool schemas by keyword"),
+    (
+        "read_file",
+        "Read lines of a file from disk with optional line range and digest",
+    ),
+    (
+        "graph_stats",
+        "Return graph counts and daemon resource telemetry (RSS, disk, dedup, cache)",
+    ),
+    (
+        "tool_profile",
+        "Report enabled status and scope for navigation tools",
+    ),
+    (
+        "tools_search",
+        "Search available MCP tool schemas by keyword",
+    ),
 ];
 
 pub fn mcp_tools_list() -> Value {
@@ -1222,8 +1330,15 @@ fn tool_schema(name: &str) -> (Value, Vec<&'static str>) {
             }),
             vec!["task"],
         ),
-        "get_symbol" | "get_symbol_source" | "get_callers" | "get_call_chain" | "find_usages"
-        | "find_implementations" | "find_overrides" | "get_dependencies" | "get_dependents" => (
+        "get_symbol"
+        | "get_symbol_source"
+        | "get_callers"
+        | "get_call_chain"
+        | "find_usages"
+        | "find_implementations"
+        | "find_overrides"
+        | "get_dependencies"
+        | "get_dependents" => (
             json!({
                 "id": {"type": "string"},
                 "depth": {"type": "number"},
@@ -1292,6 +1407,9 @@ fn tool_schema(name: &str) -> (Value, Vec<&'static str>) {
             json!({"query": {"type": "string"}, "max_results": {"type": "number"}}),
             vec![],
         ),
-        _ => (json!({"repo": {"type": "string"}, "view": {"type": "object"}}), vec![]),
+        _ => (
+            json!({"repo": {"type": "string"}, "view": {"type": "object"}}),
+            vec![],
+        ),
     }
 }

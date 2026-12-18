@@ -227,10 +227,14 @@ pub fn build_csr_snapshot(
                 }
             }
             for (alias, target) in &f.type_aliases {
-                type_aliases.entry(alias.clone()).or_insert_with(|| target.clone());
+                type_aliases
+                    .entry(alias.clone())
+                    .or_insert_with(|| target.clone());
             }
             for (fn_name, ret_ty) in &f.fn_return_types {
-                fn_return_types.entry(fn_name.clone()).or_insert_with(|| ret_ty.clone());
+                fn_return_types
+                    .entry(fn_name.clone())
+                    .or_insert_with(|| ret_ty.clone());
             }
         }
 
@@ -294,7 +298,10 @@ pub fn build_csr_snapshot(
             }
             let norm_qual = r.qualifier.as_deref().map(|q| {
                 let base = if let Some(fn_name) = q.strip_prefix("@ret:") {
-                    fn_return_types.get(fn_name).map(String::as_str).unwrap_or(q)
+                    fn_return_types
+                        .get(fn_name)
+                        .map(String::as_str)
+                        .unwrap_or(q)
                 } else {
                     q
                 };
@@ -493,7 +500,8 @@ impl OverlayCache {
         base: &GraphSnapshot,
         store: &BlobStore,
     ) -> Result<Arc<WorktreeOverlay>> {
-        let canon = std::fs::canonicalize(worktree_root).unwrap_or_else(|_| worktree_root.to_path_buf());
+        let canon =
+            std::fs::canonicalize(worktree_root).unwrap_or_else(|_| worktree_root.to_path_buf());
         {
             let mut guard = self.lru.lock();
             if let Some((ov, last_used)) = guard.get_mut(&canon)
@@ -508,12 +516,15 @@ impl OverlayCache {
         self.misses.fetch_add(1, Ordering::Relaxed);
         let overlay = Arc::new(build_worktree_overlay(&canon, base, store)?);
         let _ = store.save_manifest(&overlay.manifest);
-        self.lru.lock().put(canon, (Arc::clone(&overlay), Instant::now()));
+        self.lru
+            .lock()
+            .put(canon, (Arc::clone(&overlay), Instant::now()));
         Ok(overlay)
     }
 
     pub fn invalidate(&self, worktree_root: &Path) {
-        let canon = std::fs::canonicalize(worktree_root).unwrap_or_else(|_| worktree_root.to_path_buf());
+        let canon =
+            std::fs::canonicalize(worktree_root).unwrap_or_else(|_| worktree_root.to_path_buf());
         self.lru.lock().pop(&canon);
     }
 
@@ -625,7 +636,10 @@ fn build_worktree_overlay(
                 let f = &base.files()[fid as usize];
                 (f.sym_start..f.sym_end)
                     .filter(|&sid| (base.nodes()[sid as usize].flags & FLAG_EXPORTED) != 0)
-                    .map(|sid| base.get_str(base.nodes()[sid as usize].name_str).to_string())
+                    .map(|sid| {
+                        base.get_str(base.nodes()[sid as usize].name_str)
+                            .to_string()
+                    })
                     .collect()
             })
             .unwrap_or_default();

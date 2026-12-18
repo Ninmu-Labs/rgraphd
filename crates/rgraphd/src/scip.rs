@@ -6,12 +6,8 @@
 
 use crate::git;
 use crate::parse::git_blob_hash;
-use crate::store::{
-    EdgeRecord, FileRecord, GraphSnapshot, HashEntry, NodeRecord, SnapshotBuilder,
-};
-use crate::types::{
-    BlobHash, EdgeKind, FLAG_EXPORTED, Lang, SymKind, fnv1a_64,
-};
+use crate::store::{EdgeRecord, FileRecord, GraphSnapshot, HashEntry, NodeRecord, SnapshotBuilder};
+use crate::types::{BlobHash, EdgeKind, FLAG_EXPORTED, Lang, SymKind, fnv1a_64};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::fs;
@@ -158,7 +154,10 @@ fn build_csr_from_scip(
             if scip_sym_to_node.contains_key(&occ.symbol) {
                 continue;
             }
-            let (name, qual, kind) = parse_scip_symbol_descriptor(&occ.symbol, info_map.get(occ.symbol.as_str()).copied());
+            let (name, qual, kind) = parse_scip_symbol_descriptor(
+                &occ.symbol,
+                info_map.get(occ.symbol.as_str()).copied(),
+            );
             if name.is_empty() {
                 continue;
             }
@@ -189,14 +188,21 @@ fn build_csr_from_scip(
                 _pad: 0,
             });
             scip_sym_to_node.insert(occ.symbol.clone(), sym_id);
-            ranges.push((occ.start_line + 1, occ.end_line.max(occ.start_line) + 1, sym_id));
+            ranges.push((
+                occ.start_line + 1,
+                occ.end_line.max(occ.start_line) + 1,
+                sym_id,
+            ));
         }
 
         // Approximate function body spans using next sibling definition line so references inside
         // bodies attach to their enclosing function/method.
         ranges.sort_unstable_by_key(|r| r.0);
         for i in 0..ranges.len() {
-            let next_start = ranges.get(i + 1).map(|r| r.0.saturating_sub(1)).unwrap_or(line_count.max(ranges[i].1));
+            let next_start = ranges
+                .get(i + 1)
+                .map(|r| r.0.saturating_sub(1))
+                .unwrap_or(line_count.max(ranges[i].1));
             if next_start > ranges[i].1 {
                 ranges[i].1 = next_start;
                 nodes[ranges[i].2 as usize].end_line = next_start;
@@ -241,7 +247,10 @@ fn build_csr_from_scip(
                 && from_id != target_id
             {
                 let target_kind = SymKind::from_u8(nodes[target_id as usize].kind);
-                let ekind = if matches!(target_kind, SymKind::Function | SymKind::Method | SymKind::Macro) {
+                let ekind = if matches!(
+                    target_kind,
+                    SymKind::Function | SymKind::Method | SymKind::Macro
+                ) {
                     EdgeKind::Calls
                 } else {
                     EdgeKind::References
@@ -259,8 +268,16 @@ fn build_csr_from_scip(
                         && from_id != target_id
                     {
                         let line = nodes[from_id as usize].start_line;
-                        fwd_adj[from_id as usize].push(EdgeRecord::new(target_id, EdgeKind::Implements, line));
-                        rev_adj[target_id as usize].push(EdgeRecord::new(from_id, EdgeKind::Implements, line));
+                        fwd_adj[from_id as usize].push(EdgeRecord::new(
+                            target_id,
+                            EdgeKind::Implements,
+                            line,
+                        ));
+                        rev_adj[target_id as usize].push(EdgeRecord::new(
+                            from_id,
+                            EdgeKind::Implements,
+                            line,
+                        ));
                     }
                 }
             }
@@ -304,7 +321,10 @@ fn flatten_csr(adj: Vec<Vec<EdgeRecord>>) -> (Vec<u32>, Vec<EdgeRecord>) {
 
 /// Extract `(name, qual_name, SymKind)` from a SCIP symbol string like
 /// `rust-analyzer cargo fixture_crate 0.1.0 Alpha#process().`.
-fn parse_scip_symbol_descriptor(sym: &str, info: Option<&ScipSymbolInfo>) -> (String, String, SymKind) {
+fn parse_scip_symbol_descriptor(
+    sym: &str,
+    info: Option<&ScipSymbolInfo>,
+) -> (String, String, SymKind) {
     let desc = sym.split_whitespace().last().unwrap_or(sym);
     let kind = if desc.ends_with("().") {
         if desc.contains('#') {
@@ -579,4 +599,26 @@ fn skip_field(buf: &[u8], wire: u8) -> Option<&[u8]> {
         5 => buf.get(4..),
         _ => None,
     }
+}
+
+pub(crate) fn bare_counts(bytes: &[u8]) -> Result<(usize, usize)> {
+    let mut remainder = bytes;
+    while !remainder.is_empty() {
+        let (field, wire, rest) = read_tag(remainder).context("invalid SCIP tag")?;
+        anyhow::ensure!(field != 0, "invalid SCIP field");
+        remainder = skip_field(rest, wire).context("invalid SCIP field encoding")?;
+    }
+    let documents = decode_scip_index(bytes);
+    let mut symbols = std::collections::HashSet::new();
+    for document in &documents {
+        symbols.extend(document.symbols.iter().map(|symbol| symbol.symbol.as_str()));
+        symbols.extend(
+            document
+                .occurrences
+                .iter()
+                .map(|occurrence| occurrence.symbol.as_str()),
+        );
+    }
+    symbols.remove("");
+    Ok((documents.len(), symbols.len()))
 }

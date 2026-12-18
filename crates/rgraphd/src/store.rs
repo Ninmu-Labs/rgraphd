@@ -40,18 +40,25 @@ const REDB_CACHE_BYTES: usize = 32 * 1024 * 1024; // Cap redb page cache at 32 M
 impl BlobStore {
     /// Open or create `store.redb`. Wipes and rebuilds cleanly on schema mismatch or corruption.
     pub fn open(data_dir: &Path) -> Result<Self> {
+        Self::open_inner(data_dir, REDB_CACHE_BYTES, true)
+    }
+
+    pub(crate) fn open_bare(data_dir: &Path, cache_bytes: usize) -> Result<Self> {
+        Self::open_inner(data_dir, cache_bytes, false)
+    }
+
+    fn open_inner(data_dir: &Path, cache_bytes: usize, rebuild: bool) -> Result<Self> {
         fs::create_dir_all(data_dir)?;
         let path = data_dir.join("store.redb");
         if path.exists() {
-            match Self::try_open(&path) {
+            match Self::try_open(&path, cache_bytes) {
                 Ok(store) => return Ok(store),
-                Err(_) => {
-                    let _ = fs::remove_file(&path);
-                }
+                Err(_) if rebuild => fs::remove_file(&path)?,
+                Err(error) => return Err(error),
             }
         }
         let db = Database::builder()
-            .set_cache_size(REDB_CACHE_BYTES)
+            .set_cache_size(cache_bytes)
             .create(&path)
             .with_context(|| format!("failed to create redb at {}", path.display()))?;
         let wtx = db.begin_write()?;
@@ -65,10 +72,8 @@ impl BlobStore {
         Ok(Self { db, path })
     }
 
-    fn try_open(path: &Path) -> Result<Self> {
-        let db = Database::builder()
-            .set_cache_size(REDB_CACHE_BYTES)
-            .open(path)?;
+    fn try_open(path: &Path, cache_bytes: usize) -> Result<Self> {
+        let db = Database::builder().set_cache_size(cache_bytes).open(path)?;
         let rtx = db.begin_read()?;
         let meta = rtx.open_table(META_TABLE)?;
         let ver_bytes = meta
@@ -476,7 +481,9 @@ impl GraphSnapshot {
         let byte_len = (len as usize) * size_of::<T>();
         debug_assert!(start + byte_len <= self.mmap.len());
         // SAFETY: All sections are 8-byte aligned during `write_atomic` and bounds-checked.
-        unsafe { std::slice::from_raw_parts(self.mmap.as_ptr().add(start).cast::<T>(), len as usize) }
+        unsafe {
+            std::slice::from_raw_parts(self.mmap.as_ptr().add(start).cast::<T>(), len as usize)
+        }
     }
 
     #[inline]

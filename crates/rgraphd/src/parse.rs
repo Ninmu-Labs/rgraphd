@@ -49,8 +49,25 @@ pub fn extract_facts(lang: Lang, source: &[u8]) -> FileFacts {
     } else {
         Cow::Borrowed(source)
     };
-    let src_bytes: &[u8] = effective.as_ref();
+    extract_source(lang, effective.as_ref(), line_count, None)
+}
 
+pub(crate) fn extract_spanned(
+    lang: Lang,
+    source: &[u8],
+) -> (FileFacts, Vec<std::ops::Range<usize>>) {
+    let mut ranges = Vec::new();
+    let line_count = source.iter().filter(|&&b| b == b'\n').count() as u32 + 1;
+    let facts = extract_source(lang, source, line_count, Some(&mut ranges));
+    (facts, ranges)
+}
+
+fn extract_source(
+    lang: Lang,
+    src_bytes: &[u8],
+    line_count: u32,
+    ranges: Option<&mut Vec<std::ops::Range<usize>>>,
+) -> FileFacts {
     let tree = parse_with_tls(lang, src_bytes);
     let Some(tree) = tree else {
         return FileFacts {
@@ -61,6 +78,7 @@ pub fn extract_facts(lang: Lang, source: &[u8]) -> FileFacts {
 
     let mut ctx = ExtractCtx {
         src: src_bytes,
+        ranges,
         facts: FileFacts {
             line_count,
             ..Default::default()
@@ -97,6 +115,7 @@ fn parse_with_tls(lang: Lang, source: &[u8]) -> Option<tree_sitter::Tree> {
 
 struct ExtractCtx<'a> {
     src: &'a [u8],
+    ranges: Option<&'a mut Vec<std::ops::Range<usize>>>,
     facts: FileFacts,
     scope_stack: Vec<u32>,
     parent_stack: Vec<String>,
@@ -160,13 +179,22 @@ impl<'a> ExtractCtx<'a> {
         self.parent_stack.last().cloned()
     }
 
-    fn push_sym(&mut self, sym: RawSymbol) -> u32 {
+    fn push_sym(&mut self, node: Node<'_>, sym: RawSymbol) -> u32 {
         let idx = self.facts.symbols.len() as u32;
+        if let Some(ranges) = &mut self.ranges {
+            ranges.push(node.byte_range());
+        }
         self.facts.symbols.push(sym);
         idx
     }
 
-    fn push_ref(&mut self, target_name: String, qualifier: Option<String>, kind: EdgeKind, line: u32) {
+    fn push_ref(
+        &mut self,
+        target_name: String,
+        qualifier: Option<String>,
+        kind: EdgeKind,
+        line: u32,
+    ) {
         if target_name.is_empty() || target_name.len() > 128 {
             return;
         }
@@ -201,17 +229,20 @@ impl<'a> ExtractCtx<'a> {
                             self.facts.fn_return_types.push((name.clone(), rty));
                         }
                     }
-                    let idx = self.push_sym(RawSymbol {
-                        name,
-                        parent: self.current_parent(),
-                        kind: sym_kind,
-                        signature: self.first_line_sig(node),
-                        doc: self.preceding_doc(node),
-                        start_line: node.start_position().row as u32 + 1,
-                        end_line: node.end_position().row as u32 + 1,
-                        exported,
-                        is_test,
-                    });
+                    let idx = self.push_sym(
+                        node,
+                        RawSymbol {
+                            name,
+                            parent: self.current_parent(),
+                            kind: sym_kind,
+                            signature: self.first_line_sig(node),
+                            doc: self.preceding_doc(node),
+                            start_line: node.start_position().row as u32 + 1,
+                            end_line: node.end_position().row as u32 + 1,
+                            exported,
+                            is_test,
+                        },
+                    );
                     let saved_env = std::mem::take(&mut self.local_env);
                     self.seed_rust_fn_env(node);
                     self.scope_stack.push(idx);
@@ -221,7 +252,8 @@ impl<'a> ExtractCtx<'a> {
                     return;
                 }
             }
-            "struct_item" | "enum_item" | "trait_item" | "type_item" | "const_item" | "static_item" => {
+            "struct_item" | "enum_item" | "trait_item" | "type_item" | "const_item"
+            | "static_item" => {
                 if let Some(name_node) = node.child_by_field_name("name") {
                     let sym_name = self.text(name_node).to_string();
                     let sym_kind = match kind {
@@ -239,17 +271,20 @@ impl<'a> ExtractCtx<'a> {
                             self.facts.type_aliases.push((sym_name.clone(), target));
                         }
                     }
-                    let idx = self.push_sym(RawSymbol {
-                        name: sym_name.clone(),
-                        parent: self.current_parent(),
-                        kind: sym_kind,
-                        signature: self.first_line_sig(node),
-                        doc: self.preceding_doc(node),
-                        start_line: node.start_position().row as u32 + 1,
-                        end_line: node.end_position().row as u32 + 1,
-                        exported: has_rust_pub(node),
-                        is_test: in_test_mod,
-                    });
+                    let idx = self.push_sym(
+                        node,
+                        RawSymbol {
+                            name: sym_name.clone(),
+                            parent: self.current_parent(),
+                            kind: sym_kind,
+                            signature: self.first_line_sig(node),
+                            doc: self.preceding_doc(node),
+                            start_line: node.start_position().row as u32 + 1,
+                            end_line: node.end_position().row as u32 + 1,
+                            exported: has_rust_pub(node),
+                            is_test: in_test_mod,
+                        },
+                    );
                     if matches!(kind, "struct_item" | "enum_item") {
                         let line = node.start_position().row as u32 + 1;
                         for tr in extract_rust_derives(node, self.src) {
@@ -276,36 +311,41 @@ impl<'a> ExtractCtx<'a> {
             }
             "macro_definition" => {
                 if let Some(name_node) = node.child_by_field_name("name") {
-                    self.push_sym(RawSymbol {
-                        name: self.text(name_node).to_string(),
-                        parent: self.current_parent(),
-                        kind: SymKind::Macro,
-                        signature: self.first_line_sig(node),
-                        doc: self.preceding_doc(node),
-                        start_line: node.start_position().row as u32 + 1,
-                        end_line: node.end_position().row as u32 + 1,
-                        exported: true,
-                        is_test: in_test_mod,
-                    });
+                    self.push_sym(
+                        node,
+                        RawSymbol {
+                            name: self.text(name_node).to_string(),
+                            parent: self.current_parent(),
+                            kind: SymKind::Macro,
+                            signature: self.first_line_sig(node),
+                            doc: self.preceding_doc(node),
+                            start_line: node.start_position().row as u32 + 1,
+                            end_line: node.end_position().row as u32 + 1,
+                            exported: true,
+                            is_test: in_test_mod,
+                        },
+                    );
                 }
             }
             "mod_item" => {
                 if let Some(name_node) = node.child_by_field_name("name") {
                     let name = self.text(name_node).to_string();
-                    let is_test = in_test_mod
-                        || name == "tests"
-                        || has_rust_cfg_test(node, self.src);
-                    let idx = self.push_sym(RawSymbol {
-                        name: name.clone(),
-                        parent: self.current_parent(),
-                        kind: SymKind::Module,
-                        signature: self.first_line_sig(node),
-                        doc: self.preceding_doc(node),
-                        start_line: node.start_position().row as u32 + 1,
-                        end_line: node.end_position().row as u32 + 1,
-                        exported: has_rust_pub(node),
-                        is_test,
-                    });
+                    let is_test =
+                        in_test_mod || name == "tests" || has_rust_cfg_test(node, self.src);
+                    let idx = self.push_sym(
+                        node,
+                        RawSymbol {
+                            name: name.clone(),
+                            parent: self.current_parent(),
+                            kind: SymKind::Module,
+                            signature: self.first_line_sig(node),
+                            doc: self.preceding_doc(node),
+                            start_line: node.start_position().row as u32 + 1,
+                            end_line: node.end_position().row as u32 + 1,
+                            exported: has_rust_pub(node),
+                            is_test,
+                        },
+                    );
                     self.scope_stack.push(idx);
                     self.parent_stack.push(name);
                     self.walk_rust_children(node, is_test);
@@ -488,17 +528,20 @@ impl<'a> ExtractCtx<'a> {
                     let name = self.text(name_node).to_string();
                     let exported = name.chars().next().is_some_and(|c| c.is_uppercase());
                     let is_test = name.starts_with("Test") || name.starts_with("Benchmark");
-                    let idx = self.push_sym(RawSymbol {
-                        name,
-                        parent: None,
-                        kind: SymKind::Function,
-                        signature: self.first_line_sig(node),
-                        doc: self.preceding_doc(node),
-                        start_line: node.start_position().row as u32 + 1,
-                        end_line: node.end_position().row as u32 + 1,
-                        exported,
-                        is_test,
-                    });
+                    let idx = self.push_sym(
+                        node,
+                        RawSymbol {
+                            name,
+                            parent: None,
+                            kind: SymKind::Function,
+                            signature: self.first_line_sig(node),
+                            doc: self.preceding_doc(node),
+                            start_line: node.start_position().row as u32 + 1,
+                            end_line: node.end_position().row as u32 + 1,
+                            exported,
+                            is_test,
+                        },
+                    );
                     self.scope_stack.push(idx);
                     self.walk_go_children(node);
                     self.scope_stack.pop();
@@ -512,17 +555,20 @@ impl<'a> ExtractCtx<'a> {
                         .child_by_field_name("receiver")
                         .map(|r| extract_go_receiver_type(self.text(r)));
                     let exported = name.chars().next().is_some_and(|c| c.is_uppercase());
-                    let idx = self.push_sym(RawSymbol {
-                        name,
-                        parent: recv,
-                        kind: SymKind::Method,
-                        signature: self.first_line_sig(node),
-                        doc: self.preceding_doc(node),
-                        start_line: node.start_position().row as u32 + 1,
-                        end_line: node.end_position().row as u32 + 1,
-                        exported,
-                        is_test: false,
-                    });
+                    let idx = self.push_sym(
+                        node,
+                        RawSymbol {
+                            name,
+                            parent: recv,
+                            kind: SymKind::Method,
+                            signature: self.first_line_sig(node),
+                            doc: self.preceding_doc(node),
+                            start_line: node.start_position().row as u32 + 1,
+                            end_line: node.end_position().row as u32 + 1,
+                            exported,
+                            is_test: false,
+                        },
+                    );
                     self.scope_stack.push(idx);
                     self.walk_go_children(node);
                     self.scope_stack.pop();
@@ -538,17 +584,20 @@ impl<'a> ExtractCtx<'a> {
                         Some("interface_type") => SymKind::Interface,
                         _ => SymKind::TypeAlias,
                     };
-                    let idx = self.push_sym(RawSymbol {
-                        name,
-                        parent: None,
-                        kind: sym_kind,
-                        signature: self.first_line_sig(node),
-                        doc: self.preceding_doc(node),
-                        start_line: node.start_position().row as u32 + 1,
-                        end_line: node.end_position().row as u32 + 1,
-                        exported,
-                        is_test: false,
-                    });
+                    let idx = self.push_sym(
+                        node,
+                        RawSymbol {
+                            name,
+                            parent: None,
+                            kind: sym_kind,
+                            signature: self.first_line_sig(node),
+                            doc: self.preceding_doc(node),
+                            start_line: node.start_position().row as u32 + 1,
+                            end_line: node.end_position().row as u32 + 1,
+                            exported,
+                            is_test: false,
+                        },
+                    );
                     self.scope_stack.push(idx);
                     self.walk_go_children(node);
                     self.scope_stack.pop();
@@ -611,17 +660,20 @@ impl<'a> ExtractCtx<'a> {
                 if let Some(name_node) = node.child_by_field_name("name") {
                     let name = self.text(name_node).to_string();
                     let exported = is_js_exported(node);
-                    let idx = self.push_sym(RawSymbol {
-                        name,
-                        parent: self.current_parent(),
-                        kind: SymKind::Function,
-                        signature: self.first_line_sig(node),
-                        doc: self.preceding_doc(node),
-                        start_line: node.start_position().row as u32 + 1,
-                        end_line: node.end_position().row as u32 + 1,
-                        exported,
-                        is_test: false,
-                    });
+                    let idx = self.push_sym(
+                        node,
+                        RawSymbol {
+                            name,
+                            parent: self.current_parent(),
+                            kind: SymKind::Function,
+                            signature: self.first_line_sig(node),
+                            doc: self.preceding_doc(node),
+                            start_line: node.start_position().row as u32 + 1,
+                            end_line: node.end_position().row as u32 + 1,
+                            exported,
+                            is_test: false,
+                        },
+                    );
                     self.scope_stack.push(idx);
                     self.walk_js_ts_children(node);
                     self.scope_stack.pop();
@@ -630,17 +682,20 @@ impl<'a> ExtractCtx<'a> {
             }
             "method_definition" => {
                 if let Some(name_node) = node.child_by_field_name("name") {
-                    let idx = self.push_sym(RawSymbol {
-                        name: self.text(name_node).to_string(),
-                        parent: self.current_parent(),
-                        kind: SymKind::Method,
-                        signature: self.first_line_sig(node),
-                        doc: self.preceding_doc(node),
-                        start_line: node.start_position().row as u32 + 1,
-                        end_line: node.end_position().row as u32 + 1,
-                        exported: true,
-                        is_test: false,
-                    });
+                    let idx = self.push_sym(
+                        node,
+                        RawSymbol {
+                            name: self.text(name_node).to_string(),
+                            parent: self.current_parent(),
+                            kind: SymKind::Method,
+                            signature: self.first_line_sig(node),
+                            doc: self.preceding_doc(node),
+                            start_line: node.start_position().row as u32 + 1,
+                            end_line: node.end_position().row as u32 + 1,
+                            exported: true,
+                            is_test: false,
+                        },
+                    );
                     self.scope_stack.push(idx);
                     self.walk_js_ts_children(node);
                     self.scope_stack.pop();
@@ -650,17 +705,20 @@ impl<'a> ExtractCtx<'a> {
             "class_declaration" | "abstract_class_declaration" => {
                 if let Some(name_node) = node.child_by_field_name("name") {
                     let name = self.text(name_node).to_string();
-                    let idx = self.push_sym(RawSymbol {
-                        name: name.clone(),
-                        parent: self.current_parent(),
-                        kind: SymKind::Class,
-                        signature: self.first_line_sig(node),
-                        doc: self.preceding_doc(node),
-                        start_line: node.start_position().row as u32 + 1,
-                        end_line: node.end_position().row as u32 + 1,
-                        exported: is_js_exported(node),
-                        is_test: false,
-                    });
+                    let idx = self.push_sym(
+                        node,
+                        RawSymbol {
+                            name: name.clone(),
+                            parent: self.current_parent(),
+                            kind: SymKind::Class,
+                            signature: self.first_line_sig(node),
+                            doc: self.preceding_doc(node),
+                            start_line: node.start_position().row as u32 + 1,
+                            end_line: node.end_position().row as u32 + 1,
+                            exported: is_js_exported(node),
+                            is_test: false,
+                        },
+                    );
                     self.scope_stack.push(idx);
                     self.parent_stack.push(name);
                     self.walk_js_ts_children(node);
@@ -676,17 +734,20 @@ impl<'a> ExtractCtx<'a> {
                         "enum_declaration" => SymKind::Enum,
                         _ => SymKind::TypeAlias,
                     };
-                    self.push_sym(RawSymbol {
-                        name: self.text(name_node).to_string(),
-                        parent: self.current_parent(),
-                        kind: sym_kind,
-                        signature: self.first_line_sig(node),
-                        doc: self.preceding_doc(node),
-                        start_line: node.start_position().row as u32 + 1,
-                        end_line: node.end_position().row as u32 + 1,
-                        exported: is_js_exported(node),
-                        is_test: false,
-                    });
+                    self.push_sym(
+                        node,
+                        RawSymbol {
+                            name: self.text(name_node).to_string(),
+                            parent: self.current_parent(),
+                            kind: sym_kind,
+                            signature: self.first_line_sig(node),
+                            doc: self.preceding_doc(node),
+                            start_line: node.start_position().row as u32 + 1,
+                            end_line: node.end_position().row as u32 + 1,
+                            exported: is_js_exported(node),
+                            is_test: false,
+                        },
+                    );
                 }
             }
             "variable_declarator" => {
@@ -695,17 +756,23 @@ impl<'a> ExtractCtx<'a> {
                     && matches!(val.kind(), "arrow_function" | "function_expression")
                 {
                     let exported = node.parent().is_some_and(is_js_exported);
-                    let idx = self.push_sym(RawSymbol {
-                        name: self.text(name_node).to_string(),
-                        parent: self.current_parent(),
-                        kind: SymKind::Function,
-                        signature: self.first_line_sig(node),
-                        doc: node.parent().map(|p| self.preceding_doc(p)).unwrap_or_default(),
-                        start_line: node.start_position().row as u32 + 1,
-                        end_line: node.end_position().row as u32 + 1,
-                        exported,
-                        is_test: false,
-                    });
+                    let idx = self.push_sym(
+                        node,
+                        RawSymbol {
+                            name: self.text(name_node).to_string(),
+                            parent: self.current_parent(),
+                            kind: SymKind::Function,
+                            signature: self.first_line_sig(node),
+                            doc: node
+                                .parent()
+                                .map(|p| self.preceding_doc(p))
+                                .unwrap_or_default(),
+                            start_line: node.start_position().row as u32 + 1,
+                            end_line: node.end_position().row as u32 + 1,
+                            exported,
+                            is_test: false,
+                        },
+                    );
                     self.scope_stack.push(idx);
                     self.walk_js_ts_children(val);
                     self.scope_stack.pop();
@@ -715,7 +782,11 @@ impl<'a> ExtractCtx<'a> {
             "import_statement" => {
                 let source = node
                     .child_by_field_name("source")
-                    .map(|n| self.text(n).trim_matches(|c| c == '"' || c == '\'').to_string())
+                    .map(|n| {
+                        self.text(n)
+                            .trim_matches(|c| c == '"' || c == '\'')
+                            .to_string()
+                    })
                     .unwrap_or_default();
                 let mut names = Vec::new();
                 collect_js_import_names(node, self.src, &mut names);
@@ -764,17 +835,20 @@ impl<'a> ExtractCtx<'a> {
                     } else {
                         SymKind::Method
                     };
-                    let idx = self.push_sym(RawSymbol {
-                        name,
-                        parent: self.current_parent(),
-                        kind: sym_kind,
-                        signature: self.first_line_sig(node),
-                        doc: self.preceding_doc(node),
-                        start_line: node.start_position().row as u32 + 1,
-                        end_line: node.end_position().row as u32 + 1,
-                        exported,
-                        is_test,
-                    });
+                    let idx = self.push_sym(
+                        node,
+                        RawSymbol {
+                            name,
+                            parent: self.current_parent(),
+                            kind: sym_kind,
+                            signature: self.first_line_sig(node),
+                            doc: self.preceding_doc(node),
+                            start_line: node.start_position().row as u32 + 1,
+                            end_line: node.end_position().row as u32 + 1,
+                            exported,
+                            is_test,
+                        },
+                    );
                     self.scope_stack.push(idx);
                     self.walk_python_children(node);
                     self.scope_stack.pop();
@@ -785,17 +859,20 @@ impl<'a> ExtractCtx<'a> {
                 if let Some(name_node) = node.child_by_field_name("name") {
                     let name = self.text(name_node).to_string();
                     let exported = !name.starts_with('_');
-                    let idx = self.push_sym(RawSymbol {
-                        name: name.clone(),
-                        parent: self.current_parent(),
-                        kind: SymKind::Class,
-                        signature: self.first_line_sig(node),
-                        doc: self.preceding_doc(node),
-                        start_line: node.start_position().row as u32 + 1,
-                        end_line: node.end_position().row as u32 + 1,
-                        exported,
-                        is_test: name.starts_with("Test"),
-                    });
+                    let idx = self.push_sym(
+                        node,
+                        RawSymbol {
+                            name: name.clone(),
+                            parent: self.current_parent(),
+                            kind: SymKind::Class,
+                            signature: self.first_line_sig(node),
+                            doc: self.preceding_doc(node),
+                            start_line: node.start_position().row as u32 + 1,
+                            end_line: node.end_position().row as u32 + 1,
+                            exported,
+                            is_test: name.starts_with("Test"),
+                        },
+                    );
                     self.scope_stack.push(idx);
                     self.parent_stack.push(name);
                     self.walk_python_children(node);
@@ -856,17 +933,20 @@ impl<'a> ExtractCtx<'a> {
                             "defprotocol" => SymKind::Trait,
                             _ => SymKind::Module,
                         };
-                        let idx = self.push_sym(RawSymbol {
-                            name: name.clone(),
-                            parent: self.current_parent(),
-                            kind: sym_kind,
-                            signature: self.first_line_sig(node),
-                            doc: self.preceding_doc(node),
-                            start_line: node.start_position().row as u32 + 1,
-                            end_line: node.end_position().row as u32 + 1,
-                            exported: true,
-                            is_test: name.ends_with("Test"),
-                        });
+                        let idx = self.push_sym(
+                            node,
+                            RawSymbol {
+                                name: name.clone(),
+                                parent: self.current_parent(),
+                                kind: sym_kind,
+                                signature: self.first_line_sig(node),
+                                doc: self.preceding_doc(node),
+                                start_line: node.start_position().row as u32 + 1,
+                                end_line: node.end_position().row as u32 + 1,
+                                exported: true,
+                                is_test: name.ends_with("Test"),
+                            },
+                        );
                         self.scope_stack.push(idx);
                         self.parent_stack.push(name);
                         self.walk_elixir_children(node);
@@ -885,17 +965,20 @@ impl<'a> ExtractCtx<'a> {
                         } else {
                             SymKind::Method
                         };
-                        let idx = self.push_sym(RawSymbol {
-                            name,
-                            parent: self.current_parent(),
-                            kind: sym_kind,
-                            signature: self.first_line_sig(node),
-                            doc: self.preceding_doc(node),
-                            start_line: node.start_position().row as u32 + 1,
-                            end_line: node.end_position().row as u32 + 1,
-                            exported: matches!(target_text, "def" | "defmacro"),
-                            is_test: false,
-                        });
+                        let idx = self.push_sym(
+                            node,
+                            RawSymbol {
+                                name,
+                                parent: self.current_parent(),
+                                kind: sym_kind,
+                                signature: self.first_line_sig(node),
+                                doc: self.preceding_doc(node),
+                                start_line: node.start_position().row as u32 + 1,
+                                end_line: node.end_position().row as u32 + 1,
+                                exported: matches!(target_text, "def" | "defmacro"),
+                                is_test: false,
+                            },
+                        );
                         self.scope_stack.push(idx);
                         self.walk_elixir_children(node);
                         self.scope_stack.pop();
@@ -918,7 +1001,14 @@ impl<'a> ExtractCtx<'a> {
                     let (target, qual) = split_callee(target_text);
                     if !matches!(
                         target.as_str(),
-                        "if" | "unless" | "case" | "cond" | "with" | "for" | "fn" | "raise" | "test"
+                        "if" | "unless"
+                            | "case"
+                            | "cond"
+                            | "with"
+                            | "for"
+                            | "fn"
+                            | "raise"
+                            | "test"
                     ) {
                         self.push_ref(
                             target,
@@ -990,7 +1080,13 @@ fn extract_rust_use_names(use_path: &str) -> Vec<String> {
         return use_path[brace_start + 1..brace_end]
             .split(',')
             .filter_map(|part| {
-                let name = part.split(" as ").last()?.trim().rsplit("::").next()?.trim();
+                let name = part
+                    .split(" as ")
+                    .last()?
+                    .trim()
+                    .rsplit("::")
+                    .next()?
+                    .trim();
                 (!name.is_empty() && name != "*" && name != "self").then(|| name.to_string())
             })
             .collect();
@@ -1030,41 +1126,94 @@ fn split_callee(s: &str) -> (String, Option<String>) {
     if let Some((q, name)) = trimmed.rsplit_once('.') {
         let target = name.split('<').next().unwrap_or(name).trim().to_string();
         let qual = q.rsplit(['.', '(', ' ']).next().unwrap_or(q).trim();
-        let qual_opt = (!qual.is_empty() && qual != "self" && qual != "this")
-            .then(|| qual.to_string());
+        let qual_opt =
+            (!qual.is_empty() && qual != "self" && qual != "this").then(|| qual.to_string());
         return (target, qual_opt);
     }
-    (trimmed.split('<').next().unwrap_or(trimmed).trim().to_string(), None)
+    (
+        trimmed
+            .split('<')
+            .next()
+            .unwrap_or(trimmed)
+            .trim()
+            .to_string(),
+        None,
+    )
 }
 
 fn is_rust_builtin_type(name: &str) -> bool {
     matches!(
         name,
-        "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
-            | "i8" | "i16" | "i32" | "i64" | "i128" | "isize"
-            | "f32" | "f64" | "bool" | "char" | "str"
-            | "String" | "Vec" | "Option" | "Result" | "Box" | "Arc" | "Rc"
-            | "Self" | "HashMap" | "HashSet" | "BTreeMap" | "Path" | "PathBuf"
+        "u8" | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "f32"
+            | "f64"
+            | "bool"
+            | "char"
+            | "str"
+            | "String"
+            | "Vec"
+            | "Option"
+            | "Result"
+            | "Box"
+            | "Arc"
+            | "Rc"
+            | "Self"
+            | "HashMap"
+            | "HashSet"
+            | "BTreeMap"
+            | "Path"
+            | "PathBuf"
     )
 }
 
 fn is_go_builtin_type(name: &str) -> bool {
     matches!(
         name,
-        "string" | "int" | "int8" | "int16" | "int32" | "int64"
-            | "uint" | "uint8" | "uint16" | "uint32" | "uint64" | "uintptr"
-            | "float32" | "float64" | "bool" | "byte" | "rune" | "error" | "any"
+        "string"
+            | "int"
+            | "int8"
+            | "int16"
+            | "int32"
+            | "int64"
+            | "uint"
+            | "uint8"
+            | "uint16"
+            | "uint32"
+            | "uint64"
+            | "uintptr"
+            | "float32"
+            | "float64"
+            | "bool"
+            | "byte"
+            | "rune"
+            | "error"
+            | "any"
     )
 }
 
 fn extract_go_receiver_type(recv: &str) -> String {
     let inner = recv.trim().trim_start_matches('(').trim_end_matches(')');
     let last = inner.split_whitespace().last().unwrap_or(inner);
-    last.trim_start_matches('*').split('[').next().unwrap_or(last).to_string()
+    last.trim_start_matches('*')
+        .split('[')
+        .next()
+        .unwrap_or(last)
+        .to_string()
 }
 
 fn is_js_exported(node: Node) -> bool {
-    node.parent().is_some_and(|p| p.kind() == "export_statement")
+    node.parent()
+        .is_some_and(|p| p.kind() == "export_statement")
 }
 
 fn collect_js_import_names(node: Node, src: &[u8], out: &mut Vec<String>) {
@@ -1116,7 +1265,11 @@ fn first_elixir_arg_name(call_node: Node, src: &[u8]) -> String {
 fn first_elixir_fn_name(call_node: Node, src: &[u8]) -> String {
     let arg = first_elixir_arg_name(call_node, src);
     // e.g. `foo(a, b) when ...` -> `foo`
-    arg.split(['(', ' ', ',']).next().unwrap_or("").trim().to_string()
+    arg.split(['(', ' ', ','])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string()
 }
 
 /// Extract trait names from preceding `#[derive(TraitA, TraitB)]` attributes on a Rust item.
@@ -1193,10 +1346,14 @@ fn expand_rust_macro_rules(src: &str) -> Option<String> {
     if replacements.is_empty() {
         return None;
     }
-    replacements.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    replacements.sort_unstable_by_key(|item| std::cmp::Reverse(item.0));
     let mut expanded = src.to_string();
     for (s, e, rep) in replacements {
-        if e <= expanded.len() && s <= e && expanded.is_char_boundary(s) && expanded.is_char_boundary(e) {
+        if e <= expanded.len()
+            && s <= e
+            && expanded.is_char_boundary(s)
+            && expanded.is_char_boundary(e)
+        {
             expanded.replace_range(s..e, &rep);
         }
     }

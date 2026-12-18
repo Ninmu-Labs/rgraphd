@@ -7,14 +7,18 @@ license.workspace = true
 [dependencies]
 anyhow = "1"
 bincode = "1"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 fs2 = "0.4"
-gix = { version = "0.70", default-features = false, features = ["max-performance-safe", "index", "revision", "worktree-stream"] }
+gix = { version = "0.91", default-features = false, features = ["sha1", "sha256", "parallel", "pack-cache-lru-dynamic", "index", "revision", "worktree-stream"] }
 globset = "0.4"
 libc = "0.2"
 lru = "0.12"
 memmap2 = "0.9"
-notify = { version = "7", default-features = false, features = ["macos_fsevent"] }
+base64 = "0.22"
+httparse = "1"
+sha2 = "0.10"
+subtle = "2"
+toml = "0.8"
 parking_lot = "0.12"
 rayon = "1.10"
 redb = "2.4"
@@ -32,6 +36,12 @@ tree-sitter-python = "0.23"
 tree-sitter-rust = "0.23"
 tree-sitter-typescript = "0.23"
 walkdir = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+notify = { version = "7", default-features = false, features = ["macos_fsevent"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+notify = "7"
 
 [dev-dependencies]
 tempfile = "3"
