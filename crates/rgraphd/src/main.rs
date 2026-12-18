@@ -2,7 +2,9 @@
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use rgraphd::daemon::{self, build_parse_pool, index_repo_text, is_daemon_running, rpc_call, snapshot_path_for};
+use rgraphd::daemon::{
+    self, build_parse_pool, index_repo_text, is_daemon_running, rpc_call, snapshot_path_for,
+};
 use rgraphd::git;
 use rgraphd::query::{QueryEngine, current_rss_bytes};
 use rgraphd::resolve;
@@ -16,7 +18,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Parser)]
-#[command(name = "rgraphd", version, about = "Fast, lightweight Rust code graph daemon & MCP server")]
+#[command(
+    name = "rgraphd",
+    version,
+    about = "Fast, lightweight Rust code graph daemon & MCP server"
+)]
 struct Cli {
     /// Override data directory (default: ~/.cache/rgraphd or $RGRAPHD_DIR).
     #[arg(long, global = true)]
@@ -28,6 +34,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Serve HTTP graph queries for bare Git repositories.
+    ServeBare(rgraphd::serve_bare::Options),
     /// Start the rgraphd background daemon on its Unix domain socket.
     Daemon {
         /// Max parse threads (QOS_CLASS_UTILITY, default 2).
@@ -85,14 +93,20 @@ fn main() -> Result<()> {
     let data_dir = cli.dir.unwrap_or_else(default_data_dir);
 
     match cli.cmd {
+        Cmd::ServeBare(options) => rgraphd::serve_bare::run(options),
         Cmd::Daemon { threads } => daemon::run_daemon(&data_dir, threads),
         Cmd::Stop => {
             let res = rpc_call(&data_dir, "rgraphd/shutdown", json!({}))?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
-        Cmd::Track { path, name, threads } => {
-            let root = git::primary_repo_root(&path).unwrap_or_else(|_| fs::canonicalize(&path).unwrap_or(path));
+        Cmd::Track {
+            path,
+            name,
+            threads,
+        } => {
+            let root = git::primary_repo_root(&path)
+                .unwrap_or_else(|_| fs::canonicalize(&path).unwrap_or(path));
             let repo_name = name.unwrap_or_else(|| {
                 root.file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -118,7 +132,8 @@ fn main() -> Result<()> {
             }
             let pool = build_parse_pool(threads)?;
             let snap_path = snapshot_path_for(&data_dir, &repo_name, 1);
-            let (snap, stats) = resolve::index_repository(&repo_name, &root, &store, &snap_path, &pool)?;
+            let (snap, stats) =
+                resolve::index_repository(&repo_name, &root, &store, &snap_path, &pool)?;
             let text = TextIndex::open(&data_dir)?;
             let indexed_docs = index_repo_text(&snap, &text)?;
             println!(
@@ -166,8 +181,13 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Index { path, threads, text } => {
-            let root = git::primary_repo_root(&path).unwrap_or_else(|_| fs::canonicalize(&path).unwrap_or(path));
+        Cmd::Index {
+            path,
+            threads,
+            text,
+        } => {
+            let root = git::primary_repo_root(&path)
+                .unwrap_or_else(|_| fs::canonicalize(&path).unwrap_or(path));
             let repo_name = root
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -175,7 +195,8 @@ fn main() -> Result<()> {
             let store = BlobStore::open(&data_dir)?;
             let pool = build_parse_pool(threads)?;
             let snap_path = snapshot_path_for(&data_dir, &repo_name, 1);
-            let (snap, stats) = resolve::index_repository(&repo_name, &root, &store, &snap_path, &pool)?;
+            let (snap, stats) =
+                resolve::index_repository(&repo_name, &root, &store, &snap_path, &pool)?;
             let text_ms = if text {
                 let t0 = Instant::now();
                 let ti = TextIndex::open(&data_dir)?;
@@ -246,7 +267,11 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
-        Cmd::Bench { path, worktrees, threads } => run_bench(&data_dir, &path, worktrees.as_deref(), threads),
+        Cmd::Bench {
+            path,
+            worktrees,
+            threads,
+        } => run_bench(&data_dir, &path, worktrees.as_deref(), threads),
     }
 }
 
@@ -256,7 +281,8 @@ fn run_bench(
     worktrees_dir: Option<&std::path::Path>,
     threads: usize,
 ) -> Result<()> {
-    let root = git::primary_repo_root(path).unwrap_or_else(|_| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
+    let root = git::primary_repo_root(path)
+        .unwrap_or_else(|_| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
     let repo_name = root
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -282,7 +308,10 @@ fn run_bench(
     engine.insert_snapshot(Arc::clone(&snap));
     let mut sym_us = Vec::new();
     let mut caller_us = Vec::new();
-    for sid in (0..snap.nodes().len()).step_by((snap.nodes().len() / 30).max(1)).take(30) {
+    for sid in (0..snap.nodes().len())
+        .step_by((snap.nodes().len() / 30).max(1))
+        .take(30)
+    {
         let id = snap.node_id_string(sid as u32);
         let t1 = Instant::now();
         let _ = engine.call_tool("get_symbol", &json!({ "id": id }));

@@ -7,6 +7,7 @@ use crate::parse;
 use crate::store::{
     BlobStore, EdgeRecord, FileRecord, GraphSnapshot, HashEntry, NodeRecord, SnapshotBuilder,
 };
+use crate::store::{MODULE_IMPORT_INDEX, module_import_hash};
 use crate::types::{
     BlobHash, EdgeKind, FLAG_EXPORTED, FLAG_IS_TEST, FileFacts, Lang, SymKind, WorktreeManifest,
     blob_u32_id, fnv1a_64,
@@ -161,6 +162,11 @@ pub fn build_csr_snapshot(
     let mut by_qual: HashMap<String, Vec<u32>> = HashMap::new();
     let mut by_file_and_name: HashMap<(u32, String), u32> = HashMap::new();
     let mut rev_imports: HashMap<u64, Vec<u32>> = HashMap::new();
+    rev_imports.insert(fnv1a_64(MODULE_IMPORT_INDEX), Vec::new());
+    let file_paths: HashSet<_> = entries
+        .iter()
+        .map(|entry| entry.rel_path.as_str())
+        .collect();
     let mut type_aliases: HashMap<String, String> = HashMap::new();
     let mut fn_return_types: HashMap<String, String> = HashMap::new();
 
@@ -219,6 +225,14 @@ pub fn build_csr_snapshot(
 
             // Record reverse symbol-import index for O(affected) worktree invalidation.
             for imp in &f.imports {
+                if matches!(entry.lang, Lang::JavaScript | Lang::TypeScript | Lang::Tsx)
+                    && let Some(target) = relative_module(&entry.rel_path, &imp.path, &file_paths)
+                {
+                    rev_imports
+                        .entry(module_import_hash(target))
+                        .or_default()
+                        .push(file_id);
+                }
                 for name in &imp.names {
                     rev_imports
                         .entry(fnv1a_64(name.as_bytes()))
@@ -227,10 +241,14 @@ pub fn build_csr_snapshot(
                 }
             }
             for (alias, target) in &f.type_aliases {
-                type_aliases.entry(alias.clone()).or_insert_with(|| target.clone());
+                type_aliases
+                    .entry(alias.clone())
+                    .or_insert_with(|| target.clone());
             }
             for (fn_name, ret_ty) in &f.fn_return_types {
-                fn_return_types.entry(fn_name.clone()).or_insert_with(|| ret_ty.clone());
+                fn_return_types
+                    .entry(fn_name.clone())
+                    .or_insert_with(|| ret_ty.clone());
             }
         }
 
@@ -294,7 +312,10 @@ pub fn build_csr_snapshot(
             }
             let norm_qual = r.qualifier.as_deref().map(|q| {
                 let base = if let Some(fn_name) = q.strip_prefix("@ret:") {
-                    fn_return_types.get(fn_name).map(String::as_str).unwrap_or(q)
+                    fn_return_types
+                        .get(fn_name)
+                        .map(String::as_str)
+                        .unwrap_or(q)
                 } else {
                     q
                 };
@@ -357,6 +378,46 @@ pub fn build_csr_snapshot(
         rev_imp_index,
         rev_imp_files,
     }
+}
+
+fn relative_module<'a>(
+    importer: &str,
+    specifier: &str,
+    paths: &HashSet<&'a str>,
+) -> Option<&'a str> {
+    if !specifier.starts_with("./") && !specifier.starts_with("../") {
+        return None;
+    }
+    let mut parts: Vec<_> = importer.split('/').collect();
+    parts.pop();
+    for part in specifier.split('/') {
+        match part {
+            "." | "" => {}
+            ".." => {
+                parts.pop()?;
+            }
+            part => parts.push(part),
+        }
+    }
+    let path = parts.join("/");
+    if let Some(&target) = paths.get(path.as_str()) {
+        return Some(target);
+    }
+    let stem = path
+        .strip_suffix(".js")
+        .or_else(|| path.strip_suffix(".jsx"))
+        .unwrap_or(&path);
+    for extension in ["ts", "tsx", "js", "jsx", "mjs", "cjs"] {
+        if let Some(&target) = paths.get(format!("{stem}.{extension}").as_str()) {
+            return Some(target);
+        }
+    }
+    for extension in ["ts", "tsx", "js", "jsx", "mjs", "cjs"] {
+        if let Some(&target) = paths.get(format!("{path}/index.{extension}").as_str()) {
+            return Some(target);
+        }
+    }
+    None
 }
 
 fn resolve_type_alias(ty: &str, aliases: &HashMap<String, String>) -> String {
@@ -493,7 +554,8 @@ impl OverlayCache {
         base: &GraphSnapshot,
         store: &BlobStore,
     ) -> Result<Arc<WorktreeOverlay>> {
-        let canon = std::fs::canonicalize(worktree_root).unwrap_or_else(|_| worktree_root.to_path_buf());
+        let canon =
+            std::fs::canonicalize(worktree_root).unwrap_or_else(|_| worktree_root.to_path_buf());
         {
             let mut guard = self.lru.lock();
             if let Some((ov, last_used)) = guard.get_mut(&canon)
@@ -508,12 +570,15 @@ impl OverlayCache {
         self.misses.fetch_add(1, Ordering::Relaxed);
         let overlay = Arc::new(build_worktree_overlay(&canon, base, store)?);
         let _ = store.save_manifest(&overlay.manifest);
-        self.lru.lock().put(canon, (Arc::clone(&overlay), Instant::now()));
+        self.lru
+            .lock()
+            .put(canon, (Arc::clone(&overlay), Instant::now()));
         Ok(overlay)
     }
 
     pub fn invalidate(&self, worktree_root: &Path) {
-        let canon = std::fs::canonicalize(worktree_root).unwrap_or_else(|_| worktree_root.to_path_buf());
+        let canon =
+            std::fs::canonicalize(worktree_root).unwrap_or_else(|_| worktree_root.to_path_buf());
         self.lru.lock().pop(&canon);
     }
 
@@ -625,7 +690,10 @@ fn build_worktree_overlay(
                 let f = &base.files()[fid as usize];
                 (f.sym_start..f.sym_end)
                     .filter(|&sid| (base.nodes()[sid as usize].flags & FLAG_EXPORTED) != 0)
-                    .map(|sid| base.get_str(base.nodes()[sid as usize].name_str).to_string())
+                    .map(|sid| {
+                        base.get_str(base.nodes()[sid as usize].name_str)
+                            .to_string()
+                    })
                     .collect()
             })
             .unwrap_or_default();

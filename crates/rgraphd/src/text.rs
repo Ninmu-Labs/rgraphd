@@ -49,8 +49,9 @@ impl TextIndex {
             Err(_) => {
                 let _ = fs::remove_dir_all(&dir);
                 fs::create_dir_all(&dir)?;
-                Index::create_in_dir(&dir, schema)
-                    .with_context(|| format!("failed to create tantivy index in {}", dir.display()))?
+                Index::create_in_dir(&dir, schema).with_context(|| {
+                    format!("failed to create tantivy index in {}", dir.display())
+                })?
             }
         };
 
@@ -100,7 +101,11 @@ impl TextIndex {
             if known.is_empty() {
                 return Ok(0);
             }
-            let d: Vec<BlobHash> = known.iter().filter(|h| !live.contains(*h)).copied().collect();
+            let d: Vec<BlobHash> = known
+                .iter()
+                .filter(|h| !live.contains(*h))
+                .copied()
+                .collect();
             if d.len() * 100 < known.len() * 30 {
                 return Ok(0);
             }

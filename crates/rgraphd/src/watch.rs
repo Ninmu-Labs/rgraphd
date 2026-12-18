@@ -1,4 +1,4 @@
-//! macOS FSEvents watcher with 500 ms debounce and storm backoff (>200 paths/s -> 5 s coalesce).
+//! Native filesystem watcher with 500 ms debounce and storm backoff (>200 paths/s -> 5 s coalesce).
 //! Zero periodic polling: 0.0% CPU when idle.
 
 use crate::types::{Lang, is_ignored_path};
@@ -19,7 +19,7 @@ pub struct RepoWatcher {
 }
 
 impl RepoWatcher {
-    /// Start watching `repo_root` with one FSEvents stream and send coalesced dirty path sets.
+    /// Start watching `repo_root` with the native watcher and send coalesced dirty path sets.
     pub fn start(
         repo_name: String,
         repo_root: PathBuf,

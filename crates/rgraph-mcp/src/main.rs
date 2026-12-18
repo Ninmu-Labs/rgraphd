@@ -15,10 +15,12 @@ fn socket_path() -> PathBuf {
     if let Ok(sock) = env::var("RGRAPHD_SOCK") {
         return PathBuf::from(sock);
     }
-    let dir = env::var("RGRAPHD_DIR").map(PathBuf::from).unwrap_or_else(|_| {
-        let home = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-        PathBuf::from(home).join(".cache").join("rgraphd")
-    });
+    let dir = env::var("RGRAPHD_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            let home = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+            PathBuf::from(home).join(".cache").join("rgraphd")
+        });
     dir.join("rgraphd.sock")
 }
 

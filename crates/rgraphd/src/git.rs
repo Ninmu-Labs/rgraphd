@@ -41,7 +41,7 @@ pub fn primary_repo_root(path: &Path) -> Result<PathBuf> {
     let root = if common.file_name().is_some_and(|n| n == ".git") {
         common.parent().unwrap_or(common).to_path_buf()
     } else {
-        repo.work_dir().unwrap_or(path).to_path_buf()
+        repo.workdir().unwrap_or(path).to_path_buf()
     };
     Ok(fs::canonicalize(&root).unwrap_or(root))
 }
@@ -52,7 +52,7 @@ pub fn head_commit_oid(repo: &gix::Repository) -> Result<BlobHash> {
     Ok(oid_to_bytes(id.detach()))
 }
 
-fn oid_to_bytes(id: gix::ObjectId) -> BlobHash {
+pub(crate) fn oid_to_bytes(id: gix::ObjectId) -> BlobHash {
     let mut out = [0u8; 20];
     let slice = id.as_bytes();
     let n = slice.len().min(20);
@@ -70,7 +70,7 @@ pub fn list_base_files(repo_root: &Path) -> Result<(BlobHash, Vec<BaseFileEntry>
         let commit = head_id.object()?.into_commit();
         let tree = commit.tree()?;
         let mut files = Vec::new();
-        walk_gix_tree(&repo, &tree, "", &mut files)?;
+        walk_gix_tree(&repo, &tree, "", &mut files, &mut |_, _| {})?;
         return Ok((commit_oid, files));
     }
 
@@ -108,11 +108,12 @@ pub fn list_base_files(repo_root: &Path) -> Result<(BlobHash, Vec<BaseFileEntry>
     Ok(([0u8; 20], files))
 }
 
-fn walk_gix_tree(
+pub(crate) fn walk_gix_tree(
     repo: &gix::Repository,
     tree: &gix::Tree<'_>,
     prefix: &str,
     out: &mut Vec<BaseFileEntry>,
+    record_oid: &mut impl FnMut(BlobHash, gix::ObjectId),
 ) -> Result<()> {
     for entry in tree.iter() {
         let entry = entry?;
@@ -127,14 +128,17 @@ fn walk_gix_tree(
         };
         let mode = entry.mode();
         if mode.is_tree() {
-            let sub = repo.find_object(entry.oid())?.into_tree();
-            walk_gix_tree(repo, &sub, &rel, out)?;
+            let sub = find_tree(repo, entry.oid())?;
+            walk_gix_tree(repo, &sub, &rel, out, record_oid)?;
         } else if mode.is_blob()
             && let Some(lang) = Lang::from_path(Path::new(&rel))
         {
+            let oid = entry.oid().to_owned();
+            let blob_hash = oid_to_bytes(oid);
+            record_oid(blob_hash, oid);
             out.push(BaseFileEntry {
                 rel_path: rel,
-                blob_hash: oid_to_bytes(entry.oid().to_owned()),
+                blob_hash,
                 lang,
             });
         }
@@ -170,7 +174,7 @@ pub fn worktree_delta(
     let tree = head_id.object()?.into_commit().tree()?;
 
     let mut head_entries = Vec::new();
-    walk_gix_tree(&repo, &tree, "", &mut head_entries)?;
+    walk_gix_tree(&repo, &tree, "", &mut head_entries, &mut |_, _| {})?;
 
     let mut head_map: HashMap<String, BlobHash> = HashMap::with_capacity(head_entries.len());
     let mut changed: HashMap<String, (BlobHash, Option<Vec<u8>>)> = HashMap::new();
@@ -226,7 +230,8 @@ pub fn worktree_delta(
                     // Deleted in working tree.
                     let rel_owned = rel.into_owned();
                     changed.remove(&rel_owned);
-                    if base_files.contains_key(&rel_owned) && deleted_set.insert(rel_owned.clone()) {
+                    if base_files.contains_key(&rel_owned) && deleted_set.insert(rel_owned.clone())
+                    {
                         deleted.push(rel_owned);
                     }
                 }
@@ -239,4 +244,21 @@ pub fn worktree_delta(
         changed,
         deleted,
     })
+}
+
+fn find_tree(repo: &gix::Repository, oid: impl Into<gix::ObjectId>) -> Result<gix::Tree<'_>> {
+    Ok(repo.find_object(oid)?.try_into_tree()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tree_lookup_rejects_a_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = gix::init_bare(dir.path()).unwrap();
+        let blob = repo.write_blob(b"ordinary file").unwrap();
+        assert!(find_tree(&repo, blob).is_err());
+    }
 }

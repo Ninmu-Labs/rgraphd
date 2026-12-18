@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// Bump when extractor output format changes; forces clean rebuild of cached facts.
-pub const EXTRACTOR_VERSION: u16 = 2;
+pub const EXTRACTOR_VERSION: u16 = 3;
 /// Bump when on-disk schema or CSR layout changes; daemon wipes and rebuilds cleanly.
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -254,9 +254,7 @@ pub const IGNORED_DIRS: &[&str] = &[
 ];
 
 pub fn is_ignored_path(rel_path: &str) -> bool {
-    rel_path
-        .split('/')
-        .any(|seg| IGNORED_DIRS.contains(&seg))
+    rel_path.split('/').any(|seg| IGNORED_DIRS.contains(&seg))
 }
 
 /// Default data directory: `~/.cache/rgraphd` (overridable via `RGRAPHD_DIR`).

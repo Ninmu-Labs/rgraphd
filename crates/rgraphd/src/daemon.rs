@@ -133,7 +133,9 @@ pub fn run_daemon(data_dir: &Path, parse_threads: usize) -> Result<()> {
         {
             let _ = index_repo_text(&snap, &text);
             engine.insert_snapshot(snap);
-            if let Ok(w) = RepoWatcher::start(repo.name.clone(), repo.root.clone(), watch_tx.clone()) {
+            if let Ok(w) =
+                RepoWatcher::start(repo.name.clone(), repo.root.clone(), watch_tx.clone())
+            {
                 watchers.lock().insert(repo.name.clone(), w);
             }
         }
@@ -303,7 +305,10 @@ fn dispatch_jsonrpc(
             "tools/list" => Ok(mcp_tools_list()),
             "tools/call" => {
                 let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
-                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
                 match engine.call_tool(tool_name, &args) {
                     Ok(val) => Ok(json!({
                         "content": [{ "type": "text", "text": serde_json::to_string(&val).unwrap_or_default() }],
@@ -368,8 +373,10 @@ fn dispatch_jsonrpc(
                 Ok(json!({ "untracked": name }))
             }
             "rgraphd/ingest_scip" => {
-                let scip_path = PathBuf::from(params.get("scip").and_then(Value::as_str).unwrap_or(""));
-                let repo_path = PathBuf::from(params.get("repo").and_then(Value::as_str).unwrap_or(""));
+                let scip_path =
+                    PathBuf::from(params.get("scip").and_then(Value::as_str).unwrap_or(""));
+                let repo_path =
+                    PathBuf::from(params.get("repo").and_then(Value::as_str).unwrap_or(""));
                 let root = git::primary_repo_root(&repo_path).unwrap_or(repo_path);
                 let name = params
                     .get("name")
@@ -382,8 +389,7 @@ fn dispatch_jsonrpc(
                     });
                 let generation = gen_counter.fetch_add(1, Ordering::Relaxed);
                 let snap_path = snapshot_path_for(data_dir, &name, generation);
-                let (snap, stats) =
-                    crate::scip::ingest_scip(&scip_path, &name, &root, &snap_path)?;
+                let (snap, stats) = crate::scip::ingest_scip(&scip_path, &name, &root, &snap_path)?;
                 let prev = engine.snapshots.read().get(&name).cloned();
                 engine.insert_snapshot(snap);
                 if let Some(old) = prev {
