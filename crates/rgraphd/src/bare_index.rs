@@ -130,10 +130,11 @@ impl Index {
                 if mapped.has_module_import_index() {
                     (dir, path, Some(mapped))
                 } else {
-                    disk.evict(&path)?;
-                    // Drop `mapped` after releasing `disk` to avoid re-locking `self.disk`.
+                    let evict = disk.evict(&path);
+                    // Drop `disk` before `mapped` even on eviction failure to avoid self-deadlock.
                     drop(disk);
                     drop(mapped);
+                    evict?;
                     let disk = self.disk.lock();
                     (disk.repo_dir(id)?, path, None)
                 }
@@ -295,7 +296,8 @@ impl Index {
 
     fn remember(&self, id: &str, snapshot: MappedSnapshot) -> Arc<MappedSnapshot> {
         let snapshot = Arc::new(snapshot);
-        let displaced = self.snapshots.lock().put(id.into(), Arc::clone(&snapshot));
+        // Use `push` so any LRU-displaced mapping drops after releasing `self.snapshots`.
+        let displaced = self.snapshots.lock().push(id.into(), Arc::clone(&snapshot));
         drop(displaced);
         snapshot
     }
