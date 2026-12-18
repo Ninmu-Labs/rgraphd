@@ -1,3 +1,4 @@
+use crate::bare_cache::DiskCache;
 use crate::bare_index::{self, Hunk, Index, RepoRef};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -29,8 +30,15 @@ pub struct Options {
     threads: NonZeroUsize,
     #[arg(long, env = "RGRAPHD_REDB_CACHE_MB", default_value = "32")]
     redb_cache_mb: NonZeroUsize,
+    /// Bearer token file, required for non-loopback binds.
     #[arg(long, env = "RGRAPHD_TOKEN_FILE")]
     token_file: Option<PathBuf>,
+    /// Combined cache budget in MiB for CSR snapshots, SCIP uploads, and blob facts.
+    #[arg(long, env = "RGRAPHD_MAX_DISK_CACHE_MB", default_value = "256")]
+    max_disk_cache_mb: NonZeroUsize,
+    /// Maximum number of cold snapshot builds at once.
+    #[arg(long, env = "RGRAPHD_MAX_CONCURRENT_INDEXES", default_value = "1")]
+    max_concurrent_indexes: NonZeroUsize,
     #[arg(long, default_value = "64")]
     max_repos: NonZeroUsize,
 }
@@ -67,22 +75,10 @@ struct Scip {
 }
 
 pub fn run(options: Options) -> Result<()> {
-    let root = options.repos_root.canonicalize()?;
-    ensure!(root.is_dir(), "repository root must be a directory");
-    fs::create_dir_all(&options.cache_dir)?;
-    let count = options.threads.get();
-    ensure!(count <= 256, "threads must be between 1 and 256");
-    let cache_bytes = options
-        .redb_cache_mb
-        .get()
-        .checked_mul(MIB)
-        .context("redb cache size overflow")?;
-    let index = Arc::new(Index::new(
-        root,
-        options.cache_dir.canonicalize()?,
-        cache_bytes,
-        options.max_repos,
-    ));
+    ensure!(
+        options.token_file.is_some() || options.listen.ip().is_loopback(),
+        "--token-file is required for non-loopback listeners"
+    );
     let token = options
         .token_file
         .map(|path| -> Result<[u8; 32]> {
@@ -95,6 +91,28 @@ pub fn run(options: Options) -> Result<()> {
             Ok(Sha256::digest(token).into())
         })
         .transpose()?;
+    let root = options.repos_root.canonicalize()?;
+    ensure!(root.is_dir(), "repository root must be a directory");
+    fs::create_dir_all(&options.cache_dir)?;
+    let count = options.threads.get();
+    ensure!(count <= 256, "threads must be between 1 and 256");
+    let cache_bytes = options
+        .redb_cache_mb
+        .get()
+        .checked_mul(MIB)
+        .context("redb cache size overflow")?;
+    let disk_bytes = options
+        .max_disk_cache_mb
+        .get()
+        .checked_mul(MIB)
+        .context("disk cache size overflow")?;
+    let index = Arc::new(Index::new(
+        root,
+        DiskCache::open(options.cache_dir.canonicalize()?, disk_bytes as u64)?,
+        cache_bytes,
+        options.max_repos,
+        options.max_concurrent_indexes,
+    ));
     let listener = TcpListener::bind(options.listen)?;
     let (send, receive) = mpsc::sync_channel(count);
     let receive = Arc::new(parking_lot::Mutex::new(receive));
@@ -275,15 +293,16 @@ fn dispatch(index: &Index, path: &str, body: &[u8]) -> Result<Value> {
         }
         "/v1/impact" => {
             let request: Impact = serde_json::from_slice(body)?;
+            bare_index::validate_oid(&request.base_oid)?;
+            bare_index::validate_oid(&request.head_oid)?;
             ensure!(
                 request.changed_files.len() <= 4096,
                 "too many changed files"
             );
             let repo = index.open(&request.repo)?;
-            let snapshot = index.snapshot(&request.repo.repo_id, &repo, &request.head_oid)?;
             let mut response = bare_index::impact(
                 index,
-                &snapshot,
+                &request.repo.repo_id,
                 &repo,
                 &request.base_oid,
                 &request.head_oid,
@@ -315,13 +334,7 @@ fn dispatch(index: &Index, path: &str, body: &[u8]) -> Result<Value> {
             bare_index::validate_oid(&request.commit_oid)?;
             let bytes = STANDARD.decode(request.scip_base64)?;
             let (documents, symbols) = crate::scip::bare_counts(&bytes)?;
-            let _guard = index.lock(&request.repo_id);
-            let dir = index.cache.join(&request.repo_id);
-            fs::create_dir_all(&dir)?;
-            let destination = dir.join(format!("{}.scip", request.commit_oid.to_ascii_lowercase()));
-            let temporary = destination.with_extension("scip.tmp");
-            fs::write(&temporary, bytes)?;
-            fs::rename(temporary, destination)?;
+            index.persist_scip(&request.repo_id, &request.commit_oid, &bytes)?;
             Ok(
                 json!({"repo_id": request.repo_id, "commit_oid": request.commit_oid, "documents": documents, "symbols": symbols}),
             )

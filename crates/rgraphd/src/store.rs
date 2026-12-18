@@ -10,6 +10,7 @@ use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 const BLOBS_TABLE: TableDefinition<&[u8; 23], &[u8]> = TableDefinition::new("blobs");
@@ -17,6 +18,12 @@ const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const MANIFESTS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("manifests");
 
 const CSR_MAGIC: &[u8; 8] = b"RGRPHCSR";
+
+pub(crate) const MODULE_IMPORT_INDEX: &[u8] = b"\0module-import-index-v1";
+
+pub(crate) fn module_import_hash(path: &str) -> u64 {
+    fnv1a_64(format!("\0path:{path}").as_bytes())
+}
 
 pub fn blob_key(hash: BlobHash, lang: Lang) -> [u8; 23] {
     let mut k = [0u8; 23];
@@ -115,14 +122,26 @@ impl BlobStore {
 
     /// Batch-insert newly parsed `FileFacts` in a single atomic commit.
     pub fn put_facts_batch(&self, items: &[(BlobHash, Lang, FileFacts)]) -> Result<()> {
-        if items.is_empty() {
+        self.put_facts(
+            items
+                .iter()
+                .map(|(hash, lang, facts)| ((*hash, *lang), facts)),
+        )
+    }
+
+    pub(crate) fn put_facts<'a>(
+        &self,
+        items: impl Iterator<Item = ((BlobHash, Lang), &'a FileFacts)>,
+    ) -> Result<()> {
+        let mut items = items.peekable();
+        if items.peek().is_none() {
             return Ok(());
         }
         let wtx = self.db.begin_write()?;
         {
             let mut table = wtx.open_table(BLOBS_TABLE)?;
-            for (hash, lang, facts) in items {
-                let k = blob_key(*hash, *lang);
+            for ((hash, lang), facts) in items {
+                let k = blob_key(hash, lang);
                 let encoded = bincode::serialize(facts)?;
                 table.insert(&k, encoded.as_slice())?;
             }
@@ -348,43 +367,56 @@ pub struct SnapshotBuilder {
 }
 
 impl SnapshotBuilder {
-    /// Atomically write to `path.tmp`, `fsync`, and `rename` to `path`.
+    fn sections(&self) -> [&[u8]; 12] {
+        [
+            &self.str_data,
+            as_bytes(&self.str_offsets),
+            as_bytes(&self.files),
+            as_bytes(&self.nodes),
+            as_bytes(&self.fwd_offsets),
+            as_bytes(&self.fwd_edges),
+            as_bytes(&self.rev_offsets),
+            as_bytes(&self.rev_edges),
+            as_bytes(&self.name_index),
+            as_bytes(&self.path_index),
+            as_bytes(&self.rev_imp_index),
+            as_bytes(&self.rev_imp_files),
+        ]
+    }
+
+    fn layout(&self) -> ([u64; 12], u64) {
+        let mut size = size_of::<CsrHeader>() as u64;
+        let offsets = self.sections().map(|section| {
+            let offset = size.next_multiple_of(8);
+            size = offset + section.len() as u64;
+            offset
+        });
+        (offsets, size)
+    }
+
+    pub(crate) fn disk_size(&self) -> u64 {
+        self.layout().1
+    }
+
+    /// Atomically write to a temporary file, fsync, and rename to the destination.
     pub fn write_atomic(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension("csr.tmp");
-        let mut buf: Vec<u8> = Vec::with_capacity(
-            size_of::<CsrHeader>()
-                + self.str_data.len()
-                + self.files.len() * size_of::<FileRecord>()
-                + self.nodes.len() * size_of::<NodeRecord>()
-                + (self.fwd_edges.len() + self.rev_edges.len()) * size_of::<EdgeRecord>(),
-        );
-        buf.resize(size_of::<CsrHeader>(), 0);
-
-        let mut push_section = |bytes: &[u8]| -> u64 {
-            while !buf.len().is_multiple_of(8) {
-                buf.push(0);
-            }
-            let off = buf.len() as u64;
-            buf.extend_from_slice(bytes);
-            off
-        };
-
-        let str_data_off = push_section(&self.str_data);
-        let str_offsets_off = push_section(as_bytes(&self.str_offsets));
-        let files_off = push_section(as_bytes(&self.files));
-        let nodes_off = push_section(as_bytes(&self.nodes));
-        let fwd_offsets_off = push_section(as_bytes(&self.fwd_offsets));
-        let fwd_edges_off = push_section(as_bytes(&self.fwd_edges));
-        let rev_offsets_off = push_section(as_bytes(&self.rev_offsets));
-        let rev_edges_off = push_section(as_bytes(&self.rev_edges));
-        let name_index_off = push_section(as_bytes(&self.name_index));
-        let path_index_off = push_section(as_bytes(&self.path_index));
-        let rev_imp_index_off = push_section(as_bytes(&self.rev_imp_index));
-        let rev_imp_files_off = push_section(as_bytes(&self.rev_imp_files));
-
+        let (
+            [
+                str_data_off,
+                str_offsets_off,
+                files_off,
+                nodes_off,
+                fwd_offsets_off,
+                fwd_edges_off,
+                rev_offsets_off,
+                rev_edges_off,
+                name_index_off,
+                path_index_off,
+                rev_imp_index_off,
+                rev_imp_files_off,
+            ],
+            _,
+        ) = self.layout();
         let header = CsrHeader {
             magic: *CSR_MAGIC,
             schema_version: SCHEMA_VERSION,
@@ -416,19 +448,46 @@ impl SnapshotBuilder {
             rev_imp_files_off,
             rev_imp_files_len: self.rev_imp_files.len() as u64,
         };
-        buf[0..size_of::<CsrHeader>()].copy_from_slice(as_bytes(std::slice::from_ref(&header)));
+        write_atomic(path, "csr.tmp", |file| {
+            file.write_all(as_bytes(std::slice::from_ref(&header)))?;
+            let mut position = size_of::<CsrHeader>() as u64;
+            for section in self.sections() {
+                let padding = (position.next_multiple_of(8) - position) as usize;
+                if padding != 0 {
+                    file.write_all(&[0; 7][..padding])?;
+                }
+                file.write_all(section)?;
+                position += padding as u64 + section.len() as u64;
+            }
+            Ok(())
+        })
+    }
+}
 
+pub(crate) fn write_atomic(
+    path: &Path,
+    temporary_extension: &str,
+    write: impl FnOnce(&mut File) -> std::io::Result<()>,
+) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(temporary_extension);
+    let result = (|| {
         let mut file = OpenOptions::new()
             .create(true)
-            .write(true)
             .truncate(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&tmp)?;
-        file.write_all(&buf)?;
-        file.sync_all()?;
+        let result = write(&mut file).and_then(|()| file.sync_all());
         drop(file);
-        fs::rename(&tmp, path)?;
-        Ok(())
+        result.and_then(|()| fs::rename(&tmp, path))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
+    Ok(result?)
 }
 
 /// Immutable, lock-free memory-mapped CSR snapshot.
@@ -595,11 +654,25 @@ impl GraphSnapshot {
 
     /// O(log N) lookup of files that import a given exported symbol name (for worktree invalidation).
     pub fn files_importing_name(&self, name: &str) -> &[u32] {
+        self.files_importing_hash(fnv1a_64(name.as_bytes()))
+    }
+
+    pub(crate) fn files_importing_module(&self, path: &str) -> &[u32] {
+        self.files_importing_hash(module_import_hash(path))
+    }
+
+    pub(crate) fn has_module_import_index(&self) -> bool {
+        let idx: &[HashEntry] =
+            self.slice(self.header.rev_imp_index_off, self.header.rev_imp_index_len);
+        idx.binary_search_by_key(&fnv1a_64(MODULE_IMPORT_INDEX), |entry| entry.hash)
+            .is_ok()
+    }
+
+    fn files_importing_hash(&self, h: u64) -> &[u32] {
         let idx: &[HashEntry] =
             self.slice(self.header.rev_imp_index_off, self.header.rev_imp_index_len);
         let files: &[u32] =
             self.slice(self.header.rev_imp_files_off, self.header.rev_imp_files_len);
-        let h = fnv1a_64(name.as_bytes());
         let pos = idx.partition_point(|e| e.hash < h);
         if pos >= idx.len() || idx[pos].hash != h {
             return &[];

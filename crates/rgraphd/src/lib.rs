@@ -11,5 +11,6 @@ pub mod text;
 pub mod types;
 pub mod watch;
 
+mod bare_cache;
 mod bare_index;
 pub mod serve_bare;

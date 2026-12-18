@@ -7,6 +7,7 @@ use crate::parse;
 use crate::store::{
     BlobStore, EdgeRecord, FileRecord, GraphSnapshot, HashEntry, NodeRecord, SnapshotBuilder,
 };
+use crate::store::{MODULE_IMPORT_INDEX, module_import_hash};
 use crate::types::{
     BlobHash, EdgeKind, FLAG_EXPORTED, FLAG_IS_TEST, FileFacts, Lang, SymKind, WorktreeManifest,
     blob_u32_id, fnv1a_64,
@@ -161,6 +162,11 @@ pub fn build_csr_snapshot(
     let mut by_qual: HashMap<String, Vec<u32>> = HashMap::new();
     let mut by_file_and_name: HashMap<(u32, String), u32> = HashMap::new();
     let mut rev_imports: HashMap<u64, Vec<u32>> = HashMap::new();
+    rev_imports.insert(fnv1a_64(MODULE_IMPORT_INDEX), Vec::new());
+    let file_paths: HashSet<_> = entries
+        .iter()
+        .map(|entry| entry.rel_path.as_str())
+        .collect();
     let mut type_aliases: HashMap<String, String> = HashMap::new();
     let mut fn_return_types: HashMap<String, String> = HashMap::new();
 
@@ -219,6 +225,14 @@ pub fn build_csr_snapshot(
 
             // Record reverse symbol-import index for O(affected) worktree invalidation.
             for imp in &f.imports {
+                if matches!(entry.lang, Lang::JavaScript | Lang::TypeScript | Lang::Tsx)
+                    && let Some(target) = relative_module(&entry.rel_path, &imp.path, &file_paths)
+                {
+                    rev_imports
+                        .entry(module_import_hash(target))
+                        .or_default()
+                        .push(file_id);
+                }
                 for name in &imp.names {
                     rev_imports
                         .entry(fnv1a_64(name.as_bytes()))
@@ -364,6 +378,46 @@ pub fn build_csr_snapshot(
         rev_imp_index,
         rev_imp_files,
     }
+}
+
+fn relative_module<'a>(
+    importer: &str,
+    specifier: &str,
+    paths: &HashSet<&'a str>,
+) -> Option<&'a str> {
+    if !specifier.starts_with("./") && !specifier.starts_with("../") {
+        return None;
+    }
+    let mut parts: Vec<_> = importer.split('/').collect();
+    parts.pop();
+    for part in specifier.split('/') {
+        match part {
+            "." | "" => {}
+            ".." => {
+                parts.pop()?;
+            }
+            part => parts.push(part),
+        }
+    }
+    let path = parts.join("/");
+    if let Some(&target) = paths.get(path.as_str()) {
+        return Some(target);
+    }
+    let stem = path
+        .strip_suffix(".js")
+        .or_else(|| path.strip_suffix(".jsx"))
+        .unwrap_or(&path);
+    for extension in ["ts", "tsx", "js", "jsx", "mjs", "cjs"] {
+        if let Some(&target) = paths.get(format!("{stem}.{extension}").as_str()) {
+            return Some(target);
+        }
+    }
+    for extension in ["ts", "tsx", "js", "jsx", "mjs", "cjs"] {
+        if let Some(&target) = paths.get(format!("{path}/index.{extension}").as_str()) {
+            return Some(target);
+        }
+    }
+    None
 }
 
 fn resolve_type_alias(ty: &str, aliases: &HashMap<String, String>) -> String {

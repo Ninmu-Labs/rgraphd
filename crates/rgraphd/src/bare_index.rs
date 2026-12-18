@@ -1,15 +1,16 @@
+use crate::bare_cache::DiskCache;
 use crate::git::{oid_to_bytes, walk_gix_tree};
 use crate::parse::{extract_facts, extract_spanned};
 use crate::resolve::build_csr_snapshot;
-use crate::store::{BlobStore, GraphSnapshot};
-use crate::types::{EdgeKind, FLAG_IS_TEST, Lang, RawSymbol, hex_encode};
+use crate::store::{BlobStore, GraphSnapshot, write_atomic};
+use crate::types::{EdgeKind, FLAG_IS_TEST, Lang, RawSymbol, SymKind, hex_encode};
 use anyhow::{Context, Result, ensure};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs;
+use std::io::Write;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -30,24 +31,35 @@ pub(crate) struct Hunk {
 
 pub(crate) struct Index {
     pub root: PathBuf,
-    pub cache: PathBuf,
-    pub cache_bytes: usize,
+    disk: Mutex<DiskCache>,
+    cache_bytes: usize,
+    cold_indexes: ColdIndexes,
     locks: Vec<Mutex<()>>,
     snapshots: Mutex<lru::LruCache<String, Arc<GraphSnapshot>>>,
 }
 
 impl Index {
-    pub fn new(root: PathBuf, cache: PathBuf, cache_bytes: usize, capacity: NonZeroUsize) -> Self {
+    pub fn new(
+        root: PathBuf,
+        disk: DiskCache,
+        cache_bytes: usize,
+        capacity: NonZeroUsize,
+        max_concurrent_indexes: NonZeroUsize,
+    ) -> Self {
         Self {
             root,
-            cache,
+            disk: Mutex::new(disk),
             cache_bytes,
+            cold_indexes: ColdIndexes {
+                available: Mutex::new(max_concurrent_indexes.get()),
+                ready: Condvar::new(),
+            },
             locks: (0..64).map(|_| Mutex::new(())).collect(),
             snapshots: Mutex::new(lru::LruCache::new(capacity)),
         }
     }
 
-    pub fn lock(&self, id: &str) -> parking_lot::MutexGuard<'_, ()> {
+    fn lock(&self, id: &str) -> parking_lot::MutexGuard<'_, ()> {
         self.locks[(crate::types::fnv1a_64(id.as_bytes()) % 64) as usize].lock()
     }
 
@@ -86,45 +98,142 @@ impl Index {
         {
             return Ok(Arc::clone(snapshot));
         }
-        let tree = commit_tree(repo, &oid)?;
-        let dir = self.cache.join(id);
-        fs::create_dir_all(&dir)?;
-        let path = dir.join(filename);
-        if !path.exists() {
-            let mut entries = Vec::new();
-            let mut object_ids = HashMap::new();
-            walk_gix_tree(repo, &tree, "", &mut entries, &mut |key, oid| {
-                object_ids.insert(key, oid);
-            })?;
-            entries.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
-            let store_dir = if oid.len() == 64 {
-                dir.join("sha256")
-            } else {
-                dir
-            };
-            let store = BlobStore::open_bare(&store_dir, self.cache_bytes)?;
-            let keys: Vec<_> = entries.iter().map(|e| (e.blob_hash, e.lang)).collect();
-            let mut facts = store.get_facts_batch(&keys)?;
-            let mut fresh = Vec::new();
-            for (hash, lang) in keys {
-                if let std::collections::hash_map::Entry::Vacant(entry) = facts.entry((hash, lang))
-                {
-                    let source = repo
-                        .find_object(object_ids[&hash])?
-                        .try_into_blob()?
-                        .take_data();
-                    let parsed = extract_facts(lang, &source);
-                    entry.insert(parsed.clone());
-                    fresh.push((hash, lang, parsed));
+        let (dir, path) = {
+            let mut disk = self.disk.lock();
+            let dir = disk.repo_dir(id)?;
+            let path = dir.join(filename);
+            if disk.has(&path) {
+                let snapshot = GraphSnapshot::open(id.into(), repo.git_dir().into(), path.clone())?;
+                if snapshot.has_module_import_index() {
+                    lookup_commit(repo, &oid)?.tree()?;
+                    return Ok(self.remember(id, snapshot));
                 }
+                disk.evict(&path)?;
             }
-            store.put_facts_batch(&fresh)?;
-            let commit = oid_to_bytes(gix::ObjectId::from_hex(oid.as_bytes())?);
-            build_csr_snapshot(commit, &entries, &facts).write_atomic(&path)?;
+            (dir, path)
+        };
+
+        let _permit = self.cold_indexes.acquire();
+        let tree = lookup_commit(repo, &oid)?.tree()?;
+        let mut entries = Vec::new();
+        let mut object_ids = HashMap::new();
+        walk_gix_tree(repo, &tree, "", &mut entries, &mut |key, oid| {
+            object_ids.insert(key, oid);
+        })?;
+        entries.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        let store_dir = if oid.len() == 64 {
+            dir.join("sha256")
+        } else {
+            dir
+        };
+        let store_path = store_dir.join("store.redb");
+        let keys: Vec<_> = entries.iter().map(|e| (e.blob_hash, e.lang)).collect();
+        let mut facts = {
+            let disk = self.disk.lock();
+            if disk.has(&store_path) {
+                BlobStore::open_bare(&store_dir, self.cache_bytes)?.get_facts_batch(&keys)?
+            } else {
+                HashMap::new()
+            }
+        };
+        let mut fresh = Vec::new();
+        for (hash, lang) in keys {
+            if let std::collections::hash_map::Entry::Vacant(entry) = facts.entry((hash, lang)) {
+                let source = repo.find_object(object_ids[&hash])?.try_into_blob()?;
+                entry.insert(extract_facts(lang, &source.data));
+                fresh.push((hash, lang));
+            }
         }
-        let snapshot = Arc::new(GraphSnapshot::open(id.into(), repo.git_dir().into(), path)?);
+        drop(object_ids);
+        if !fresh.is_empty() {
+            let mut disk = self.disk.lock();
+            let allowance = disk.blob_write_allowance(&store_path)?;
+            let mut encoded_bytes = 0;
+            let mut cacheable = Vec::new();
+            for key in fresh {
+                encoded_bytes += bincode::serialized_size(&facts[&key])? + 64;
+                if encoded_bytes > allowance {
+                    break;
+                }
+                cacheable.push(key);
+            }
+            if !cacheable.is_empty() {
+                let result = BlobStore::open_bare(&store_dir, self.cache_bytes).and_then(|store| {
+                    store.put_facts(cacheable.into_iter().map(|key| (key, &facts[&key])))
+                });
+                let accounted = disk.update_blob_store(&store_path);
+                self.prune_snapshots(&disk);
+                accounted?;
+                result?;
+            }
+        }
+        let commit = oid_to_bytes(gix::ObjectId::from_hex(oid.as_bytes())?);
+        let builder = build_csr_snapshot(commit, &entries, &facts);
+        drop(facts);
+        drop(entries);
+        let mut disk = self.disk.lock();
+        let saved = disk.write(&path, builder.disk_size(), || builder.write_atomic(&path));
+        self.prune_snapshots(&disk);
+        saved?;
+        Ok(self.remember(
+            id,
+            GraphSnapshot::open(id.into(), repo.git_dir().into(), path)?,
+        ))
+    }
+
+    fn remember(&self, id: &str, snapshot: GraphSnapshot) -> Arc<GraphSnapshot> {
+        let snapshot = Arc::new(snapshot);
         self.snapshots.lock().put(id.into(), Arc::clone(&snapshot));
-        Ok(snapshot)
+        snapshot
+    }
+
+    fn prune_snapshots(&self, disk: &DiskCache) {
+        let mut snapshots = self.snapshots.lock();
+        let evicted: Vec<_> = snapshots
+            .iter()
+            .filter(|(_, snapshot)| !disk.has(&snapshot.path))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in evicted {
+            snapshots.pop(&id);
+        }
+    }
+
+    pub fn persist_scip(&self, id: &str, oid: &str, bytes: &[u8]) -> Result<()> {
+        let mut disk = self.disk.lock();
+        let destination = disk
+            .repo_dir(id)?
+            .join(format!("{}.scip", oid.to_ascii_lowercase()));
+        let saved = disk.write(&destination, bytes.len() as u64, || {
+            write_atomic(&destination, "scip.tmp", |file| file.write_all(bytes))
+        });
+        self.prune_snapshots(&disk);
+        saved
+    }
+}
+
+struct ColdIndexes {
+    available: Mutex<usize>,
+    ready: Condvar,
+}
+
+impl ColdIndexes {
+    fn acquire(&self) -> ColdIndexPermit<'_> {
+        let mut available = self.available.lock();
+        while *available == 0 {
+            self.ready.wait(&mut available);
+        }
+        *available -= 1;
+        ColdIndexPermit(self)
+    }
+}
+
+struct ColdIndexPermit<'a>(&'a ColdIndexes);
+
+impl Drop for ColdIndexPermit<'_> {
+    fn drop(&mut self) {
+        *self.0.available.lock() += 1;
+        self.0.ready.notify_one();
     }
 }
 
@@ -156,10 +265,10 @@ pub(crate) fn validate_oid(oid: &str) -> Result<()> {
     Ok(())
 }
 
-fn commit_tree<'a>(repo: &'a gix::Repository, oid: &str) -> Result<gix::Tree<'a>> {
+fn lookup_commit<'a>(repo: &'a gix::Repository, oid: &str) -> Result<gix::Commit<'a>> {
     validate_oid(oid)?;
     let oid = gix::ObjectId::from_hex(oid.as_bytes())?;
-    Ok(repo.find_object(oid)?.try_into_commit()?.tree()?)
+    Ok(repo.find_object(oid)?.try_into_commit()?)
 }
 
 fn blob(tree: &gix::Tree<'_>, path: &str) -> Result<Option<Vec<u8>>> {
@@ -221,7 +330,15 @@ fn normalize_source(bytes: &[u8]) -> Vec<u8> {
     normalized
 }
 
-fn fingerprints(path: &str, source: &[u8]) -> BTreeMap<String, Vec<Vec<u8>>> {
+#[derive(PartialEq, Eq)]
+struct SymbolFingerprint {
+    kind: SymKind,
+    exported: bool,
+    signature: String,
+    source: Vec<u8>,
+}
+
+fn fingerprints(path: &str, source: &[u8]) -> BTreeMap<String, Vec<SymbolFingerprint>> {
     let Some(lang) = Lang::from_path(Path::new(path)) else {
         return BTreeMap::new();
     };
@@ -231,39 +348,43 @@ fn fingerprints(path: &str, source: &[u8]) -> BTreeMap<String, Vec<Vec<u8>>> {
         result
             .entry(symbol_name(&symbol))
             .or_default()
-            .push(normalize_source(&source[range]));
+            .push(SymbolFingerprint {
+                kind: symbol.kind,
+                exported: symbol.exported,
+                signature: symbol.signature,
+                source: normalize_source(&source[range]),
+            });
     }
     result
 }
 
 pub(crate) fn impact(
     index: &Index,
-    snapshot: &GraphSnapshot,
+    repo_id: &str,
     repo: &gix::Repository,
     base_oid: &str,
     head_oid: &str,
     paths: &[String],
 ) -> Result<Value> {
-    let base = (!base_oid.is_empty())
-        .then(|| commit_tree(repo, base_oid))
-        .transpose()?;
-    let head = commit_tree(repo, head_oid)?;
+    let base = lookup_commit(repo, base_oid)?;
+    let head = lookup_commit(repo, head_oid)?;
+    let snapshot = index.snapshot(repo_id, repo, head_oid)?;
+    let base = base.tree()?;
+    let head = head.tree()?;
     let mut changed = BTreeSet::new();
     let mut files = BTreeSet::new();
     let mut targets = BTreeSet::new();
     let mut pending = Vec::new();
+    let mut modules = Vec::new();
     let mut deleted = Vec::new();
     for path in paths {
         validate_path(path)?;
-        let before = base
-            .as_ref()
-            .map(|tree| blob(tree, path))
-            .transpose()?
-            .flatten();
+        let before = blob(&base, path)?;
         let after = blob(&head, path)?;
         if before == after {
             continue;
         }
+        let removed_file = after.is_none();
         let before = before
             .map(|bytes| fingerprints(path, &bytes))
             .unwrap_or_default();
@@ -278,33 +399,47 @@ pub(crate) fn impact(
             .collect();
         files.insert(path.clone());
         changed.extend(names.iter().map(|name| qualified(path, name)));
-        pending.extend(seeds(snapshot, path, &names));
+        pending.extend(seeds(&snapshot, path, &names));
+        if !removed_file {
+            modules.extend_from_slice(snapshot.files_importing_module(path));
+        }
         let removed: BTreeSet<String> = names
             .into_iter()
             .filter(|name| !after.contains_key(*name))
             .map(str::to_owned)
             .collect();
-        if !removed.is_empty() {
+        if removed_file || !removed.is_empty() {
             deleted.push((path, removed));
         }
     }
     let mut impacted = BTreeSet::new();
-    let mut graphs = vec![(None, pending)];
+    let mut graphs = vec![(None, pending, modules)];
     if !deleted.is_empty() {
-        let base_snapshot = index.snapshot(&snapshot.repo_name, repo, base_oid)?;
-        let pending = deleted
-            .into_iter()
-            .flat_map(|(path, names)| {
-                let names = names.iter().map(String::as_str).collect();
-                seeds(&base_snapshot, path, &names)
-            })
-            .collect();
-        graphs.push((Some(base_snapshot), pending));
+        let base_snapshot = index.snapshot(repo_id, repo, base_oid)?;
+        let mut pending = Vec::new();
+        let mut modules = Vec::new();
+        for (path, names) in deleted {
+            let names = names.iter().map(String::as_str).collect();
+            pending.extend(seeds(&base_snapshot, path, &names));
+            modules.extend_from_slice(base_snapshot.files_importing_module(path));
+        }
+        graphs.push((Some(base_snapshot), pending, modules));
     }
-    for (graph, mut pending) in graphs {
-        let graph = graph.as_deref().unwrap_or(snapshot);
+    for (graph, mut pending, mut modules) in graphs {
+        let graph = graph.as_deref().unwrap_or(&snapshot);
         let mut seen = HashSet::new();
-        while let Some(id) = pending.pop() {
+        let mut imported = HashSet::new();
+        while !pending.is_empty() || !modules.is_empty() {
+            while let Some(file_id) = modules.pop() {
+                if imported.insert(file_id) {
+                    let path = graph.file_path(file_id);
+                    files.insert(path.to_owned());
+                    let file = &graph.files()[file_id as usize];
+                    pending.extend(file.sym_start..file.sym_end);
+                    modules.extend_from_slice(graph.files_importing_module(path));
+                }
+            }
+            let Some(id) = pending.pop() else { break };
             if !seen.insert(id) {
                 continue;
             }
@@ -318,6 +453,21 @@ pub(crate) fn impact(
                 targets.insert(name);
             }
             files.insert(path.to_owned());
+            modules.extend_from_slice(graph.files_importing_module(path));
+            // The original name index provides an approximation for languages whose
+            // imports are not resolved to repository-relative paths.
+            if !matches!(
+                Lang::from_path(Path::new(path)),
+                Some(Lang::TypeScript | Lang::Tsx | Lang::JavaScript)
+            ) {
+                modules.extend(
+                    graph
+                        .files_importing_name(graph.get_str(node.name_str))
+                        .iter()
+                        .copied()
+                        .filter(|file| *file != node.file_id),
+                );
+            }
             pending.extend(
                 graph
                     .node_incoming(id)
@@ -397,7 +547,7 @@ pub(crate) fn hunk_symbols(
 ) -> Result<Vec<Value>> {
     validate_path(path)?;
     let lang = Lang::from_path(Path::new(path)).context("unsupported source file")?;
-    let tree = commit_tree(repo, oid)?;
+    let tree = lookup_commit(repo, oid)?.tree()?;
     let source = blob(&tree, path)?.context("source file missing")?;
     let (facts, ranges) = extract_spanned(lang, &source);
     let lines: Vec<_> = source.split(|b| *b == b'\n').collect();
@@ -421,4 +571,35 @@ pub(crate) fn hunk_symbols(
         digest.update(bytes);
         Ok(json!({"start_line": start_line, "end_line": end_line, "symbols": names, "ast_hunk_sha256": hex_encode(&digest.finalize())}))
     }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn cold_index_permit_blocks_a_second_build_until_released() {
+        let indexes = ColdIndexes {
+            available: Mutex::new(1),
+            ready: Condvar::new(),
+        };
+        let first = indexes.acquire();
+        std::thread::scope(|scope| {
+            let (starting, started) = mpsc::channel();
+            let (acquired, acquired_rx) = mpsc::channel();
+            let indexes = &indexes;
+            scope.spawn(move || {
+                starting.send(()).unwrap();
+                let _second = indexes.acquire();
+                acquired.send(()).unwrap();
+            });
+            started.recv().unwrap();
+            let blocked = acquired_rx.recv_timeout(Duration::from_millis(30));
+            drop(first);
+            assert_eq!(blocked, Err(mpsc::RecvTimeoutError::Timeout));
+            acquired_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+    }
 }

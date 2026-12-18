@@ -1,3 +1,4 @@
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -17,6 +18,72 @@ fn serve_bare_is_a_cli_command() {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
+}
+
+#[test]
+fn cold_index_has_a_configurable_concurrency_limit() {
+    let help = Command::new(env!("CARGO_BIN_EXE_rgraphd"))
+        .args(["serve-bare", "--help"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8(help.stdout)
+            .unwrap()
+            .contains("--max-concurrent-indexes")
+    );
+}
+
+#[test]
+fn container_exec_form_has_an_overridable_default_command() {
+    let dockerfile = include_str!("../../../Dockerfile");
+    assert!(
+        dockerfile
+            .lines()
+            .any(|line| line == r#"ENTRYPOINT ["/usr/local/bin/rgraphd"]"#)
+    );
+    assert!(
+        dockerfile
+            .lines()
+            .any(|line| line == r#"CMD ["serve-bare"]"#)
+    );
+}
+
+#[test]
+fn public_listener_requires_a_token_before_binding() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut server = Server(
+        Command::new(env!("CARGO_BIN_EXE_rgraphd"))
+            .args(["serve-bare", "--listen", "0.0.0.0:0", "--repos-root"])
+            .arg(temp.path())
+            .arg("--cache-dir")
+            .arg(temp.path().join("cache"))
+            .env_remove("RGRAPHD_TOKEN_FILE")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = server.0.try_wait().unwrap() {
+            assert!(!status.success());
+            let mut error = String::new();
+            server
+                .0
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut error)
+                .unwrap();
+            assert!(error.contains("--token-file"), "{error}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "unauthenticated server did not exit"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -75,7 +142,15 @@ fn bare_http_sha256_repository() {
     exercise_repository("sha256");
 }
 
-fn exercise_repository(format: &str) {
+struct Fixture {
+    temp: tempfile::TempDir,
+    repos: std::path::PathBuf,
+    work: std::path::PathBuf,
+    base: String,
+    head: String,
+}
+
+fn repository(format: &str) -> Fixture {
     let temp = tempfile::tempdir().unwrap();
     let work = temp.path().join("work");
     let repos = temp.path().join("repos");
@@ -119,6 +194,33 @@ fn exercise_repository(format: &str) {
         "import { add } from './math';\nexport function adds() { return add(); }\n",
     )
     .unwrap();
+    fs::write(
+        work.join("src/imports.ts"),
+        "import { add as alias } from './math';\nexport function untouched() {}\n",
+    )
+    .unwrap();
+    fs::write(work.join("src/module-only.ts"), "import './math';\n").unwrap();
+    fs::write(
+        work.join("src/barrel.ts"),
+        "export { add } from './math';\n",
+    )
+    .unwrap();
+    fs::write(
+        work.join("src/barrel-user.ts"),
+        "import { add } from './barrel';\n",
+    )
+    .unwrap();
+    fs::write(work.join("src/other.ts"), "export function add() {}\n").unwrap();
+    fs::write(
+        work.join("src/unrelated.ts"),
+        "import { add } from './other';\n",
+    )
+    .unwrap();
+    fs::write(
+        work.join("src/rust_imports.rs"),
+        "use crate::changed;\npub fn untouched() {}\n",
+    )
+    .unwrap();
     git(&work, &["add", "."]);
     git(&work, &["commit", "-qm", "base"]);
     let base = git(&work, &["rev-parse", "HEAD"]);
@@ -140,18 +242,29 @@ fn exercise_repository(format: &str) {
     git(&work, &["clone", "--bare", ".", outside.to_str().unwrap()]);
     std::os::unix::fs::symlink(outside, repos.join("escape.git")).unwrap();
 
-    let token = temp.path().join("token");
+    Fixture {
+        temp,
+        repos,
+        work,
+        base,
+        head,
+    }
+}
+
+fn start_server(temp: &Path, repos: &Path, options: &[&str]) -> (Server, String) {
+    let token = temp.join("token");
     fs::write(&token, "test-token\n").unwrap();
-    let cache = temp.path().join("cache");
+    let cache = temp.join("cache");
     let mut server = Server(
         Command::new(env!("CARGO_BIN_EXE_rgraphd"))
             .arg("serve-bare")
             .arg("--repos-root")
-            .arg(&repos)
+            .arg(repos)
             .args(["--listen", "127.0.0.1:0", "--cache-dir"])
             .arg(&cache)
             .arg("--token-file")
             .arg(token)
+            .args(options)
             .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
@@ -160,7 +273,25 @@ fn exercise_repository(format: &str) {
     BufReader::new(server.0.stdout.take().unwrap())
         .read_line(&mut line)
         .unwrap();
-    let addr = line.trim().strip_prefix("Listening on ").unwrap();
+    let addr = line
+        .trim()
+        .strip_prefix("Listening on ")
+        .unwrap()
+        .to_owned();
+    (server, addr)
+}
+
+fn exercise_repository(format: &str) {
+    let Fixture {
+        temp,
+        repos,
+        base,
+        head,
+        ..
+    } = repository(format);
+    let (_server, addr) = start_server(temp.path(), &repos, &[]);
+    let addr = addr.as_str();
+    let cache = temp.path().join("cache");
     let post = |route, body| call(addr, "POST", route, Some("test-token"), body);
     let index_route = "/v1/index-ref";
     let index = json!({"repo_id": "fixture", "storage_path": "fixture.git", "commit_oid": head});
@@ -168,8 +299,15 @@ fn exercise_repository(format: &str) {
         call(addr, "GET", "/healthz", None, json!(null)),
         (200, json!({"status": "ok"}))
     );
-    for token in [None, Some("wrong")] {
-        assert_eq!(call(addr, "POST", index_route, token, index.clone()).0, 401);
+    for route in [
+        index_route,
+        "/v1/impact",
+        "/v1/hunk-symbols",
+        "/v1/ingest-scip",
+    ] {
+        for token in [None, Some("wrong")] {
+            assert_eq!(call(addr, "POST", route, token, json!(null)).0, 401);
+        }
     }
     for invalid in ["../outside.git", "escape.git"] {
         let mut request = index.clone();
@@ -201,6 +339,7 @@ fn exercise_repository(format: &str) {
         "crate::caller::caller",
         "crate::tests::caller_test::caller_test",
         "src::math.test::adds",
+        "crate::rust_imports::untouched",
     ] {
         assert!(
             response["impacted_symbols"]
@@ -216,6 +355,7 @@ fn exercise_repository(format: &str) {
         "tests/caller_test.rs",
         "src/math.ts",
         "src/math.test.ts",
+        "src/rust_imports.rs",
     ] {
         assert!(
             response["affected_files"]
@@ -298,4 +438,187 @@ fn exercise_repository(format: &str) {
     let mut response = String::new();
     socket.read_to_string(&mut response).unwrap();
     assert!(response.starts_with("HTTP/1.1 413"), "{response}");
+}
+
+fn post(addr: &str, endpoint: &str, body: Value) -> (u16, Value) {
+    call(addr, "POST", endpoint, Some("test-token"), body)
+}
+
+fn impact_request(base: &str, head: &str, paths: &[&str]) -> Value {
+    json!({"repo_id": "fixture", "storage_path": "fixture.git",
+        "base_oid": base, "head_oid": head, "changed_files": paths})
+}
+
+#[test]
+fn invalid_base_oid_leaves_cold_head_unindexed() {
+    let Fixture {
+        temp, repos, head, ..
+    } = repository("sha1");
+    let (_server, addr) = start_server(temp.path(), &repos, &[]);
+    for base in ["", "bad", "0000000000000000000000000000000000000000"] {
+        assert_eq!(
+            post(&addr, "/v1/impact", impact_request(base, &head, &[])).0,
+            400
+        );
+        assert!(!temp.path().join("cache/fixture").exists());
+    }
+}
+
+#[test]
+fn impact_includes_import_only_dependents() {
+    let Fixture {
+        temp,
+        repos,
+        base,
+        head,
+        ..
+    } = repository("sha1");
+    let (_server, addr) = start_server(temp.path(), &repos, &[]);
+    let (status, response) = post(
+        &addr,
+        "/v1/impact",
+        impact_request(&base, &head, &["src/math.ts"]),
+    );
+    assert_eq!(status, 200, "{response}");
+    for file in [
+        "src/imports.ts",
+        "src/module-only.ts",
+        "src/barrel.ts",
+        "src/barrel-user.ts",
+    ] {
+        assert!(
+            response["affected_files"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(file)),
+            "{response}"
+        );
+    }
+    assert!(
+        !response["affected_files"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("src/unrelated.ts")),
+        "{response}"
+    );
+    assert!(
+        response["impacted_symbols"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("src::imports::untouched")),
+        "{response}"
+    );
+}
+
+#[test]
+fn impact_detects_export_only_changes() {
+    let Fixture {
+        temp,
+        repos,
+        work,
+        head,
+        ..
+    } = repository("sha1");
+    fs::write(
+        work.join("src/math.ts"),
+        "function add() { return 2; }\nexport function stable() { return 5; }\n",
+    )
+    .unwrap();
+    git(&work, &["commit", "-qam", "remove export"]);
+    let next = git(&work, &["rev-parse", "HEAD"]);
+    git(
+        &work,
+        &["push", repos.join("fixture.git").to_str().unwrap(), "HEAD"],
+    );
+    let (_server, addr) = start_server(temp.path(), &repos, &[]);
+    let (status, response) = post(
+        &addr,
+        "/v1/impact",
+        impact_request(&head, &next, &["src/math.ts"]),
+    );
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(response["changed_symbols"], json!(["src::math::add"]));
+}
+
+fn upload_scip(addr: &str, oid: &str, bytes: &[u8]) -> (u16, Value) {
+    post(
+        addr,
+        "/v1/ingest-scip",
+        json!({"repo_id": "fixture", "commit_oid": oid, "scip_base64": STANDARD.encode(bytes)}),
+    )
+}
+
+#[test]
+fn corrupt_nested_scip_preserves_the_previous_upload() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_server, addr) = start_server(temp.path(), temp.path(), &[]);
+    let oid = "a".repeat(40);
+    let path = temp
+        .path()
+        .join("cache/fixture")
+        .join(format!("{oid}.scip"));
+    let valid = b"\x12\x05\x0a\x03a.t";
+    assert_eq!(upload_scip(&addr, &oid, valid).0, 200);
+    for malformed in [
+        &b"\x12\x01\x80"[..],            // Truncated Document tag
+        b"\x12\x03\x12\x01\x80",         // Truncated Occurrence tag
+        b"\x12\x05\x12\x03\x0a\x01\x80", // Truncated packed Occurrence range
+        b"\x12\x03\x1a\x01\x0a",         // Truncated SymbolInformation string
+        b"\x12\x05\x1a\x03\x22\x01\x80", // Truncated Relationship tag
+        b"\x1a\x01\x0a",                 // Truncated external SymbolInformation string
+        b"\x0a\x03\x12\x01\x80",         // Truncated ToolInfo tag
+        b"\x12\x03\x0a\x01\xff",         // Invalid UTF-8
+    ] {
+        assert_eq!(upload_scip(&addr, &oid, malformed).0, 400, "{malformed:?}");
+        assert_eq!(fs::read(&path).unwrap(), valid);
+    }
+}
+
+#[test]
+fn disk_budget_evicts_older_snapshots_and_scip() {
+    let Fixture {
+        temp,
+        repos,
+        base,
+        head,
+        ..
+    } = repository("sha1");
+    let (_server, addr) = start_server(temp.path(), &repos, &["--max-disk-cache-mb", "8"]);
+    let dir = temp.path().join("cache/fixture");
+    let request = json!({"repo_id": "fixture", "storage_path": "fixture.git", "commit_oid": base});
+    assert_eq!(post(&addr, "/v1/index-ref", request).0, 200);
+    assert!(dir.join(format!("{base}.csr")).is_file());
+    assert!(dir.join("store.redb").is_file());
+    // Unknown length-delimited field, which protobuf readers can skip.
+    let mut payload = vec![0x22, 0x80, 0x80, 0x98, 0x02]; // 4,587,520 bytes
+    payload.resize(5 + 4_587_520, 0);
+    assert_eq!(upload_scip(&addr, &base, &payload).0, 200);
+    assert_eq!(upload_scip(&addr, &head, &payload).0, 200);
+    assert!(!dir.join(format!("{base}.csr")).exists());
+    assert!(!dir.join(format!("{base}.scip")).exists());
+    assert!(dir.join(format!("{head}.scip")).is_file());
+    assert!(!dir.join("store.redb").exists());
+    assert!(
+        fs::read_dir(&dir)
+            .unwrap()
+            .map(|file| file.unwrap().metadata().unwrap().len())
+            .sum::<u64>()
+            <= 8 * 1024 * 1024
+    );
+}
+
+#[test]
+fn disk_cache_retains_the_latest_four_uploads_after_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let (server, addr) = start_server(temp.path(), temp.path(), &[]);
+    for n in 1..=5 {
+        assert_eq!(upload_scip(&addr, &format!("{n:040x}"), b"").0, 200);
+    }
+    drop(server);
+    let (_server, _) = start_server(temp.path(), temp.path(), &[]);
+    let dir = temp.path().join("cache/fixture");
+    assert!(!dir.join(format!("{:040x}.scip", 1)).exists());
+    for n in 2..=5 {
+        assert!(dir.join(format!("{n:040x}.scip")).is_file());
+    }
 }

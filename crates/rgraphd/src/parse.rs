@@ -779,21 +779,16 @@ impl<'a> ExtractCtx<'a> {
                     return;
                 }
             }
-            "import_statement" => {
-                let source = node
-                    .child_by_field_name("source")
-                    .map(|n| {
-                        self.text(n)
-                            .trim_matches(|c| c == '"' || c == '\'')
-                            .to_string()
-                    })
-                    .unwrap_or_default();
+            "import_statement" | "export_statement"
+                if let Some(source) = node.child_by_field_name("source") =>
+            {
+                let source = self.text(source).trim_matches(['"', '\'']).to_owned();
                 let mut names = Vec::new();
                 collect_js_import_names(node, self.src, &mut names);
                 self.facts.imports.push(RawImport {
                     path: source,
                     names,
-                    is_reexport: false,
+                    is_reexport: node.kind() == "export_statement",
                     line: node.start_position().row as u32 + 1,
                 });
             }

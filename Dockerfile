@@ -14,4 +14,5 @@ USER 10001
 ENV RGRAPHD_REPOS_ROOT=/repos RGRAPHD_CACHE_DIR=/cache RGRAPHD_LISTEN=0.0.0.0:4200
 EXPOSE 4200
 HEALTHCHECK CMD curl --fail --silent http://127.0.0.1:4200/healthz || exit 1
-ENTRYPOINT ["/usr/local/bin/rgraphd", "serve-bare"]
+ENTRYPOINT ["/usr/local/bin/rgraphd"]
+CMD ["serve-bare"]

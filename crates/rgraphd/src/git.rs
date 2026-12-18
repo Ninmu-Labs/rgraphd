@@ -128,7 +128,7 @@ pub(crate) fn walk_gix_tree(
         };
         let mode = entry.mode();
         if mode.is_tree() {
-            let sub = repo.find_object(entry.oid())?.into_tree();
+            let sub = find_tree(repo, entry.oid())?;
             walk_gix_tree(repo, &sub, &rel, out, record_oid)?;
         } else if mode.is_blob()
             && let Some(lang) = Lang::from_path(Path::new(&rel))
@@ -244,4 +244,21 @@ pub fn worktree_delta(
         changed,
         deleted,
     })
+}
+
+fn find_tree(repo: &gix::Repository, oid: impl Into<gix::ObjectId>) -> Result<gix::Tree<'_>> {
+    Ok(repo.find_object(oid)?.try_into_tree()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tree_lookup_rejects_a_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = gix::init_bare(dir.path()).unwrap();
+        let blob = repo.write_blob(b"ordinary file").unwrap();
+        assert!(find_tree(&repo, blob).is_err());
+    }
 }
