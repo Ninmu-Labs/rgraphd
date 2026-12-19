@@ -377,14 +377,25 @@ pub(crate) fn validate_path(path: &str) -> Result<()> {
 
 pub(crate) fn validate_oid(oid: &str) -> Result<()> {
     ensure!(
-        matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()),
+        matches!(oid.len(), 40 | 64)
+            && oid.bytes().all(|b| b.is_ascii_hexdigit())
+            && !oid.bytes().all(|b| b == b'0'),
         "invalid commit OID"
     );
     Ok(())
 }
 
-fn lookup_commit<'a>(repo: &'a gix::Repository, oid: &str) -> Result<gix::Commit<'a>> {
+fn validate_repo_oid(repo: &gix::Repository, oid: &str) -> Result<()> {
     validate_oid(oid)?;
+    ensure!(
+        oid.len() == repo.object_hash().len_in_hex(),
+        "commit OID length does not match repository object format"
+    );
+    Ok(())
+}
+
+fn lookup_commit<'a>(repo: &'a gix::Repository, oid: &str) -> Result<gix::Commit<'a>> {
+    validate_repo_oid(repo, oid)?;
     let oid = gix::ObjectId::from_hex(oid.as_bytes())?;
     Ok(repo.find_object(oid)?.try_into_commit()?)
 }
@@ -476,6 +487,17 @@ fn fingerprints(path: &str, source: &[u8]) -> BTreeMap<String, Vec<SymbolFingerp
     result
 }
 
+const EMPTY_TREE_SHA1: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const EMPTY_TREE_SHA256: &str = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
+
+fn is_empty_tree(repo: &gix::Repository, oid: &str) -> bool {
+    match repo.object_hash() {
+        gix::hash::Kind::Sha1 => oid.eq_ignore_ascii_case(EMPTY_TREE_SHA1),
+        gix::hash::Kind::Sha256 => oid.eq_ignore_ascii_case(EMPTY_TREE_SHA256),
+        _ => false,
+    }
+}
+
 pub(crate) fn impact(
     index: &Index,
     repo_id: &str,
@@ -484,8 +506,14 @@ pub(crate) fn impact(
     head_oid: &str,
     paths: &[String],
 ) -> Result<Value> {
-    let base = lookup_commit(repo, base_oid)?.tree()?;
+    validate_repo_oid(repo, head_oid)?;
+    validate_repo_oid(repo, base_oid)?;
     let head = lookup_commit(repo, head_oid)?.tree()?;
+    let base = if is_empty_tree(repo, base_oid) {
+        None
+    } else {
+        Some(lookup_commit(repo, base_oid)?.tree()?)
+    };
     let snapshot = index.snapshot(repo_id, repo, head_oid)?;
     let mut changed = BTreeSet::new();
     let mut files = BTreeSet::new();
@@ -495,7 +523,10 @@ pub(crate) fn impact(
     let mut deleted = Vec::new();
     for path in paths {
         validate_path(path)?;
-        let before = blob(&base, path)?;
+        let before = match &base {
+            Some(tree) => blob(tree, path)?,
+            None => None,
+        };
         let after = blob(&head, path)?;
         if before == after {
             continue;
@@ -693,9 +724,19 @@ pub(crate) fn hunk_symbols(
     let source = blob(&tree, path)?.context("source file missing")?;
     let (facts, ranges) = extract_spanned(lang, &source);
     let lines: Vec<_> = source.split(|b| *b == b'\n').collect();
+    let line_count = if source.is_empty() {
+        0
+    } else if source.ends_with(b"\n") {
+        lines.len() - 1
+    } else {
+        lines.len()
+    };
     hunks.iter().map(|hunk| {
         let Hunk { start_line, end_line } = *hunk;
-        ensure!(start_line > 0 && end_line >= start_line, "invalid hunk");
+        ensure!(
+            start_line > 0 && end_line >= start_line && (end_line as usize) <= line_count,
+            "invalid hunk: line range out of bounds"
+        );
         let mut digest = Sha256::new();
         let mut names = BTreeSet::new();
         for (symbol, range) in facts.symbols.iter().zip(&ranges) {

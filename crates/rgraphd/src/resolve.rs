@@ -385,7 +385,11 @@ fn relative_module<'a>(
     specifier: &str,
     paths: &HashSet<&'a str>,
 ) -> Option<&'a str> {
-    if !specifier.starts_with("./") && !specifier.starts_with("../") {
+    if specifier != "."
+        && specifier != ".."
+        && !specifier.starts_with("./")
+        && !specifier.starts_with("../")
+    {
         return None;
     }
     let mut parts: Vec<_> = importer.split('/').collect();
@@ -399,21 +403,33 @@ fn relative_module<'a>(
             part => parts.push(part),
         }
     }
+    let dir_only = specifier == "."
+        || specifier == ".."
+        || specifier.ends_with('/')
+        || specifier.ends_with("/.")
+        || specifier.ends_with("/..");
     let path = parts.join("/");
-    if let Some(&target) = paths.get(path.as_str()) {
-        return Some(target);
-    }
-    let stem = path
-        .strip_suffix(".js")
-        .or_else(|| path.strip_suffix(".jsx"))
-        .unwrap_or(&path);
-    for extension in ["ts", "tsx", "js", "jsx", "mjs", "cjs"] {
-        if let Some(&target) = paths.get(format!("{stem}.{extension}").as_str()) {
+    if !path.is_empty() && !dir_only {
+        if let Some(&target) = paths.get(path.as_str()) {
             return Some(target);
+        }
+        let stem = path
+            .strip_suffix(".js")
+            .or_else(|| path.strip_suffix(".jsx"))
+            .unwrap_or(&path);
+        for extension in ["ts", "tsx", "js", "jsx", "mjs", "cjs"] {
+            if let Some(&target) = paths.get(format!("{stem}.{extension}").as_str()) {
+                return Some(target);
+            }
         }
     }
     for extension in ["ts", "tsx", "js", "jsx", "mjs", "cjs"] {
-        if let Some(&target) = paths.get(format!("{path}/index.{extension}").as_str()) {
+        let candidate = if path.is_empty() {
+            format!("index.{extension}")
+        } else {
+            format!("{path}/index.{extension}")
+        };
+        if let Some(&target) = paths.get(candidate.as_str()) {
             return Some(target);
         }
     }
@@ -782,4 +798,45 @@ fn build_worktree_overlay(
         overlay_edges,
         changed_symbol_summary,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_module_resolves_dot_and_dotdot_directory_indexes() {
+        let paths: HashSet<&str> = [
+            "index.ts",
+            "src.ts",
+            "src/index.ts",
+            "src/app.ts",
+            "src/nested.ts",
+            "src/nested/index.ts",
+            "src/nested/leaf.ts",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            relative_module("src/app.ts", ".", &paths),
+            Some("src/index.ts")
+        );
+        assert_eq!(
+            relative_module("src/app.ts", "./", &paths),
+            Some("src/index.ts")
+        );
+        assert_eq!(
+            relative_module("src/app.ts", "..", &paths),
+            Some("index.ts")
+        );
+        assert_eq!(
+            relative_module("src/nested/leaf.ts", ".", &paths),
+            Some("src/nested/index.ts")
+        );
+        assert_eq!(
+            relative_module("src/nested/leaf.ts", "..", &paths),
+            Some("src/index.ts")
+        );
+        assert_eq!(relative_module("index.ts", "..", &paths), None);
+    }
 }
