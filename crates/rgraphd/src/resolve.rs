@@ -837,6 +837,18 @@ mod tests {
             relative_module("src/nested/leaf.ts", "..", &paths),
             Some("src/index.ts")
         );
+        assert_eq!(
+            relative_module("src/nested/leaf.ts", "./.", &paths),
+            Some("src/nested/index.ts")
+        );
+        assert_eq!(
+            relative_module("src/nested/leaf.ts", "../.", &paths),
+            Some("src/index.ts")
+        );
+        assert_eq!(
+            relative_module("src/nested/leaf.ts", "../..", &paths),
+            Some("index.ts")
+        );
         assert_eq!(relative_module("index.ts", "..", &paths), None);
     }
 }
