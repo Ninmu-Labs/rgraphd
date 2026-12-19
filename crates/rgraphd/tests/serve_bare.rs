@@ -654,3 +654,23 @@ fn hunk_symbols_rejects_out_of_file_line_bounds() {
     );
     assert_eq!(ok_status, 200, "{ok_response}");
 }
+
+#[test]
+fn impact_accepts_git_empty_tree_for_initial_branch_push() {
+    let Fixture {
+        temp, repos, head, ..
+    } = repository("sha1");
+    let (_server, addr) = start_server(temp.path(), &repos, &[]);
+    let (status, response) = post(
+        &addr,
+        "/v1/impact",
+        impact_request(
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+            &head,
+            &["src/math.ts"],
+        ),
+    );
+    assert_eq!(status, 200, "{response}");
+    let changed = response["changed_symbols"].as_array().unwrap();
+    assert!(!changed.is_empty(), "{response}");
+}

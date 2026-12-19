@@ -476,6 +476,14 @@ fn fingerprints(path: &str, source: &[u8]) -> BTreeMap<String, Vec<SymbolFingerp
     result
 }
 
+const EMPTY_TREE_SHA1: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const EMPTY_TREE_SHA256: &str = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
+
+fn is_empty_tree(oid: &str, head_oid: &str) -> bool {
+    (head_oid.len() == 40 && oid.eq_ignore_ascii_case(EMPTY_TREE_SHA1))
+        || (head_oid.len() == 64 && oid.eq_ignore_ascii_case(EMPTY_TREE_SHA256))
+}
+
 pub(crate) fn impact(
     index: &Index,
     repo_id: &str,
@@ -484,8 +492,12 @@ pub(crate) fn impact(
     head_oid: &str,
     paths: &[String],
 ) -> Result<Value> {
-    let base = lookup_commit(repo, base_oid)?.tree()?;
     let head = lookup_commit(repo, head_oid)?.tree()?;
+    let base = if is_empty_tree(base_oid, head_oid) {
+        None
+    } else {
+        Some(lookup_commit(repo, base_oid)?.tree()?)
+    };
     let snapshot = index.snapshot(repo_id, repo, head_oid)?;
     let mut changed = BTreeSet::new();
     let mut files = BTreeSet::new();
@@ -495,7 +507,10 @@ pub(crate) fn impact(
     let mut deleted = Vec::new();
     for path in paths {
         validate_path(path)?;
-        let before = blob(&base, path)?;
+        let before = match &base {
+            Some(tree) => blob(tree, path)?,
+            None => None,
+        };
         let after = blob(&head, path)?;
         if before == after {
             continue;
