@@ -622,3 +622,35 @@ fn disk_cache_retains_the_latest_four_uploads_after_restart() {
         assert!(dir.join(format!("{n:040x}.scip")).is_file());
     }
 }
+
+#[test]
+fn hunk_symbols_rejects_out_of_file_line_bounds() {
+    let Fixture {
+        temp, repos, head, ..
+    } = repository("sha1");
+    let (_server, addr) = start_server(temp.path(), &repos, &[]);
+    let (status, response) = post(
+        &addr,
+        "/v1/hunk-symbols",
+        json!({
+            "repo_id": "fixture",
+            "storage_path": "fixture.git",
+            "commit_oid": head,
+            "file_path": "src/math.ts",
+            "hunks": [{"start_line": 1, "end_line": 999}]
+        }),
+    );
+    assert_eq!(status, 400, "{response}");
+    let (ok_status, ok_response) = post(
+        &addr,
+        "/v1/hunk-symbols",
+        json!({
+            "repo_id": "fixture",
+            "storage_path": "fixture.git",
+            "commit_oid": head,
+            "file_path": "src/math.ts",
+            "hunks": [{"start_line": 1, "end_line": 2}]
+        }),
+    );
+    assert_eq!(ok_status, 200, "{ok_response}");
+}

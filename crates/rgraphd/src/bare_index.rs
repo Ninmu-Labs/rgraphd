@@ -693,9 +693,19 @@ pub(crate) fn hunk_symbols(
     let source = blob(&tree, path)?.context("source file missing")?;
     let (facts, ranges) = extract_spanned(lang, &source);
     let lines: Vec<_> = source.split(|b| *b == b'\n').collect();
+    let line_count = if source.is_empty() {
+        0
+    } else if source.ends_with(b"\n") {
+        lines.len() - 1
+    } else {
+        lines.len()
+    };
     hunks.iter().map(|hunk| {
         let Hunk { start_line, end_line } = *hunk;
-        ensure!(start_line > 0 && end_line >= start_line, "invalid hunk");
+        ensure!(
+            start_line > 0 && end_line >= start_line && (end_line as usize) <= line_count,
+            "invalid hunk: line range out of bounds"
+        );
         let mut digest = Sha256::new();
         let mut names = BTreeSet::new();
         for (symbol, range) in facts.symbols.iter().zip(&ranges) {
