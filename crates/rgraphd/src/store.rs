@@ -19,7 +19,7 @@ const MANIFESTS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("mani
 
 const CSR_MAGIC: &[u8; 8] = b"RGRPHCSR";
 
-pub(crate) const MODULE_IMPORT_INDEX: &[u8] = b"\0module-import-index-v1";
+pub(crate) const MODULE_IMPORT_INDEX: &[u8] = b"\0module-import-index-v2";
 
 pub(crate) fn module_import_hash(path: &str) -> u64 {
     fnv1a_64(format!("\0path:{path}").as_bytes())

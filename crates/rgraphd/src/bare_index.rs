@@ -377,14 +377,25 @@ pub(crate) fn validate_path(path: &str) -> Result<()> {
 
 pub(crate) fn validate_oid(oid: &str) -> Result<()> {
     ensure!(
-        matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()),
+        matches!(oid.len(), 40 | 64)
+            && oid.bytes().all(|b| b.is_ascii_hexdigit())
+            && !oid.bytes().all(|b| b == b'0'),
         "invalid commit OID"
     );
     Ok(())
 }
 
-fn lookup_commit<'a>(repo: &'a gix::Repository, oid: &str) -> Result<gix::Commit<'a>> {
+fn validate_repo_oid(repo: &gix::Repository, oid: &str) -> Result<()> {
     validate_oid(oid)?;
+    ensure!(
+        oid.len() == repo.object_hash().len_in_hex(),
+        "commit OID length does not match repository object format"
+    );
+    Ok(())
+}
+
+fn lookup_commit<'a>(repo: &'a gix::Repository, oid: &str) -> Result<gix::Commit<'a>> {
+    validate_repo_oid(repo, oid)?;
     let oid = gix::ObjectId::from_hex(oid.as_bytes())?;
     Ok(repo.find_object(oid)?.try_into_commit()?)
 }
@@ -479,9 +490,12 @@ fn fingerprints(path: &str, source: &[u8]) -> BTreeMap<String, Vec<SymbolFingerp
 const EMPTY_TREE_SHA1: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const EMPTY_TREE_SHA256: &str = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
 
-fn is_empty_tree(oid: &str, head_oid: &str) -> bool {
-    (head_oid.len() == 40 && oid.eq_ignore_ascii_case(EMPTY_TREE_SHA1))
-        || (head_oid.len() == 64 && oid.eq_ignore_ascii_case(EMPTY_TREE_SHA256))
+fn is_empty_tree(repo: &gix::Repository, oid: &str) -> bool {
+    match repo.object_hash() {
+        gix::hash::Kind::Sha1 => oid.eq_ignore_ascii_case(EMPTY_TREE_SHA1),
+        gix::hash::Kind::Sha256 => oid.eq_ignore_ascii_case(EMPTY_TREE_SHA256),
+        _ => false,
+    }
 }
 
 pub(crate) fn impact(
@@ -492,8 +506,10 @@ pub(crate) fn impact(
     head_oid: &str,
     paths: &[String],
 ) -> Result<Value> {
+    validate_repo_oid(repo, head_oid)?;
+    validate_repo_oid(repo, base_oid)?;
     let head = lookup_commit(repo, head_oid)?.tree()?;
-    let base = if is_empty_tree(base_oid, head_oid) {
+    let base = if is_empty_tree(repo, base_oid) {
         None
     } else {
         Some(lookup_commit(repo, base_oid)?.tree()?)

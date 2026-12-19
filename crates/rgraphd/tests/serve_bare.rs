@@ -657,6 +657,11 @@ fn hunk_symbols_rejects_out_of_file_line_bounds() {
 
 #[test]
 fn impact_accepts_git_empty_tree_for_initial_branch_push() {
+    let sha1_empty = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    let sha256_empty = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
+    let sha1_null = "0".repeat(40);
+    let sha256_null = "0".repeat(64);
+
     let Fixture {
         temp, repos, head, ..
     } = repository("sha1");
@@ -664,13 +669,54 @@ fn impact_accepts_git_empty_tree_for_initial_branch_push() {
     let (status, response) = post(
         &addr,
         "/v1/impact",
-        impact_request(
-            "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
-            &head,
-            &["src/math.ts"],
-        ),
+        impact_request(sha1_empty, &head, &["src/math.ts"]),
     );
     assert_eq!(status, 200, "{response}");
     let changed = response["changed_symbols"].as_array().unwrap();
     assert!(!changed.is_empty(), "{response}");
+
+    // Mismatched hash-format empty tree and null OIDs must be rejected with HTTP 400 (no panic).
+    for bad in [sha256_empty, sha1_null.as_str(), sha256_null.as_str()] {
+        assert_eq!(
+            post(
+                &addr,
+                "/v1/impact",
+                impact_request(bad, &head, &["src/math.ts"])
+            )
+            .0,
+            400
+        );
+    }
+
+    let Fixture {
+        temp: temp256,
+        repos: repos256,
+        head: head256,
+        ..
+    } = repository("sha256");
+    let (_server256, addr256) = start_server(temp256.path(), &repos256, &[]);
+    let (status256, response256) = post(
+        &addr256,
+        "/v1/impact",
+        impact_request(sha256_empty, &head256, &["src/math.ts"]),
+    );
+    assert_eq!(status256, 200, "{response256}");
+    assert!(
+        !response256["changed_symbols"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{response256}"
+    );
+    for bad in [sha1_empty, sha1_null.as_str(), sha256_null.as_str()] {
+        assert_eq!(
+            post(
+                &addr256,
+                "/v1/impact",
+                impact_request(bad, &head256, &["src/math.ts"]),
+            )
+            .0,
+            400
+        );
+    }
 }

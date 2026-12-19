@@ -403,8 +403,13 @@ fn relative_module<'a>(
             part => parts.push(part),
         }
     }
+    let dir_only = specifier == "."
+        || specifier == ".."
+        || specifier.ends_with('/')
+        || specifier.ends_with("/.")
+        || specifier.ends_with("/..");
     let path = parts.join("/");
-    if !path.is_empty() {
+    if !path.is_empty() && !dir_only {
         if let Some(&target) = paths.get(path.as_str()) {
             return Some(target);
         }
@@ -803,8 +808,11 @@ mod tests {
     fn relative_module_resolves_dot_and_dotdot_directory_indexes() {
         let paths: HashSet<&str> = [
             "index.ts",
+            "src.ts",
             "src/index.ts",
             "src/app.ts",
+            "src/nested.ts",
+            "src/nested/index.ts",
             "src/nested/leaf.ts",
         ]
         .into_iter()
@@ -814,8 +822,16 @@ mod tests {
             Some("src/index.ts")
         );
         assert_eq!(
+            relative_module("src/app.ts", "./", &paths),
+            Some("src/index.ts")
+        );
+        assert_eq!(
             relative_module("src/app.ts", "..", &paths),
             Some("index.ts")
+        );
+        assert_eq!(
+            relative_module("src/nested/leaf.ts", ".", &paths),
+            Some("src/nested/index.ts")
         );
         assert_eq!(
             relative_module("src/nested/leaf.ts", "..", &paths),
