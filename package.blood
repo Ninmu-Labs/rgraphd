@@ -1,7 +1,6 @@
 /// `rgraphd`, the code graph for AI agents, written in Blood.
 ///
-/// tree-sitter and the grammars are the same C sources, at the same versions, that the Rust build
-/// links. `./fetch-grammars.sh` puts them in `vendor/`.
+/// `./fetch-grammars.sh` puts the C sources of tree-sitter and the grammars in `vendor/`.
 Package {
     name: "rgraphd"
     src: "src"

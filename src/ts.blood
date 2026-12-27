@@ -1,7 +1,7 @@
 /// tree-sitter: the few C calls the indexer needs, and a tree reader written in Blood.
 ///
 /// The reader walks tree-sitter's nodes in memory instead of calling C once per node. Its offsets
-/// belong to the runtime version pinned in `../Cargo.lock`; `ts_tests.blood` compares it with the
+/// belong to the runtime version pinned in `fetch-grammars.sh`; `ts_tests.blood` compares it with the
 /// C API on every grammar, so a runtime upgrade that moves a field fails the tests.
 namespace rgraphd.ts
 

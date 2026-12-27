@@ -1,203 +1,203 @@
 # rgraphd
 
-**`rgraphd`** is a fast, lightweight, content-addressed code graph daemon and drop-in MCP server written in pure Rust. It gives AI coding agents instant structural navigation (`get_callers`, `find_usages`, `find_implementations`, `smart_context`, `explore`, `search_text`, and 15 more tools) across large multi-language repositories and **hundreds of concurrent Git worktrees** — with **Semantic-Lite type/macro resolution** by default and **optional 100% compiler-verified SCIP ingestion** — without burning CPU, bloating disk, or stalling under load.
+One daemon that knows your code, for all your AI agents. It indexes Git repositories into a graph of
+who calls what and a full-text index, keeps both up to date, and answers 21 MCP tools: from "who calls
+this function?" to "where do I start with this task?". It reads Rust, Go, TypeScript, TSX,
+JavaScript, Python, Elixir and [Blood](https://blood-lang.org/), and searches all other text files.
 
-For autonomous agent installation and MCP wiring, see [AGENT_SETUP.md](AGENT_SETUP.md). For full head-to-head benchmark numbers against `gortex`, see [BENCHMARKS.md](BENCHMARKS.md).
+- **Agents share it.** 1,000 agents on one checkout get answers in 0.2 ms at the median, with 60 MB
+  of memory in total.
+- **Worktrees are cheap.** Each agent can have its own. The daemon keeps only what a worktree changed
+  and shows edits within 2 seconds, also in code that doesn't compile.
+- **Answers are right.** Checked against compilers, it finds 89% to 99% of call sites, and 97% to
+  100% of the callers it names do call the function.
 
----
+It is written in Blood. The earlier version in Rust is on the
+[`rust` branch](https://github.com/Ninmu-Labs/rgraphd/tree/rust); see
+[what only that one has](#the-rust-version). To set it up for an agent, see
+[AGENT_SETUP.md](AGENT_SETUP.md).
 
-## What It Does
+## Build and run
 
-`rgraphd` indexes source repositories into a compact, zero-copy **Compressed Sparse Row (CSR)** code graph and a **content-addressed full-text index**, then serves all **21 `gortex --tools nav` MCP tools** over a local Unix domain socket paired with a **378 KB zero-dependency stdio shim (`rgraph-mcp`)**.
-
-### Core Capabilities
-
-- **Multi-language static `tree-sitter` extraction (zero CGO)**: Rust, Go, TypeScript, TSX, JavaScript, Python, Elixir, [Blood](https://blood-lang.org/).
-- **Pure-Rust Semantic-Lite resolution (built-in default, zero external tools)**:
-  - **Local type & return-type inference**: tracks parameter types (`a: &Alpha`), `self`, generic bounds (`<T: Runner>`), `Self::` inside `impl` blocks, and cross-file `let b = make_beta()` return types to disambiguate overloaded methods with **0 false positives**.
-  - **Repo-wide alias & `pub use` re-export closure**: resolves fixed-point `type Alias = Target` and `pub use inner::Secret as PublicAlias` chains across files.
-  - **In-memory `macro_rules!` expander + `#[derive(...)]` extraction**: expands declarative Rust macros on the fly before parsing (0 ns overhead on files without `macro_rules!`) and emits `Implements` edges for derived traits.
-  - Works even on **dirty, half-edited, uncompilable worktrees** where compilers and LSPs fail.
-- **Optional 100% compiler-verified SCIP ingestion (`rgraphd ingest-scip`)**:
-  - Built-in, zero-dependency protobuf decoder for standard SCIP files (e.g., from `rust-analyzer scip .`, `scip-typescript`, `scip-go`, `scip-python`).
-  - Atomically swaps a repository's shared base CSR snapshot with exact compiler-verified definitions, references, trait implementations, and arbitrary proc-macro expansions in ~19 ms — while keeping **0 MB idle compiler RAM** and **0% idle CPU**.
-- **Multi-worktree native**: Parses every unique Git blob **once** across 200+ worktrees. Linked worktrees are served as tiny in-memory overlays (<4 KB manifests) over the shared base graph — never full row copies.
-- **Zero idle overhead**: Blocking Unix socket `accept()`, macOS FSEvents with storm coalescing, automatic 60s idle GC for both `redb` and `tantivy`, and **zero periodic `git status` polling** (0.00% idle CPU).
-- **Drop-in MCP surface**: Full 21-tool compatibility for Claude Code, Codex, Antigravity, and Cursor, with auto-start on first MCP call.
-
----
-
-## Architecture
-
-### System Overview (Fast Path + Optional Offline SCIP Upgrade)
-
-```mermaid
-flowchart LR
-    subgraph Clients["AI Agents (10+ concurrent)"]
-        A1["Claude Code / Codex / Cursor"] --> S1["rgraph-mcp (~2 MB RSS)"]
-        A2["Antigravity / Subagents"] --> S2["rgraph-mcp (~2 MB RSS)"]
-    end
-
-    S1 -- "Unix Domain Socket (JSON-RPC 2.0)" --> Q
-    S2 -- "Unix Domain Socket (JSON-RPC 2.0)" --> Q
-
-    subgraph Daemon["rgraphd Daemon"]
-        Q["Query Threads (lock-free)"]
-        W["Single Writer Actor + 60s Idle GC"]
-        P["Rayon Parse Pool (2 threads, QOS_CLASS_UTILITY)"]
-        F["macOS FSEvents (1 stream/repo)"] --> C["Coalescer (500ms / 5s storm backoff)"] --> W
-        W --> P
-    end
-
-    subgraph OptionalSCIP["Optional CI / Background Upgrade"]
-        SCIP["rust-analyzer scip . (runs offline, exits -> 0 MB idle)"] -- "rgraphd ingest-scip (19ms)" --> CSR
-    end
-
-    subgraph Storage["On-Disk & Zero-Copy Storage (~/.cache/rgraphd)"]
-        CSR["Immutable mmap CSR Snapshots (8-byte packed edges)"]
-        REDB["redb Blob Store (32 MiB cache cap, BlobHash -> FileFacts)"]
-        TANT["Content-Addressed Tantivy Index (RoaringBitmap filtered)"]
-    end
-
-    Q --> CSR
-    Q --> REDB
-    Q --> TANT
-    W -- "atomic .tmp -> fsync -> rename + unlink old" --> CSR
-    W --> REDB
-    W --> TANT
-```
-
-### Multi-Worktree Two-Tier Resolution (No Row Explosion)
-
-```mermaid
-flowchart TD
-    Base["Shared Base CSR Snapshot (mmap: Semantic-Lite or SCIP-upgraded)"]
-    Blobs["redb Content-Addressed Store (20-byte Git Blob SHA-1 -> FileFacts)"]
-
-    WT1["Worktree W1 (20 changed files, dirty/WIP)"]
-    WT2["Worktree W2 (5 changed files)"]
-    WTN["Worktree W208 (idle — 0 bytes RAM)"]
-
-    WT1 -- "gix in-process delta (<50ms)" --> RevIdx["Base Reverse Symbol-Import Index"]
-    RevIdx -- "Tombstone affected FileIds (RoaringBitmap)" --> Ov1["In-Memory OverlayGraph (LRU max 64, 10m TTL)"]
-    Base --> Ov1
-    Blobs -- "Parse only unseen blobs once (Semantic-Lite)" --> Ov1
-
-    WT2 -. "Lazy on first query" .-> Ov2["In-Memory OverlayGraph"]
-    WTN -. "Never loaded until queried" .-> Base
-```
-
----
-
-## Real-World Benchmarks
-
-Measured on Apple Silicon (`--threads 2`, release build) against three production repositories (see [BENCHMARKS.md](BENCHMARKS.md) for full methodology and per-tool latencies):
-
-| Repository | Code Files | Nodes | Edges | Cold Index (2 threads) | Warm Re-index | CSR `mmap` | `redb` | `get_symbol` p95 | `get_callers` p95 |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `dthink.ai` (TS/TSX) | 207 | 761 | 607 | **101 ms** | 17 ms | 0.13 MB | 1.52 MB | **1 µs** | **26 µs** |
-| `kizuna` (Elixir/Rust/JS) | 2,162 | 18,297 | 32,373 | **544 ms** | 54 ms | 3.42 MB | 16.57 MB | **12 µs** | **8 µs** |
-| `voxeltron-v1` (Rust/Go/Py) | 1,910 | 53,939 | 150,373 | **2.08 s** | 141 ms | 11.36 MB | 129.01 MB | **26 µs** | **26 µs** |
-
-- **Hard semantic accuracy suite (10 cases: `macro_rules!` def/call/impl, overloaded methods, return-type inference, generic trait bounds, type aliases, `pub use` re-exports, `Self::`, `#[derive]`)**: **10/10 passed, 0 false positives** with pure-Rust Semantic-Lite (zero external tools).
-- **Offline SCIP ingestion (`rgraphd ingest-scip`)**: Ingests a 1.12 MB `rust-analyzer scip .` file into a 78 KB `mmap` CSR snapshot (470 nodes, 1,560 compiler-verified edges) in **19 ms** with **0 MB idle compiler RAM**.
-
-### `rgraphd` vs `gortex` (Head-to-Head on 3 Repos)
-
-Measured on 27 December 2026 on a 4 vCPU Linux machine, so these are not comparable with the Apple Silicon table above.
-
-| Metric | `gortex v0.64.14` | `rgraphd v0.1.0` | Improvement |
-|---|---:|---:|---:|
-| **Cold index, all 3 repos** (median of 3) | 271 s (4m 31s) | **6.92 s** | **39x faster** |
-| **Memory, 2 min after indexing** | 1,460 MB | **272 MB** | **5.4x less** |
-| **On-disk store** | 3,082 MB | **120 MB** | **25.7x smaller** |
-| **MCP shim memory, per client** | 60–67 MB | **2.2 MB** | **~27x less** |
-| **Query p50, `find_files` / `search_symbols` / `search_text`** | 5.5–407 ms | **0.4–7.2 ms** | **8x–348x faster** |
-| **Query p50, `explore` / `smart_context`** | 77–159 ms | **13–14 ms** | **6x–12x faster** |
-
-`gortex` also indexes docs and config files and supports far more languages. Its memory can fall to 219–804 MB after later restarts, before queries, against 175 MB for `rgraphd`. See [BENCHMARKS.md](BENCHMARKS.md) for the method and caveats.
-
----
-
-## How `rgraphd` Stacks Up Against Competitors
-
-| Capability | `rgraphd` | `gortex` | `rust-analyzer` / LSP | `ripgrep` + `fd` + `ast-grep` | Sourcegraph / Zoekt |
-|---|---|---|---|---|---|
-| **Architecture** | Pure-Rust daemon + `mmap` CSR + `redb` + `tantivy` + optional SCIP | Go daemon + CGO tree-sitter + SQLite | Persistent compiler frontend per workspace | Stateless CLI tools | Hosted / self-hosted search & SCIP |
-| **Multi-worktree (100+)** | **Native** (blob-deduped overlays, <4 KB manifests) | Linked-worktree views (not benchmarked here) | Poor (1 heavy process per workspace, GBs each) | Stateless (no cross-worktree sharing) | Branch-indexed (server-side) |
-| **Cold index speed** | **Seconds** (0.1–2.1 s on 2 cores) | Minutes (4.5 min for the 3 benchmark repos) | Tens of seconds to minutes per workspace | None (scans on demand) | Minutes (background) |
-| **Idle CPU & RAM** | **~0% CPU**, 175–272 MB daemon, **2 MB** shims | ~0.1% CPU once settled, 0.2–1.5 GB daemon, 60+ MB shims | 100 MB–4 GB+ per active workspace | **0%** (no daemon) | Dedicated server resources |
-| **Type & macro accuracy** | **High** (Semantic-Lite 10/10 default) + **100%** via offline `ingest-scip` | `tree-sitter` + optional language servers and SCIP import | **100%** (live compiler, full proc macros) | Text / AST pattern only (no call graph) | **100%** (with SCIP) |
-| **Dirty / uncompilable WIP code** | **Works seamlessly** (Semantic-Lite never requires a clean build) | Works | Degrades / stalls on broken builds | Works | Clean commits only |
-| **Semantic / vector search** | No (intentional non-goal) | Optional embeddings | No | No | Optional |
-| **Setup friction** | Single binary + auto-starting 378 KB MCP shim | Daemon + YAML config + env tuning | Per-language toolchain + fragile LSP bridge | Zero setup | Infrastructure / Docker |
-
----
-
-## When & Why to Use `rgraphd` Instead of Competitors
-
-Choose **`rgraphd`** when:
-- **You run multiple AI coding agents across parallel Git worktrees**: `rgraphd` parses each unique Git blob once across 200+ worktrees and serves worktree queries via tiny tombstoned overlays instead of duplicating millions of rows or spawning 100 LSP instances.
-- **You need rock-solid resource bounds on a developer laptop or shared build box**: Hard 2-thread `QOS_CLASS_UTILITY` parse cap, 32 MiB `redb` cache cap, 32 MB Tantivy writer cap, 64-entry LRU overlay cap, 2 MB MCP shims, and 0.0% idle CPU keep your machine quiet while compilers and agents run.
-- **You want both sub-millisecond speed AND compiler-grade accuracy**: Semantic-Lite gives you overload disambiguation, alias/re-export closure, `macro_rules!` expansion, and `#[derive]` edges in ~2 seconds with zero external tools — and whenever you want 100% compiler-verified edges (including arbitrary proc macros like `sqlx::query!` or `tonic::include_proto!`), run `rust-analyzer scip .` in CI or offline and feed it to `rgraphd ingest-scip` with zero runtime RAM penalty.
-- **You edit WIP/uncompilable code frequently**: Unlike LSPs or `cargo expand`, Semantic-Lite keeps answering `get_callers`, `find_usages`, and `smart_context` even while your working tree has syntax or borrow-checker errors.
-
-## When You Should Use Other Projects Instead
-
-Choose another tool when:
-- **You need live interactive IDE refactoring, inline type errors, or real-time proc-macro expansion on a single workspace -> use `rust-analyzer` / LSP**: `rgraphd` is a read-only navigation & context graph for agents, not a compiler diagnostics or automated rename engine.
-- **You want natural-language vector / embedding search -> use `gortex` (with embeddings) or a vector code index**: `rgraphd` intentionally omits embedding models and vector DBs to keep RAM, CPU, and complexity minimal.
-- **You rarely need call graphs and work on a single small repo -> use `ripgrep` + `fd` + `ast-grep`**: Stateless CLI tools have zero background daemon and zero on-disk index.
-- **You need out-of-the-box support for languages outside Rust/Go/TS/JS/Python/Elixir/Blood -> use `gortex` or `universal-ctags`** (or ingest a SCIP index from any SCIP-compatible language indexer via `rgraphd ingest-scip`).
-- **You need hosted, cross-organization search across thousands of repositories -> use Sourcegraph / Zoekt**: `rgraphd` is built as a fast local per-machine daemon, not a multi-tenant web service.
-
----
-
-## Quick Start
+Needs Blood 0.0.25, clang, `curl` and Git.
 
 ```bash
-# Build release binaries
-RUSTC_WRAPPER="" cargo build --release --workspace
-
-# Optional: install to ~/.local/bin
-cp target/release/rgraphd target/release/rgraph-mcp ~/.local/bin/
-
-# Track and index a repository (resolves worktrees to primary checkout automatically)
-rgraphd track ~/Projects/my-repo --threads 2
-
-# Optional: upgrade base CSR snapshot with 100% compiler-verified SCIP edges (e.g. from CI)
-rust-analyzer scip ~/Projects/my-repo --output /tmp/index.scip
-rgraphd ingest-scip /tmp/index.scip ~/Projects/my-repo
-
-# Start the daemon (or let rgraph-mcp auto-start it on first MCP call)
-rgraphd daemon --threads 2
-
-# Check status and resource telemetry (RSS, disk, dedup ratio, cache hit rate)
-rgraphd status
-
-# Run any of the 21 MCP tools from the CLI
-rgraphd query search_symbols '{"query": "QueryEngine"}'
-
-# Benchmark indexing, query latency, and linked worktree overlays
-rgraphd bench ~/Projects/my-repo --worktrees ~/Projects/my-repo-wt --threads 2
+./fetch-grammars.sh                                       # C sources of the grammars, into vendor/
+blood build . -o build/rgraphd --opt 3 --lto thin
+blood test
 ```
 
-### MCP Client Configuration
-
-Point any MCP client to `rgraph-mcp` over stdio:
-
-```json
-{
-  "mcpServers": {
-    "rgraphd": {
-      "command": "/path/to/.local/bin/rgraph-mcp"
-    }
-  }
-}
+```bash
+build/rgraphd track ~/code/my-project    # index a repository
+build/rgraphd daemon                     # serve it and keep it up to date
 ```
 
-### Supported 21 MCP Tools
+For an agent, configure the MCP server command `/path/to/build/rgraphd mcp`. It starts the daemon
+when there is none. `rgraphd --help` lists the other commands.
 
-- **Navigation & Graph (10)**: `explore`, `smart_context`, `get_symbol`, `get_symbol_source`, `get_callers`, `get_call_chain`, `find_usages`, `find_implementations`, `find_overrides`, `get_editing_context`
-- **Search & Files (8)**: `search_symbols`, `search_text`, `find_files`, `get_file_summary`, `get_repo_outline`, `get_dependencies`, `get_dependents`, `read_file`
-- **Meta & Telemetry (3)**: `graph_stats`, `tool_profile`, `tools_search`
+Data goes to `$RGRAPHD_DIR` or `~/.cache/rgraphd`. It holds text of the indexed repositories, so a new
+directory is readable for its owner only. Developed and measured on Linux; macOS is untested so far.
+
+## Accuracy
+
+**Who calls a function**, checked with `tools/callers.py` against what rust-analyzer, scip-go and
+scip-typescript say, on random functions of three private repositories. "Found" is the share of call
+sites that lie in a caller the tool names; "right" is the share of named callers that do call it; F1
+combines the two. The functions are the same for each tool.
+
+| | Functions | This version: found / right / F1 | Rust version | Gortex 0.64.14 |
+|---|---:|---:|---:|---:|
+| Rust | 150 | 88.9 / 97.3 / **92.9** | 46.4 / 63.5 / 53.6 | 69.0 / 75.4 / 72.0 |
+| Go | 150 | 98.4 / 100.0 / **99.2** | 45.3 / 99.8 / 62.3 | 90.3 / 92.0 / 91.1 |
+| TypeScript | 198 | 99.0 / 100.0 / **99.5** | 38.1 / 93.1 / 54.1 | 95.4 / 98.2 / 96.8 |
+
+A few functions with many callers weigh a lot in these numbers. Averaged per function instead, Rust
+is closer: 94.9 here and 91.5 for Gortex, with no mistake at all in 86% and 83% of functions.
+
+**Which files a task is about**, from 120 commits of the same repositories: the subject is the task,
+the code files that it changed are the right answers.
+
+| `explore` | This version | Rust version | Gortex 0.64.14 |
+|---|---:|---:|---:|
+| Right files among the first ten | **64.9%** | 25.5% | 36.3% |
+| First file is right | **45.8%** | 26.7% | 20.0% |
+| Time per task | 5 ms | 18 ms | 460 ms |
+
+With room for 40 symbols and 12,000 tokens Gortex finds 38.5%.
+
+What to keep in mind:
+
+- The resolver was developed on these repositories. The Rust and Go functions above were drawn
+  afterwards, so few had been seen; the TypeScript project has only 198, all of which had. The
+  ranking was tuned on 120 other commits, but one setting (how many files to read) was chosen with
+  both halves in view.
+- Gortex may have run without its embedding model, whose download was blocked on the test machine.
+- Python, JavaScript, Elixir and Blood are not measured, only tested.
+- Rust calls on values whose type only the compiler can tell are left out rather than guessed. They
+  show up as `possible_callers` where the name fits.
+
+## What answers say
+
+Besides names, places and links:
+
+- each caller, callee and usage with its line of code, and whether the link is `exact` or `inferred`;
+- whole signatures, comments, members, callers and callees of symbols, and whether they are tests;
+- for a file: its imports, caller counts, and the tests that use it;
+- for a task: documents that fit, callers by file, files to edit, and tests;
+- for a repository: languages, entry points, and the symbols and files used most.
+
+All text files are searchable, not only code. Gortex knows many more languages than the eight here.
+
+## The Rust version
+
+The [`rust` branch](https://github.com/Ninmu-Labs/rgraphd/tree/rust) is where these are, as they
+haven't been ported:
+
+- `serve-bare`, the HTTP server for bare repositories, and the Docker image made for it;
+- SCIP import (`ingest-scip`);
+- the `bench` command.
+
+Measured against it with `tools/bench.py` on 4 virtual CPUs (Xeon, 2.3 GHz) and 16 GB, two indexing
+threads, taking turns, on three private repositories. Medians of 5 indexing runs and 140 calls per
+tool. No profile-guided optimization on either side. This version reads 5,830 files (all text) into
+87,203 symbols and about 240,000 edges, the Rust version 2,443 files (code) into 55,050 symbols and
+155,753 edges.
+
+| | Rust | Blood | Less |
+|---|---:|---:|---:|
+| Index all three, no daemon | 5.25 s | 3.51 s | 33% |
+| Index all three, in the daemon | 5.74 s | 3.86 s | 33% |
+| Memory after indexing | 264 MB | 130 MB | 51% |
+| Peak memory while indexing | 266 MB | 208 MB | 22% |
+| Disk | 139 MB | 131 MB | 6% |
+| `explore` | 13.56 ms | 5.40 ms | 60% |
+| `smart_context` | 12.93 ms | 5.16 ms | 60% |
+| `search_symbols`, one word | 7.43 ms | 0.22 ms | 97% |
+| `search_symbols`, three words | 7.44 ms | 6.12 ms | 18% |
+| `search_text` | 1.13 ms | 0.40 ms | 64% |
+| `get_callers` | 0.059 ms | 0.054 ms | 9% |
+| `find_usages` | 0.063 ms | 0.059 ms | 5% |
+
+The other tools take 15% to 62% less. The machine is shared and its speed varies, so differences of a
+few percent mean little: in another run the smallest calls, which mostly measure the socket, came out
+up to 0.01 ms slower here.
+
+Many agents at once, each making about one call a second for 12 seconds, on this repository. No
+errors on either side. This was measured before the Rust version got its last fixes, one of which is
+about worktrees:
+
+| | Rust p50 / p95, peak memory | Blood p50 / p95, peak memory |
+|---|---:|---:|
+| 1,000 agents in one checkout | 0.35 / 0.95 ms, 105 MB | 0.22 / 0.36 ms, 60 MB |
+| 200 agents, each in its own worktree | 3.57 / 22.59 ms, 161 MB | 0.38 / 10.59 ms, 72 MB |
+
+### Where the time went
+
+Most of indexing is tree-sitter's C code, which `c/tree_sitter.c` compiles differently here:
+
+- a small allocator per thread instead of `malloc` for each tree node;
+- plain instead of atomic reference counts, as no tree leaves its thread;
+- adding positions field by field, which avoids a store-forwarding stall in the parser's hot loop.
+
+The Rust version has these too by now. The rest is in how the work is arranged. Files are read from
+Git once for both the graph and the text index, their texts go to disk while they are read, the graph
+and the text index are finished at the same time, and symbol search scans one lower-cased block of
+names.
+
+### Different on purpose
+
+- `search_text` also finds text in a worktree's changed files. With a regular expression it only
+  looks into files that have the whole words of the expression, as the Rust version does.
+- Equal scores come in a fixed order.
+- `graph_stats` reports `facts_bytes` and `text_bytes` instead of `redb_bytes` and `tantivy_bytes`,
+  and current instead of peak memory.
+- `find_files` uses Blood's glob rules.
+- Repositories have to be tracked again when you come from the Rust version. Its `store.redb` and
+  `tantivy` in the same directory are not used and can be deleted.
+
+## Checking it
+
+```bash
+blood check . && blood test .                 # types, ownership and effects; then all tests
+python3 tools/hostile.py build/rgraphd        # tries to break a daemon, in about 20 seconds
+```
+
+`blood check` already rules out a lot: every use of files, sockets, clocks and C code is in the type
+of the function that does it, and files, mappings and connections have to be closed exactly once.
+`blood test` then runs, besides ordinary tests:
+
+- **Proofs** (`src/model_tests`). Models of the two protocols where the order of steps matters:
+  several processes writing one store, and new index files appearing under running queries. Blood's
+  model checker walks every possible order and shows that no tracked repository is lost, no query
+  sees half an index, and every reader reaches the newest one. Each model also runs with one rule
+  left out and then has to fail. This proves the protocol for the sizes in the model. It doesn't
+  prove that the code follows it, which is what the other tests are for.
+- **Properties** (`src/property_tests`). What must hold for any input, on thousands of random ones:
+  facts come back from the cache unchanged, damage is noticed, word counts equal a plain reading of
+  the text, any bytes become valid JSON, and no text breaks a parser. A failure is shrunk to a small
+  case.
+- **Effects** (`src/effect_tests`). The disk is an effect, so the test puts one that fails under the
+  real code, at each step of `track` in turn, and checks that nothing tracked before is harmed.
+
+`tools/hostile.py` works on a running daemon: deeply nested code, absurd arguments, endless files,
+damaged stores, several writers, odd repositories, too many clients. `tools/callers.py` measures
+callers against a compiler's index, as above. `tools/parity.py RUST_DIR BLOOD_DIR` asks both versions
+the same questions and reports any field that only the Rust version's answers have; its last run made
+3,969 calls and found none.
+
+## Layout
+
+| | |
+|---|---|
+| `src/ts`, `grammar`, `parse` | reading tree-sitter's trees, and what to take from each language |
+| `src/facts`, `cache` | what one file contributes, kept on disk by content |
+| `src/infer`, `link` | notes on types, and which symbol a name means |
+| `src/graph`, `snap` | building and reading the snapshot |
+| `src/words` | the full-text index |
+| `src/index`, `overlay` | indexing `HEAD`, and what a worktree changes |
+| `src/task` | finding the code for a task |
+| `src/query`, `catalog` | the tools |
+| `src/files` | reading files without hanging on them |
+| `src/daemon`, `client`, `mcp`, `main` | the service and the command line |
+| `c/` | memory loads for `src/ts`, and tree-sitter's build |
+| `vendor-blood/` | the Blood grammar |

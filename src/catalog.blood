@@ -27,7 +27,7 @@ priv const TOOLS: [Tool; 21] = [
     Tool { name: "find_overrides", about: "Find overridden or overriding methods", args: SYMS_ARGS },
     Tool { name: "get_editing_context", about: "What to know before editing a file: symbols, callers from other files, tests, imports, and the worktree's changes", args: FILES_ARGS },
     Tool { name: "search_symbols", about: "Search symbols by name, or by several words about what they do; filter by kind and path", args: SEARCH_SYMBOLS_ARGS },
-    Tool { name: "search_text", about: "Full-text or regex search in code, documents and configuration, with the symbol around each match", args: SEARCH_TEXT_ARGS },
+    Tool { name: "search_text", about: "Full-text or regex search in code, documents and configuration, with the symbol around each match. A regular expression only finds text in files that have its whole words", args: SEARCH_TEXT_ARGS },
     Tool { name: "find_files", about: "Find files of any kind by substring, glob, or fuzzy match", args: FIND_FILES_ARGS },
     Tool { name: "get_file_summary", about: "Symbols of a file with signatures, members and caller counts, its imports and the tests that use it", args: FILES_ARGS },
     Tool { name: "get_repo_outline", about: "Overview of a repository: languages, directories, entry points, and the symbols and files used most", args: OTHER_ARGS },
