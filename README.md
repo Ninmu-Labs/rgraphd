@@ -79,7 +79,7 @@ flowchart TD
     WTN["Worktree W208 (idle — 0 bytes RAM)"]
 
     WT1 -- "gix in-process delta (<50ms)" --> RevIdx["Base Reverse Symbol-Import Index"]
-    RevIdx -- "Tombstone affected FileIds (RoaringBitmap)" --> Ov1["In-Memory OverlayGraph (LRU max 16, 10m TTL)"]
+    RevIdx -- "Tombstone affected FileIds (RoaringBitmap)" --> Ov1["In-Memory OverlayGraph (LRU max 64, 10m TTL)"]
     Base --> Ov1
     Blobs -- "Parse only unseen blobs once (Semantic-Lite)" --> Ov1
 
@@ -134,7 +134,7 @@ Measured on Apple Silicon (`--threads 2`, release build) against three productio
 
 Choose **`rgraphd`** when:
 - **You run multiple AI coding agents across parallel Git worktrees**: `rgraphd` parses each unique Git blob once across 200+ worktrees and serves worktree queries via tiny tombstoned overlays instead of duplicating millions of rows or spawning 100 LSP instances.
-- **You need rock-solid resource bounds on a developer laptop or shared build box**: Hard 2-thread `QOS_CLASS_UTILITY` parse cap, 32 MiB `redb` cache cap, 32 MB Tantivy writer cap, 16-entry LRU overlay cap, 2 MB MCP shims, and 0.0% idle CPU keep your machine quiet while compilers and agents run.
+- **You need rock-solid resource bounds on a developer laptop or shared build box**: Hard 2-thread `QOS_CLASS_UTILITY` parse cap, 32 MiB `redb` cache cap, 32 MB Tantivy writer cap, 64-entry LRU overlay cap, 2 MB MCP shims, and 0.0% idle CPU keep your machine quiet while compilers and agents run.
 - **You want both sub-millisecond speed AND compiler-grade accuracy**: Semantic-Lite gives you overload disambiguation, alias/re-export closure, `macro_rules!` expansion, and `#[derive]` edges in ~2 seconds with zero external tools — and whenever you want 100% compiler-verified edges (including arbitrary proc macros like `sqlx::query!` or `tonic::include_proto!`), run `rust-analyzer scip .` in CI or offline and feed it to `rgraphd ingest-scip` with zero runtime RAM penalty.
 - **You edit WIP/uncompilable code frequently**: Unlike LSPs or `cargo expand`, Semantic-Lite keeps answering `get_callers`, `find_usages`, and `smart_context` even while your working tree has syntax or borrow-checker errors.
 

@@ -208,6 +208,246 @@ pub fn brand_new_wt_caller() {
 }
 
 #[test]
+fn worktree_overlay_follows_later_edits() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    let data_dir = tmp.path().join("data");
+    let wt_dir = tmp.path().join("wt");
+    fs::create_dir_all(&repo_dir).unwrap();
+    create_sample_repo(&repo_dir);
+    git(
+        &repo_dir,
+        &["worktree", "add", "-b", "feat", wt_dir.to_str().unwrap()],
+    );
+
+    let store = Arc::new(BlobStore::open(&data_dir).unwrap());
+    let text = Arc::new(TextIndex::open(&data_dir).unwrap());
+    let pool = build_parse_pool(2).unwrap();
+    let snap_path = snapshot_path_for(&data_dir, "repo", 1);
+    let (snap, _) =
+        resolve::index_repository("repo", &repo_dir, &store, &snap_path, &pool).unwrap();
+    index_repo_text(&snap, &text).unwrap();
+    let engine = QueryEngine::new(data_dir.clone(), Arc::clone(&store), text);
+    engine.insert_snapshot(Arc::clone(&snap));
+
+    let changed = || {
+        engine
+            .call_tool(
+                "explore",
+                &json!({
+                    "task": "helper_util",
+                    "view": { "worktree": wt_dir.to_str().unwrap() }
+                }),
+            )
+            .unwrap()["worktree_changed_symbols"]
+            .to_string()
+    };
+    let overlay = || {
+        engine
+            .overlays
+            .get_or_build(&wt_dir, &snap, &store)
+            .unwrap()
+    };
+    let file = wt_dir.join("src/worker.rs");
+    let recheck = Duration::from_millis(2100);
+
+    fs::write(&file, "pub fn first() {}\n").unwrap();
+    // Let the mtime settle, so the first build has a known fingerprint.
+    thread::sleep(Duration::from_millis(50));
+    assert!(changed().contains("::first "));
+    let built = overlay();
+
+    // Unchanged: checked again, but not rebuilt.
+    thread::sleep(recheck);
+    assert!(Arc::ptr_eq(&built, &overlay()));
+
+    fs::write(&file, "pub fn second() {}\n").unwrap();
+    thread::sleep(recheck);
+    let now = changed();
+    assert!(
+        now.contains("::second ") && !now.contains("::first "),
+        "{now}"
+    );
+
+    // Same size as before: only the mtime tells.
+    fs::write(&file, "pub fn third_() {}\n").unwrap();
+    thread::sleep(recheck);
+    let now = changed();
+    assert!(now.contains("::third_ "), "{now}");
+
+    // Deleting a file counts as a change too.
+    fs::remove_file(&file).unwrap();
+    thread::sleep(recheck);
+    let deleted = overlay();
+    assert!(
+        deleted
+            .manifest
+            .deleted_files
+            .iter()
+            .any(|p| p == "src/worker.rs")
+    );
+}
+
+#[test]
+fn worktree_view_applies_only_to_its_own_repo() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let wt_dir = tmp.path().join("wt");
+    let store = Arc::new(BlobStore::open(&data_dir).unwrap());
+    let text = Arc::new(TextIndex::open(&data_dir).unwrap());
+    let pool = build_parse_pool(2).unwrap();
+    let engine = QueryEngine::new(data_dir.clone(), Arc::clone(&store), Arc::clone(&text));
+
+    // Repos with the same paths and symbols. Their order varies, so use enough to notice.
+    let mut mine = None;
+    for i in 0..6 {
+        let name = format!("repo{i}");
+        let dir = tmp.path().join(&name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("only.py"), format!("def only_{i}():\n    pass\n")).unwrap();
+        fs::write(dir.join("shared.py"), format!("ORIGIN = {i}\n")).unwrap();
+        create_sample_repo(&dir);
+        if i == 0 {
+            let wt = wt_dir.to_str().unwrap();
+            git(&dir, &["worktree", "add", "-b", "feat", wt]);
+        }
+        let path = snapshot_path_for(&data_dir, &name, 1);
+        let (snap, _) = resolve::index_repository(&name, &dir, &store, &path, &pool).unwrap();
+        index_repo_text(&snap, &text).unwrap();
+        engine.insert_snapshot(Arc::clone(&snap));
+        mine.get_or_insert(snap);
+    }
+    let mine = mine.unwrap();
+    fs::write(
+        wt_dir.join("src/worker.rs"),
+        "pub fn wt_caller() { helper_util(); }\n",
+    )
+    .unwrap();
+    fs::remove_file(wt_dir.join("shared.py")).unwrap();
+    thread::sleep(Duration::from_millis(50));
+
+    let view = json!({ "worktree": wt_dir.to_str().unwrap() });
+    let built = engine
+        .overlays
+        .get_or_build(&wt_dir, &mine, &store)
+        .unwrap();
+
+    // All repos match; the others must not replace the overlay with one of their own.
+    let out = engine
+        .call_tool(
+            "explore",
+            &json!({"task": "helper_util", "max_symbols": 50, "view": view}),
+        )
+        .unwrap();
+    let changed = out["worktree_changed_symbols"].to_string();
+    assert!(changed.contains("::wt_caller "), "{changed}");
+    assert!(!changed.contains("only_"), "{changed}");
+    let after = engine
+        .overlays
+        .get_or_build(&wt_dir, &mine, &store)
+        .unwrap();
+    assert!(Arc::ptr_eq(&built, &after));
+
+    // An id that every repo has means the one in the worktree's repo.
+    let usages = engine
+        .call_tool(
+            "find_usages",
+            &json!({"id": "src/traits.rs::helper_util", "view": view}),
+        )
+        .unwrap()
+        .to_string();
+    assert!(usages.contains("wt_caller"), "{usages}");
+
+    // Files are read from the worktree, and one deleted there isn't taken from another repo.
+    let read = |path: &str| engine.call_tool("read_file", &json!({"path": path, "view": view}));
+    assert!(
+        read("src/worker.rs")
+            .unwrap()
+            .to_string()
+            .contains("wt_caller")
+    );
+    assert!(read("shared.py").is_err());
+
+    // Naming another repo gives that repo's own state.
+    let usages = engine
+        .call_tool(
+            "find_usages",
+            &json!({"id": "src/traits.rs::helper_util", "repo": "repo1", "view": view}),
+        )
+        .unwrap()
+        .to_string();
+    assert!(
+        usages.contains("run_all") && !usages.contains("wt_caller"),
+        "{usages}"
+    );
+}
+
+#[test]
+fn linked_worktree_resolves_to_primary_checkout() {
+    use rgraphd::git::primary_repo_root;
+    let tmp = TempDir::new().unwrap();
+    let base = fs::canonicalize(tmp.path()).unwrap();
+    let repo = base.join("repo");
+    let wt = base.join("wt");
+    fs::create_dir_all(&repo).unwrap();
+    create_sample_repo(&repo);
+    git(
+        &repo,
+        &["worktree", "add", "-b", "feat", wt.to_str().unwrap()],
+    );
+    for path in [&repo, &repo.join("src"), &wt, &wt.join("src")] {
+        assert_eq!(primary_repo_root(path).unwrap(), repo, "{path:?}");
+    }
+
+    // Worktrees of a bare repo have no primary checkout, also when it is called `.git`.
+    for bare in ["bare.git", "hub/.git"] {
+        let bare = base.join(bare);
+        let bare_wt = bare.with_extension("wt");
+        git(
+            &base,
+            &["clone", "-q", "--bare", "repo", bare.to_str().unwrap()],
+        );
+        git(
+            &bare,
+            &["worktree", "add", "-b", "other", bare_wt.to_str().unwrap()],
+        );
+        assert_eq!(primary_repo_root(&bare_wt).unwrap(), bare_wt);
+    }
+}
+
+#[test]
+fn worktree_delta_sees_same_size_edit_in_the_second_of_the_checkout() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    create_sample_repo(dir);
+    let (_, files) = rgraphd::git::list_base_files(dir).unwrap();
+    let base = files
+        .into_iter()
+        .map(|f| (f.rel_path, f.blob_hash))
+        .collect();
+    let changed = || rgraphd::git::worktree_delta(dir, &base).unwrap().changed;
+    assert!(changed().is_empty());
+
+    let path = dir.join("src/traits.rs");
+    let checkout = fs::metadata(&path).unwrap().modified().unwrap();
+    let nanos = checkout
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .subsec_nanos();
+    let source = fs::read_to_string(&path).unwrap();
+    fs::write(&path, source.replace("helper_util", "helper_five")).unwrap();
+    // Earlier in the same second, so only the nanoseconds differ from Git's index.
+    let edited = checkout - Duration::from_nanos(u64::from(nanos / 2));
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(edited)
+        .unwrap();
+    assert!(changed().contains_key("src/traits.rs"));
+}
+
+#[test]
 fn daemon_unix_socket_mcp_roundtrip() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("daemon-repo");
