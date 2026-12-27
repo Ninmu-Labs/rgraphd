@@ -34,6 +34,12 @@ priv fn walk_tree(mut store: git.object.Store, tree: git.Oid, prefix: str, mut o
 
 pub struct Listing { pub commit: [u8; 20], pub entries: Vec<rgraphd.graph.Entry> }
 
+/// The commit that `HEAD` of the repository at `root` points to, if any.
+pub fn head(root: str) -> Option<git.Oid> needs { std.sys.Fs } {
+    let repo = git.open(root) catch { _ => return .None }
+    git.refs.resolve_head(repo) catch { _ => .None }
+}
+
 /// The source files of `HEAD`, sorted by path.
 pub fn list(repo: git.Repo) -> Listing needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     let .Some(head) = git.refs.resolve_head(repo)? else { fail git.Error.ObjectNotFound }

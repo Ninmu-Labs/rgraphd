@@ -1,0 +1,55 @@
+/// Compares the tree reader in `ts.blood` with tree-sitter's own C API, on every grammar.
+namespace rgraphd.ts_tests
+
+/// Small sources with aliases, nested and hidden nodes, blank lines, long lines and mistakes.
+priv const SOURCES: [(u8, str); 8] = [
+    (1, "use a::{b, c as d};\n\n\n/// é doc\npub struct S<T: Clone> { x: Vec<T>, }\nimpl<T> S<T> { fn f(&self) -> u8 { self.g(1, |x| x + 2); println!(\"ü {}\", 3) } }\nenum E { A(u8), B { c: i64 } }\nfn broken( { let = ;\n"),
+    (2, "package p\n\nimport (\n\t\"fmt\"\n\tx \"a/b\"\n)\n\ntype T struct { A int; *B }\n\nfunc (t *T) M(a, b int) (int, error) { return fmt.Sprint(a), nil }\nfunc g() { for i := range x { go f(i) } }\n"),
+    (3, "import { a as b, type C } from './x'\n\nexport abstract class K<T> extends L implements M { private x?: T; constructor(readonly y: string) { super() } get z() { return this.x! } }\nexport const f = async <T,>(q: T): Promise<T> => await q\ninterface I { m(): void }\ntype U = 'a' | \"b\"\n"),
+    (4, "export default function App({ a }: Props) {\n  return <Foo.Bar x={a} {...rest}>text <b>é</b></Foo.Bar>\n}\n"),
+    (5, "const { x, y: [z] } = require('m')\nclass A extends B { #p = 1; static s() { return `t$${x}` } }\nmodule.exports = { A, f() {} }\nlabel: for (const q of z) { if (q) continue label }\n"),
+    (6, "from .m import a as b, c\n\n@dec(1)\nclass K(Base, metaclass=M):\n    \"\"\"Doc é.\"\"\"\n\n    async def f(self, *a, k: int = 1) -> str:\n        return f\"{a!r}\"\n\n\ndef g():\n    x = [i for i in y if i]\n    pass\n"),
+    (7, "defmodule A.B do\n  @moduledoc \"d\"\n  use X, only: [y: 1]\n  def f(a, b) when a > b, do: a |> g(b)\n  defp g(x, _), do: %{x | k: ~s(é)}\nend\n"),
+    (8, "namespace a.b\n\n/// Doc.\n@derive(Copy) pub struct S { x: u64 = 1 }\npub fn S.f(s: S) -> Option<u64> needs { std.sys.Fs } { if s.x is .Some(v) { v + 1 } else { .None } }\ntest \"é\" { assert f(1) == 2 }\nfn broken( {\n"),
+]
+
+@derive(Eq, std.Show, Copy)
+struct Seen { priv name: u64, priv byte: u32, priv row: u32, priv end: u32, priv alias: u32 }
+
+/// Symbols that share a name count as one, because the C API merges those.
+priv fn name_of(g: rgraphd.grammar.Grammar, sym: u64) -> u64 needs { rgraphd.ts.C } {
+    if rgraphd.ts.C.symbol_name(g.ptr, sym.to_u16()) is .Some(c) { return rgraphd.graph.fnv(rgraphd.graph.FNV_START, c.to_str() catch { _ => "?" }) }
+    0
+}
+
+/// All visible nodes in order, read by ours.
+priv fn ours(g: rgraphd.grammar.Grammar, n: rgraphd.ts.Node, mut out: Vec<Seen>) needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    if n.visible() { out.push(Seen { name: name_of(g, n.symbol()), byte: n.byte, row: n.row, end: n.end_byte(), alias: n.alias }) }
+    let k = n.kids(g.aliases)
+    while !k.done() { ours(g, k.next(), mut out) }
+}
+
+/// The same, read by the C API.
+priv fn theirs(g: rgraphd.grammar.Grammar, n: rgraphd.ts.CNode, mut out: Vec<Seen>) needs { rgraphd.ts.C } {
+    out.push(Seen { name: name_of(g, rgraphd.ts.C.node_symbol(n).to_u64()), byte: n.byte, row: n.row, end: rgraphd.ts.C.node_end_byte(n), alias: n.alias })
+    for i in 0..rgraphd.ts.C.node_child_count(n) { theirs(g, rgraphd.ts.C.node_child(n, i), mut out) }
+}
+
+test "the tree reader sees what the C API sees" {
+    provide { rgraphd.ts.C, rgraphd.ts.Mem } {
+        for (lang, src) in SOURCES {
+            let g = rgraphd.grammar.load(lang)
+            let p = rgraphd.ts.C.parser_new()
+            assert rgraphd.ts.C.parser_set_language(p, g.ptr)
+            let t = rgraphd.ts.C.parse(p, 0, src, src.len().to_u32())
+            let a: Vec<Seen> = []
+            let b: Vec<Seen> = []
+            ours(g, rgraphd.ts.Node.from_c(rgraphd.ts.C.root(t)), mut a)
+            theirs(g, rgraphd.ts.C.root(t), mut b)
+            assert b.len() > 25
+            assert a == b
+            rgraphd.ts.C.tree_delete(t)
+            rgraphd.ts.C.parser_delete(p)
+        }
+    }
+}

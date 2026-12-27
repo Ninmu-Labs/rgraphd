@@ -1,0 +1,148 @@
+/// From files in a Git repository to answers.
+namespace rgraphd.index_tests
+
+priv const CART: str = "namespace shop.cart
+
+/// One line of a cart.
+@derive(Copy, Eq) pub struct Line { sku: str, qty: u64 = 1 }
+pub trait Priced { fn price(self: Self) -> u64 }
+impl Priced for Line { fn price(self: Self) -> u64 { self.total() } }
+pub fn Line.new(qty: u64) -> Line { Line { sku: \"a\", qty: qty } }
+pub fn Line.total(l: Line) -> u64 { l.qty * 3 }
+
+test \"totals add up\" {
+    let l = Line.new(2)
+    assert l.total() == 6
+}
+"
+
+priv const MAIN: str = "namespace shop.main
+
+pub struct Box2 { n: u64 }
+pub fn Box2.total(b: Box2) -> u64 { b.n }
+pub fn make_line() -> shop.cart.Line { shop.cart.Line.new(1) }
+pub fn checkout(b: Box2) -> u64 {
+    let l = make_line()
+    let n = l.total()
+    n + b.total()
+}
+"
+
+priv fn run_git(dir: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let c = std.sys.command("git")
+    c.cwd = dir.clone()
+    c.args = ["-c", "user.name=test", "-c", "user.email=test@example.com"]
+    c.args.append_cloned(args)
+    let _ = std.sys.Process.run(c)?
+}
+
+/// Runs a tool and gives its answer, or the error, as text.
+priv fn ask(w: rgraphd.query.World, tool: str, args: str, ov: rgraphd.overlay.Overlay) -> str needs { std.sys.Fs, std.sys.Clock } {
+    match try w.call(tool, rgraphd.query.Args { c: std.json.Cursor.new(args) }, ov) {
+        .Ok(b) => std.text.from_utf8_lossy(b),
+        .Err(e) => "error: ${e.message}",
+    }
+}
+
+test "indexes a repository, answers, caches, and sees a worktree's changes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, rgraphd.ts.C, rgraphd.ts.Mem } {
+        let top = "/tmp/rgraphd-test-${std.sys.Process.pid()}"
+        let repo = "$top/shop"
+        defer std.sys.Fs.remove_tree(top) catch { _ => () }
+        std.sys.Fs.make_dir_all(repo)?
+        std.sys.Fs.write("$repo/cart.blood", std.bytes.of_str(CART))?
+        std.sys.Fs.write("$repo/main.blood", std.bytes.of_str(MAIN))?
+        run_git(repo, ["init", "-q", "-b", "main"])?
+        run_git(repo, ["add", "."])?
+        run_git(repo, ["commit", "-q", "-m", "initial"])?
+
+        let c = rgraphd.cache.open(top)
+        let known: Set<git.Oid> = Set.new()
+        let first = rgraphd.index.run(repo, mut c, known, "$top/1.csr", "$top/1.seg", 2)?
+        assert first.stats.files == 2
+        assert first.stats.parsed == 2
+
+        // The cache survives a reopening, also with a torn record at its end, and gives the same graph.
+        let log = std.sys.Fs.read("$top/facts.log")?
+        log.append_cloned(std.bytes.of_str("torn"))
+        std.sys.Fs.write("$top/facts.log", log)?
+        let c2 = rgraphd.cache.open(top)
+        assert c2.len() == 2
+        let again = rgraphd.index.run(repo, mut c2, known, "$top/2.csr", "$top/2.seg", 1)?
+        assert again.stats.parsed == 0
+        assert std.sys.Fs.read("$top/1.csr")? == std.sys.Fs.read("$top/2.csr")?
+
+        let w = rgraphd.query.World.empty()
+        if rgraphd.snap.open("$top/1.csr", "shop", repo) is .Some(s) { w.repos.push_linear(move s) }
+        if rgraphd.words.open("$top/1.seg") is .Some(s) { w.segs.push_linear(move s) }
+        w.link()
+        defer rgraphd.query.World.close(move w)
+        let base = rgraphd.overlay.Overlay {}
+
+        // `make_line()` returns `Line`, so `l.total()` is `Line.total`, and `b.total()` is `Box2.total`.
+        let line_total = ask(w, "get_callers", "{\"id\":\"cart.blood::Line::total\",\"depth\":1}", base)
+        assert line_total.contains("main.blood::checkout")
+        assert line_total.contains("totals add up")
+        let box_total = ask(w, "get_callers", "{\"id\":\"main.blood::Box2::total\",\"depth\":1}", base)
+        assert box_total.contains("main.blood::checkout")
+        assert !box_total.contains("totals add up")
+        assert ask(w, "search_text", "{\"query\":\"make_line\"}", base).contains("\"count\":2")
+        assert ask(w, "search_text", "{\"query\":\"qty . 3\",\"regexp\":true}", base).contains("\"count\":1")
+        assert ask(w, "get_symbol", "{\"id\":\"nothing_here\"}", base).starts_with("error:")
+        assert ask(w, "read_file", "{\"path\":\"../../etc/passwd\"}", base).starts_with("error:")
+
+        // A linked worktree with one changed file.
+        run_git(repo, ["worktree", "add", "-q", "$top/tree"])?
+        std.sys.Fs.write("$top/tree/main.blood", std.bytes.of_str("namespace shop.main\npub fn replaced() {}\n"))?
+        let tree = std.sys.Fs.resolve("$top/tree")?
+        let ov = rgraphd.overlay.build(w.repos[0], tree)?
+        assert ask(w, "search_text", "{\"query\":\"replaced\"}", base).contains("\"count\":0")
+        assert ask(w, "search_text", "{\"query\":\"replaced\"}", ov).contains("\"count\":1")
+        assert ask(w, "search_text", "{\"query\":\"checkout\"}", ov).contains("\"count\":0")
+        assert ask(w, "read_file", "{\"path\":\"main.blood\"}", ov).contains("replaced")
+        // Nothing changed, once the last write is old enough to be sure.
+        std.sys.Clock.sleep(std.time.millis(30))
+        let ov2 = rgraphd.overlay.build(w.repos[0], tree)?
+        assert ov2.seen != 0
+        assert rgraphd.overlay.same(w.repos[0], ov2)
+        // An edit of the same length, a deleted file, and a staged new one.
+        std.sys.Fs.write("$top/tree/main.blood", std.bytes.of_str("namespace shop.main\npub fn relpaced() {}\n"))?
+        std.sys.Fs.remove("$top/tree/cart.blood")?
+        std.sys.Fs.write("$top/tree/more.blood", std.bytes.of_str("pub fn staged() {}\n"))?
+        run_git("$top/tree", ["add", "more.blood"])?
+        assert !rgraphd.overlay.same(w.repos[0], ov2)
+        let ov3 = rgraphd.overlay.build(w.repos[0], tree)?
+        assert ask(w, "search_text", "{\"query\":\"relpaced\"}", ov3).contains("\"count\":1")
+        assert ask(w, "search_text", "{\"query\":\"staged\"}", ov3).contains("\"count\":1")
+        assert ask(w, "search_text", "{\"query\":\"Priced\"}", ov3).contains("\"count\":0")
+        assert rgraphd.daemon.main_root("$top/tree") == std.sys.Fs.resolve(repo)?
+    }
+}
+
+test "joining text segments drops dead contents" {
+    provide { std.sys.Host } {
+        let top = "/tmp/rgraphd-merge-${std.sys.Process.pid()}"
+        defer std.sys.Fs.remove_tree(top) catch { _ => () }
+        std.sys.Fs.make_dir_all(top)?
+        let files: Vec<str> = []
+        for i in 0..2 {
+            let c = rgraphd.words.Collector.new()
+            let text = std.bytes.of_str(if i == 0 { "alpha shared words" } else { "beta shared words" })
+            c.add(0, text)
+            let oid: [u8; 20] = [i.to_u8() + 1; 20]
+            let b = rgraphd.words.layout([c], [rgraphd.words.Source { oid: oid, worker: 0, doc: 0, text: text.clone() }])
+            b.push_bytes(text)
+            files.push("$top/$i.seg")
+            std.sys.Fs.write_durable(files[i], b, .Ordered)?
+        }
+        let live: Set<git.Oid> = Set.new()
+        live.insert(rgraphd.cache.oid_at([2; 20], 0))
+        assert rgraphd.words.merge(files, live, "$top/m.seg")?
+        let .Some(s) = rgraphd.words.open("$top/m.seg") else { fail std.NotFound {} }
+        assert s.docs == 1
+        assert std.bytes.eq(s.text(0), b"beta shared words")
+        assert s.postings(rgraphd.words.hashes(b"beta")[0]).len() == 1
+        assert s.postings(rgraphd.words.hashes(b"alpha")[0]).len() == 0
+        s.close()
+    }
+}

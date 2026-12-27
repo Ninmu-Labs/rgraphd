@@ -42,7 +42,7 @@ pub struct Walker {
 
 pub fn Walker.new() -> Walker needs { rgraphd.ts.C, rgraphd.ts.Mem } {
     let gs: Vec<rgraphd.grammar.Grammar> = []
-    for l in 1..=8 { gs.push(rgraphd.grammar.load(l.to_u8())) }
+    for _ in 0..8 { gs.push(rgraphd.grammar.Grammar.none()) }
     Walker {
         parser: rgraphd.ts.C.parser_new(), current: 0, grammars: gs, tree: 0, dirty: false,
         f: rgraphd.facts.Facts {}, scope: [], parents: [], pre: [], env: [], env_base: 0,
@@ -55,8 +55,9 @@ pub fn Walker.close(mut w: Walker) needs { rgraphd.ts.C } {
     w.parser = 0
 }
 
-priv fn Walker.parse(mut w: Walker, lang: u8, src: [u8]) -> u64 needs { rgraphd.ts.C } {
+priv fn Walker.parse(mut w: Walker, lang: u8, src: [u8]) -> u64 needs { rgraphd.ts.C, rgraphd.ts.Mem } {
     if w.current != lang {
+        if w.grammars[(lang - 1).to_u64()].ptr == 0 { w.grammars[(lang - 1).to_u64()] = rgraphd.grammar.load(lang) }
         if !rgraphd.ts.C.parser_set_language(w.parser, w.grammars[(lang - 1).to_u64()].ptr) { return 0 }
         w.current = lang
     }

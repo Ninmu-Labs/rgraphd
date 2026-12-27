@@ -554,12 +554,19 @@ priv fn overlay(hub: std.sync.Mutex<Hub>, w: rgraphd.query.World, path: str) -> 
     } }
     let now = std.sys.Clock.now()
     let found = hub.with { mut h => find_overlay(mut h, root, now) }
-    if move found is .Some(o) {
-        if (std.sync.Shared.with(o) { o => w.has(o.repo, o.commit) }) {
-            hub.with { mut h => h.hits += 1 }
-            return .Some(move o)
+    if move found is .Some(f) {
+        let Found { fresh, overlay } = move f
+        if (std.sync.Shared.with(overlay) { o => w.has(o.repo, o.commit) }) {
+            // Still the same after another look? Then only that costs time.
+            if fresh || unchanged(w, overlay) {
+                hub.with { mut h =>
+                    h.hits += 1
+                    for i in 0..h.overlays.len() { if !fresh && h.overlays[i].root == root { h.overlays[i].built = now } }
+                }
+                return .Some(move overlay)
+            }
         }
-        std.sync.Shared.release(move o)
+        std.sync.Shared.release(move overlay)
     }
     hub.with { mut h => h.misses += 1 }
     let main = main_root(root)
@@ -582,11 +589,23 @@ priv fn overlay(hub: std.sync.Mutex<Hub>, w: rgraphd.query.World, path: str) -> 
     .None
 }
 
-priv fn find_overlay(mut h: Hub, root: str, now: u64) -> Option<std.sync.Shared<rgraphd.overlay.Overlay>> {
+/// Whether the worktree still is as it was when `overlay` was built.
+priv fn unchanged(w: rgraphd.query.World, overlay: std.sync.Shared<rgraphd.overlay.Overlay>) -> bool
+    needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Shared.with(overlay) { o =>
+        if o.seen == 0 { return false }
+        for i in 0..w.repos.len() { if w.repos[i].repo == o.repo { return rgraphd.overlay.same(w.repos[i], o) } }
+        false
+    }
+}
+
+priv linear struct Found { priv fresh: bool, priv overlay: std.sync.Shared<rgraphd.overlay.Overlay> }
+
+priv fn find_overlay(mut h: Hub, root: str, now: u64) -> Option<Found> {
     for i in 0..h.overlays.len() {
-        if h.overlays[i].root == root && now - h.overlays[i].built < OVERLAY_FRESH_NS {
+        if h.overlays[i].root == root {
             h.overlays[i].used = now
-            return .Some(h.overlays[i].overlay.share())
+            return .Some(Found { fresh: now - h.overlays[i].built < OVERLAY_FRESH_NS, overlay: h.overlays[i].overlay.share() })
         }
     }
     .None
@@ -729,14 +748,15 @@ priv fn Indexer.tidy(mut x: Indexer, hub: std.sync.Mutex<Hub>) needs { std.sys.F
     for p in old { std.sys.Fs.remove(p) catch { _ => () } }
 }
 
-/// Tells the indexer about repositories whose files changed: half a second after the last change,
-/// or after five seconds of changes.
+/// Tells the indexer about repositories whose files or `HEAD` changed: half a second after the last
+/// change, or after five seconds of changes.
 priv fn watch_loop(hub: std.sync.Mutex<Hub>, jobs: std.sync.Channel<Job>) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.os.Libc } {
     let config = watch.Config.new()
     for i in rgraphd.index.IGNORED { config.ignore.push(i.clone()) }
     let w = watch.Watch.open(move config) catch { _ => return }
     defer watch.Watch.close(move w)
     let roots: Vec<str> = []
+    let heads: Vec<Option<git.Oid>> = []
     let batch: Vec<watch.Event> = []
     let dirty: Set<str> = Set.new()
     let since: u64 = 0
@@ -744,6 +764,7 @@ priv fn watch_loop(hub: std.sync.Mutex<Hub>, jobs: std.sync.Channel<Job>) needs 
         let new = hub.with { mut h => std.mem.take(mut h.watch) }
         for r in new {
             let _ = w.attach(r)
+            heads.push(rgraphd.index.head(r))
             roots.push(r.clone())
         }
         batch.clear()
@@ -756,6 +777,14 @@ priv fn watch_loop(hub: std.sync.Mutex<Hub>, jobs: std.sync.Channel<Job>) needs 
                     dirty.insert(r.clone())
                 }
             }
+        }
+        // A commit or a switch to another branch may change no file that is watched.
+        for i in 0..roots.len() {
+            let now = rgraphd.index.head(roots[i])
+            if now == heads[i] { continue }
+            heads[i] = now
+            if dirty.is_empty() { since = std.sys.Clock.now() }
+            dirty.insert(roots[i].clone())
         }
         if dirty.is_empty() || (n > 0 && std.sys.Clock.now() - since < 5000000000) { continue }
         for r in dirty.items_view() { send(jobs, Job { work: .Changed { root: r.clone() }, from: .None }) }

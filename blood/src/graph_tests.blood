@@ -1,0 +1,26 @@
+/// The rules for relative imports, as in the Rust build's `resolve.rs`.
+namespace rgraphd.graph
+
+test "relative imports find files and directory indexes" {
+    let paths: Map<str, u32> = Map.new()
+    let files = ["index.ts", "src.ts", "src/index.ts", "src/app.ts", "src/nested.ts", "src/nested/index.ts", "src/nested/leaf.ts"]
+    for i in 0..files.len { paths.insert(files[i].clone(), i.to_u32()) }
+    let cases: [(str, str, str); 10] = [
+        ("src/app.ts", ".", "src/index.ts"),
+        ("src/app.ts", "./", "src/index.ts"),
+        ("src/app.ts", "..", "index.ts"),
+        ("src/app.ts", "./nested", "src/nested.ts"),
+        ("src/app.ts", "./nested/leaf.js", "src/nested/leaf.ts"),
+        ("src/nested/leaf.ts", ".", "src/nested/index.ts"),
+        ("src/nested/leaf.ts", "..", "src/index.ts"),
+        ("src/nested/leaf.ts", "./.", "src/nested/index.ts"),
+        ("src/nested/leaf.ts", "../.", "src/index.ts"),
+        ("src/nested/leaf.ts", "../..", "index.ts"),
+    ]
+    for (from, spec, want) in cases {
+        let .Some(i) = module(from, spec, paths) else { fail std.NotFound {} }
+        assert files[i.to_u64()] == want
+    }
+    assert module("index.ts", "..", paths) is .None
+    assert module("src/app.ts", "react", paths) is .None
+}

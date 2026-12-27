@@ -72,6 +72,8 @@ priv const LANG_ALIASES: u64 = 128
 @derive(Copy)
 pub struct Aliases { priv table: u64, priv width: u64 }
 
+pub fn Aliases.none() -> Aliases { Aliases { table: 0, width: 0 } }
+
 pub fn Aliases.of(lang: u64) -> Aliases needs { Mem } {
     Aliases { table: Mem.u64_at(lang + LANG_ALIASES), width: Mem.u16_at(lang + LANG_MAX_ALIAS).to_u64() }
 }

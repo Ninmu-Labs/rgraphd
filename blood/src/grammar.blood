@@ -186,21 +186,21 @@ priv fn kind_of(lang: u8, name: str) -> Kind {
 /// Field ids; 0 where the language has no such field.
 @derive(Copy)
 pub struct Fields {
-    pub name: u16
-    pub ret: u16
-    pub typ: u16
-    pub trait_: u16
-    pub pattern: u16
-    pub value: u16
-    pub function: u16
-    pub macro_: u16
-    pub type_params: u16
-    pub params: u16
-    pub receiver: u16
-    pub path: u16
-    pub source: u16
-    pub target: u16
-    pub service: u16
+    pub name: u16 = 0
+    pub ret: u16 = 0
+    pub typ: u16 = 0
+    pub trait_: u16 = 0
+    pub pattern: u16 = 0
+    pub value: u16 = 0
+    pub function: u16 = 0
+    pub macro_: u16 = 0
+    pub type_params: u16 = 0
+    pub params: u16 = 0
+    pub receiver: u16 = 0
+    pub path: u16 = 0
+    pub source: u16 = 0
+    pub target: u16 = 0
+    pub service: u16 = 0
 }
 
 pub struct Grammar {
@@ -213,6 +213,11 @@ pub struct Grammar {
 }
 
 priv fn field(ptr: u64, name: [u8]) -> u16 needs { rgraphd.ts.C } { rgraphd.ts.C.field_id(ptr, name, name.len.to_u32()) }
+
+/// Stands for a grammar that isn't loaded yet.
+pub fn Grammar.none() -> Grammar {
+    Grammar { lang: 0, ptr: 0, aliases: rgraphd.ts.Aliases.none(), kinds: [], named: [], f: Fields {} }
+}
 
 /// Loads the tables of `lang`.
 pub fn load(lang: u8) -> Grammar needs { rgraphd.ts.C, rgraphd.ts.Mem } {
