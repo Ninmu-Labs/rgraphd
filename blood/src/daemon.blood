@@ -504,7 +504,7 @@ priv fn answer(hub: std.sync.Mutex<Hub>, world: rgraphd.query.World, line: [u8],
             c.tx.push_str("{\"content\":[{\"text\":")
             let failed = false
             match call(hub, world, name, rgraphd.query.Args { c: args }) {
-                .Ok(b) => std.json.push_str_bytes(mut c.tx, b),
+                .Ok(b) => rgraphd.query.embed(mut c.tx, b),
                 .Err(e) => {
                     std.json.push_str(mut c.tx, "error: ${e.message}")
                     failed = true

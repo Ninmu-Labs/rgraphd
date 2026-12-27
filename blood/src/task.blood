@@ -1,0 +1,316 @@
+/// Finds the symbols that a task in plain words is about.
+///
+/// A symbol scores for each word of the task that its name, signature, comment, path or body has,
+/// rare words more than common ones. Symbols that much of the code uses go up a little, tests go
+/// down unless the task is about tests, and what one file can give is limited.
+namespace rgraphd.task
+
+@derive(Copy)
+pub struct Found { pub repo: u32, pub id: u32, pub score: f32 }
+
+/// A file without symbols that fits the task: where it is and the line to look at.
+@derive(Copy)
+pub struct Document { pub repo: u32, pub file: u32, pub line: u32 }
+
+pub struct Answer { pub symbols: Vec<Found>, pub documents: Vec<Document> }
+
+priv const STOP: str = " a about add added adds all allow also always an and any are as at avoid be because been before being both but by can change code could do does doing done each every fix fixed fixes for from get gets give given has have how i if in instead into is it its just keep let like make makes more must need needs never new no not now of off on once one only or our out over own per please put remove same set should show so some still stop such than that the their them then there these they thing this those through to too up update use used uses using via want was way we were what when where whether which while who why will with without work works would you your "
+
+/// The words of a task that say something, in lower case. `mergeQueue` and `merge_queue` count as
+/// a whole and as their parts. Endings such as `-s` and `-ing` go, since words only need to start
+/// with what is left.
+pub fn terms(task: str) -> Vec<str> {
+    let b: [u8] = task
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < b.len {
+        let e = rgraphd.text.ident_end(b, i, b.len)
+        if e == i {
+            i += rgraphd.text.char_len(b[i])
+            continue
+        }
+        let lo = i
+        for k in i + 1..e + 1 {
+            let cut = k == e || b[k] == '_' || (upper(b[k]) && !upper(b[k - 1]))
+            if !cut { continue }
+            push_term(mut out, b[lo..k])
+            lo = if k < e && b[k] == '_' { k + 1 } else { k }
+        }
+        push_term(mut out, b[i..e])
+        i = e
+    }
+    if out.len() > 12 { out.truncate(12) }
+    out
+}
+
+priv fn upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+
+priv fn push_term(mut out: Vec<str>, b: [u8]) {
+    let w = std.bytes.Bytes.new()
+    for c in b { w.push_byte(rgraphd.words.lower(c)) }
+    let s = w.into_str_lossy()
+    if s.len() < 2 || STOP.contains(" $s ") { return }
+    let plain = std.bytes.find_byte(s, 0, s.len(), '_') == s.len()
+    if plain && s.len() > 5 && s.ends_with("ies") { s = s[0..s.len() - 3].clone() }
+        else if plain && s.len() > 6 && s.ends_with("ing") { s = s[0..s.len() - 3].clone() }
+        else if plain && s.len() > 5 && s.ends_with("ed") { s = s[0..s.len() - 2].clone() }
+        else if plain && s.len() > 3 && s.ends_with("s") && !s.ends_with("ss") { s = s[0..s.len() - 1].clone() }
+    for o in out { if o == s { return } }
+    out.push(s)
+}
+
+/// Notes for every string of a snapshot whether a word in it starts with `term` (bit `k`), or
+/// whether `term` is only somewhere inside (bit `16 + k`). Returns how many have such a word.
+priv fn mark(s: rgraphd.snap.Snapshot, term: [u8], k: u32, mut out: Vec<u32>) -> u64 {
+    let count = s.strings()
+    let low = s.lower.view_of()
+    let raw = s.pool()
+    let at: u64 = 0
+    let id: u64 = 0
+    let n: u64 = 0
+    while at + term.len <= low.len {
+        let p = std.bytes.find(low, at, low.len, term)
+        if p >= low.len { break }
+        id = rgraphd.query.string_at(s, p, id, count)
+        let lo = s.str_at(id.to_u32())
+        let hi = s.str_at(id.to_u32() + 1)
+        at = p + 1
+        if p + term.len > hi { continue }
+        if starts_word(raw, lo, p) {
+            out[id] = (out[id] & ~(0x10000 << k)) | (1 << k)
+            n += 1
+            at = hi
+        } else {
+            out[id] = out[id] | (0x10000 << k)
+        }
+    }
+    n
+}
+
+/// Whether a word starts at `p`: after a space or `_`, or with a capital after a small letter.
+@inline
+priv fn starts_word(b: [u8], lo: u64, p: u64) -> bool {
+    if p == lo { return true }
+    let c = b[p - 1]
+    let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+    !letter || (upper(b[p]) && !upper(c))
+}
+
+pub fn is_test_path(p: [u8]) -> bool {
+    let r = rgraphd.text.R { lo: 0, hi: p.len }
+    for w in ["/tests/", "/test/", "/__tests__/", "/e2e/", "/testdata/", "/fixtures/", "_test.", ".test.", ".spec.", "_spec.", "/test_", "_tests."] {
+        if rgraphd.text.has(p, r, w) { return true }
+    }
+    std.bytes.starts_with(p, b"tests/") || std.bytes.starts_with(p, b"test/") || std.bytes.starts_with(p, b"test_")
+}
+
+// Weights, set by hand after trying values on commits of three projects: the subject as the task,
+// the changed files as the right answers.
+priv const NAME: f32 = 4.0
+priv const QUAL: f32 = 0.5
+priv const INSIDE: f32 = 0.3
+priv const TEXT: f32 = 0.4
+priv const PATH: f32 = 3.0
+priv const BODY: f32 = 1.0
+priv const FILE: f32 = 3.0
+priv const COVER: f32 = 0.1
+priv const TESTS: f32 = 0.8
+priv const DEGREE: f32 = 0.1
+priv const MEMBERS: f32 = 0.8
+
+/// The best `limit` symbols, at most `cap` of a file while others are left, and up to `documents`
+/// other files.
+pub fn find(w: rgraphd.query.World, task: str, repo: Option<str>, path: Option<str>, limit: u64, documents: u64, cap: u32) -> Answer {
+    let ts = terms(task)
+    let out = Answer { symbols: [], documents: [] }
+    if ts.len() == 0 || limit == 0 { return out }
+    let about_tests = false
+    for t in ts { if t == "test" { about_tests = true } }
+
+    // How well each file's text fits.
+    // The index has whole words, so ask for those in the task and for their stems with and without `s`.
+    let words = std.bytes.Bytes.new()
+    for t in ts {
+        words.push_str(t)
+        words.push_byte(' ')
+        words.push_str(t)
+        words.push_str("s ")
+    }
+    for part in std.text.split_views(task, " ") {
+        let p = std.text.ascii_lower_str(part.to_owned())
+        if !STOP.contains(" $p ") { words.push_str(p) }
+        words.push_byte(' ')
+    }
+    // One by one: phrases would need the texts read again.
+    let plain = std.bytes.Bytes.new()
+    for c in words.view_of() { plain.push_byte(if c == '_' { ' ' } else { c }) }
+    let files = w.texts(plain, repo, path, 80)
+    let text_score: Vec<Vec<f32>> = []
+    for r in 0..w.repos.len() { text_score.push(Vec.filled<f32>(w.repos[r].files(), 0.0)) }
+    let best: f32 = 0.001
+    for f in files {
+        if f.0 > best { best = f.0 }
+        text_score[f.1.to_u64()][f.2.to_u64()] = f.0
+    }
+
+    let hits: Vec<Found> = []
+    for r in 0..w.repos.len() {
+        if !w.picks(repo, r) { continue }
+        let s: view rgraphd.snap.Snapshot = w.repos[r]
+        let marks: Vec<u32> = Vec.filled<u32>(s.strings(), 0)
+        let weight: Vec<f32> = []
+        let all: f32 = 0.0
+        for k in 0..ts.len() {
+            let n = mark(s, ts[k], k.to_u32(), mut marks)
+            let v = (1.0 + s.strings().to_f32() / (n.to_f32() + 1.0)).ln()
+            weight.push(v)
+            all += v
+        }
+        // Which words the body of each symbol in the best files has, a bit for each.
+        let body: Map<u32, u32> = Map.new()
+        for f in files[0..std.num.min(files.len(), 40)] { if f.1.to_u64() == r { bodies(w, r, f.2, ts, mut body) } }
+
+        for f in 0..s.files().to_u32() {
+            let file = s.file(f)
+            if file.lo == file.hi || !rgraphd.query.under(s.str(file.path), path) { continue }
+            let near = text_score[r][f.to_u64()] / best
+            let in_tests = is_test_path(s.str(file.path))
+            let base: f32 = 0.0
+            let path_marks = marks[file.path.to_u64()]
+            if path_marks != 0 {
+                for k in 0..weight.len() {
+                    if path_marks & (1 << k.to_u32()) != 0 { base += weight[k] * PATH }
+                        else if path_marks & (0x10000 << k.to_u32()) != 0 { base += weight[k] * PATH * 0.3 }
+                }
+            }
+            for id in file.lo..file.hi {
+                let n = s.node(id)
+                let name = marks[n.name.to_u64()]
+                let qual = marks[n.qual.to_u64()] & 0xFFFF
+                let other = (marks[n.sig.to_u64()] | marks[n.doc.to_u64()]) & 0xFFFF
+                let bits = if near > 0.0 { if body.lookup(id) is .Some(b) { b } else { 0 } } else { 0 }
+                let own = name | (name >> 16) | qual | other | bits
+                if own & 0xFFFF == 0 { continue }
+                let score = base
+                let met: f32 = 0.0
+                for k in 0..weight.len() {
+                    let bit = 1u32 << k.to_u32()
+                    if own & bit == 0 { continue }
+                    let v = weight[k]
+                    met += v
+                    if name & bit != 0 { score += v * NAME } else if (name >> 16) & bit != 0 { score += v * INSIDE } else if qual & bit != 0 { score += v * NAME * QUAL }
+                    if other & bit != 0 { score += v * TEXT }
+                    if bits & bit != 0 { score += v * BODY }
+                }
+                // Having all words counts for more than having one of them often.
+                score *= COVER + (1.0 - COVER) * met / all
+                score *= 1.0 + FILE * near
+                if n.flags & rgraphd.facts.MEMBER != 0 { score *= MEMBERS }
+                if n.kind == rgraphd.facts.MODULE { score *= 0.4 }
+                if !about_tests && (in_tests || n.flags & rgraphd.facts.IS_TEST != 0) { score *= TESTS }
+                let (lo, hi) = s.edge_range(id, true)
+                score *= 1.0 + DEGREE * (1.0 + (hi - lo).to_f32()).ln()
+                hits.push(Found { repo: r.to_u32(), id: id, score: score })
+            }
+        }
+    }
+    pick(w, hits, limit, cap, mut out.symbols)
+    for f in files {
+        if out.documents.len() == documents { break }
+        let s: view rgraphd.snap.Snapshot = w.repos[f.1.to_u64()]
+        if s.file(f.2).lang != 0 { continue }
+        out.documents.push(Document { repo: f.1, file: f.2, line: best_line(w.body(f.1.to_u64(), f.2), ts) })
+    }
+    out
+}
+
+/// Notes for each symbol of a file which words its lines have.
+priv fn bodies(w: rgraphd.query.World, r: u64, f: u32, ts: Vec<str>, mut out: Map<u32, u32>) {
+    let s: view rgraphd.snap.Snapshot = w.repos[r]
+    let file = s.file(f)
+    if file.lo == file.hi { return }
+    let text = w.body(r, f)
+    if text.len > 524288 { return }
+    let low = rgraphd.words.lower_all(text)
+    let b = low.view_of()
+    let inner = rgraphd.query.Inner.new(s, file)
+    for k in 0..ts.len() {
+        let t: [u8] = ts[k]
+        let at: u64 = 0
+        let line: u32 = 1
+        let seen: u64 = 0
+        while at < b.len {
+            let p = std.bytes.find(b, at, b.len, t)
+            if p >= b.len { break }
+            if starts_word(text, 0, p) {
+                line += std.bytes.count_byte(b[seen..p], '\n').to_u32()
+                seen = p
+                let id = inner.at(s, line)
+                if id != rgraphd.snap.NONE {
+                    let old: u32 = if out.lookup(id) is .Some(x) { x } else { 0 }
+                    out.insert(id, old | (1 << k.to_u32()))
+                }
+                // One hit in a line is enough.
+                at = std.bytes.find_byte(b, p, b.len, '\n')
+            } else {
+                at = p + 1
+            }
+        }
+    }
+}
+
+/// The line that has the most of the words; the first of those.
+priv fn best_line(text: [u8], ts: Vec<str>) -> u32 {
+    let best: u32 = 1
+    let most: u64 = 0
+    let at: u64 = 0
+    let line: u32 = 0
+    let low = rgraphd.words.lower_all(text)
+    while at < text.len && line < 5000 {
+        let e = std.bytes.find_byte(text, at, text.len, '\n')
+        line += 1
+        let n: u64 = 0
+        for t in ts { if std.bytes.find(low.view_of(), at, e, t) < e { n += 1 } }
+        if n > most {
+            most = n
+            best = line
+            if n == ts.len() { break }
+        }
+        at = e + 1
+    }
+    best
+}
+
+/// Takes the best hits in order, at most `cap` of a file while others are left.
+priv fn pick(w: rgraphd.query.World, hits: Vec<Found>, limit: u64, cap: u32, mut out: Vec<Found>) {
+    // Sorting only what can matter.
+    let most: f32 = 0.0
+    for h in hits { if h.score > most { most = h.score } }
+    let near: Vec<Found> = []
+    let floor = most * 0.5
+    while true {
+        near.clear()
+        for h in hits { if h.score >= floor { near.push(h) } }
+        if near.len() >= limit * 12 || near.len() == hits.len() { break }
+        floor = if floor > most * 0.05 { floor * 0.6 } else { 0.0 }
+    }
+    std.slice.sort_by(mut near) { a, b =>
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater }
+        else if a.repo != b.repo { if a.repo < b.repo { .Less } else { .Greater } }
+        else if a.id < b.id { .Less } else if a.id > b.id { .Greater } else { .Equal }
+    }
+    let used: Map<(u32, u32), u32> = Map.new()
+    let later: Vec<Found> = []
+    for h in near {
+        if out.len() == limit { return }
+        let key = (h.repo, w.repos[h.repo.to_u64()].node(h.id).file)
+        let n: u32 = if used.lookup(key) is .Some(x) { x } else { 0 }
+        if n >= cap {
+            later.push(h)
+            continue
+        }
+        used.insert(key, n + 1)
+        out.push(h)
+    }
+    for h in later { if out.len() < limit { out.push(h) } }
+}

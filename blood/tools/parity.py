@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Compares the answers of two running daemons, call by call.
+"""Checks that one daemon's answers have every field that another one's have, call by call.
 
 usage: parity.py RUST_DIR BLOOD_DIR [CALLS_PER_REPO] [SEED]
 
 Both must track the same repositories at the same commits. Arguments come from the first daemon's
-own answers, so the calls are about symbols and files that exist.
+own answers, so the calls are about symbols and files that exist. The answers themselves differ:
+the Blood build finds more callers and ranks tasks in another way.
 """
 import collections, json, random, socket, sys
 
@@ -35,81 +36,43 @@ def strings(v, key, out):
             strings(x, key, out)
 
 
-def diff(a, b, at=""):
-    if type(a) != type(b) and not (isinstance(a, (int, float)) and isinstance(b, (int, float))):
-        return f"{at}: {str(a)[:80]!r} / {str(b)[:80]!r}"
+def lacks(a, b, at=""):
+    """The first field of `a` that `b` lacks or has with another type."""
+    if isinstance(a, bool) != isinstance(b, bool) or isinstance(a, (int, float)) != isinstance(b, (int, float)):
+        return f"{at}: {str(a)[:60]!r} / {str(b)[:60]!r}"
     if isinstance(a, dict):
-        if a.keys() != b.keys():
-            return f"{at}: keys {sorted(a.keys() ^ b.keys())}"
-        for k in a:
-            if d := diff(a[k], b[k], f"{at}.{k}"):
+        if not isinstance(b, dict):
+            return f"{at}: no object"
+        # Under `by_file` the names are paths.
+        for k in a if not at.endswith("by_file") else ():
+            if k not in b:
+                return f"{at}.{k}"
+            if d := lacks(a[k], b[k], f"{at}.{k}"):
                 return d
     elif isinstance(a, list):
-        for i, (x, y) in enumerate(zip(a, b)):
-            if d := diff(x, y, f"{at}[{i}]"):
-                return d
-        if len(a) != len(b):
-            return f"{at}: length {len(a)} / {len(b)}"
-    elif a != b:
-        return f"{at}: {str(a)[:80]!r} / {str(b)[:80]!r}"
-
-
-def ranked(v):
-    """What must be equal when only the order among equal scores differs."""
-    if isinstance(v, list) and v and all(isinstance(x, dict) and "score" in x for x in v):
-        low = min(x["score"] for x in v)
-        # Of the results with the lowest score, the limit may have cut any.
-        return [[x["score"] for x in v], sorted(json.dumps(x, sort_keys=True) for x in v if x["score"] > low)]
-    if isinstance(v, dict):
-        return {k: ranked(x) for k, x in v.items()}
-    return [ranked(x) for x in v] if isinstance(v, list) else v
-
-
-def loose(tool, a, b):
-    """True when the answers have the same content, apart from orders that the Rust build leaves open."""
-    if tool in ("search_symbols", "explore", "smart_context"):
-        a, b = dict(a), dict(b)
-        if len(a.get("lines", [])) != len(b.get("lines", [])):
-            return False
-        a.pop("lines", None), b.pop("lines", None)  # Without scores; `check` compares the long form.
-        # Neighbours follow the order of the symbols, and so does which of them get their source.
-        for v in (a, b):
-            for x in v.get("symbols", []) + v.get("focus_symbols", []):
-                x.pop("source", None)
-        a.pop("neighbors", None), b.pop("neighbors", None)
-        return ranked(a) == ranked(b)
-    if tool == "get_editing_context":
-        x, y = a.pop("external_callers"), b.pop("external_callers")
-        return a == b and len(x) == len(y) and (len(x) == 30 or sorted(x) == sorted(y))
-    if tool == "get_repo_outline":
-        key = lambda r: r["repo"]
-        return sorted(a["repos"], key=key) == sorted(b["repos"], key=key)
-    if tool == "search_text":
-        x, y = ([json.dumps(m, sort_keys=True) for m in v["matches"]] for v in (a, b))
-        # Both stop at 1,000 matches, which may be in the middle of equally good files.
-        return a["count"] == b["count"] and (a["count"] == 1000 or sorted(x) == sorted(y))
-    return False
+        if not isinstance(b, list):
+            return f"{at}: no list"
+        if a and b:
+            return lacks(a[0], b[0], f"{at}[]")
+    elif isinstance(a, str) and not isinstance(b, str):
+        return f"{at}: no text"
 
 
 def main():
     a, b = Daemon(sys.argv[1]), Daemon(sys.argv[2])
     n = int(sys.argv[3]) if len(sys.argv) > 3 else 60
     rng = random.Random(int(sys.argv[4]) if len(sys.argv) > 4 else 1)
-    same, order, total, refused, shown = (collections.Counter() for _ in range(5))
+    same, total, refused, shown = (collections.Counter() for _ in range(4))
 
     def check(tool, args):
-        if tool == "search_symbols" and args.get("compact"):
-            check(tool, {**args, "compact": False})
         x, y = a.call(tool, args), b.call(tool, args)
-        d = None if x == y else f"{x[0]}/{y[0]} {diff(x[1], y[1])}"
+        d = f"{x[0]} / {y[0]}: {str(y[1])[:100]}" if x[0] == "ok" != y[0] else lacks(x[1], y[1]) if x[0] == "ok" else None
         total[tool] += 1
         same[tool] += d is None
         refused[tool] += x[0] == "error"
-        if d and x[0] == y[0] == "ok" and loose(tool, x[1], y[1]):
-            order[tool] += 1
-        elif d and shown[tool] < 3:
+        if d and shown[tool] < 4:
             shown[tool] += 1
-            print(f"DIFF {tool} {json.dumps(args)}\n     {d}")
+            print(f"LACKS {tool} {json.dumps(args)}\n     {d}")
 
     for tool in ("tool_profile", "get_repo_outline"):
         check(tool, {})
@@ -149,11 +112,11 @@ def main():
             check("search_text", {"query": s, "limit": 10000, **at})
             for t in ("explore", "smart_context"):
                 check(t, {"task": f"{s} {s2} config", **at})
-    print(f"{'':24} identical  other order  different  (of them, refused calls)")
+    print(f"{'':24} complete  incomplete  (of them, refused calls)")
     for t in [*sorted(total), None]:
-        i, o, n, e = (c[t] if t else sum(c.values()) for c in (same, order, total, refused))
-        print(f"{t or 'all':24} {i:9} {o:12} {n - i - o:10} {e:10}")
-    sys.exit(sum(total.values()) != sum(same.values()) + sum(order.values()))
+        i, n, e = (c[t] if t else sum(c.values()) for c in (same, total, refused))
+        print(f"{t or 'all':24} {i:8} {n - i:11} {e:10}")
+    sys.exit(total != same)
 
 
 main()

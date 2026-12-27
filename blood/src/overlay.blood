@@ -25,6 +25,9 @@ pub fn Overlay.hides(o: Overlay, file: u32) -> bool { o.on && o.gone[file.to_u64
 
 priv fn hash(b: [u8]) -> git.Oid { git.Oid.hash_object(.Sha1, .Blob, b) }
 
+/// A file that isn't text by its name: not worth looking at.
+priv fn plain(path: str) -> bool { rgraphd.grammar.lang_of(path) == 0 && rgraphd.grammar.is_binary(path) }
+
 /// A file of the worktree that may differ from the snapshot. `oid` is its content by Git's index,
 /// or `.None` when the file changed since.
 struct Suspect { path: str, file: u32, oid: Option<git.Oid> }
@@ -62,10 +65,14 @@ priv fn scan(s: rgraphd.snap.Snapshot, root: str, repo: git.Repo) -> Option<Scan
         let e = at
         at += (hi - at) / 8 * 8 + 8
         let name = std.text.from_utf8_slice(b[lo..hi]) catch { _ => continue }
-        if rgraphd.grammar.lang_of(name) == 0 || rgraphd.index.ignored_path(name) { continue }
+        if rgraphd.index.ignored_path(name) { continue }
         // Both lists are sorted by path.
         while f < n && std.slice.cmp(s.file_path(f.to_u32()), b[lo..hi]) is .Less { f += 1 }
         let file = if f < n && std.bytes.eq(s.file_path(f.to_u32()), b[lo..hi]) { f.to_u32() } else { rgraphd.snap.NONE }
+        if plain(name) {
+            if file != rgraphd.snap.NONE { out.gone[file.to_u64()] = false }
+            continue
+        }
         let oid = rgraphd.cache.oid_at(b, e + 40)
         let same = file != rgraphd.snap.NONE && rgraphd.cache.oid_at(s.oid(file), 0) == oid
         // Git leaves these files alone: marked unchanged, or outside a sparse checkout.
@@ -145,7 +152,7 @@ priv fn compare(s: rgraphd.snap.Snapshot, root: str, repo: git.Repo, mut gone: V
     }
     let options = git.status.Options { include_untracked: false }
     for e in git.status.status(repo, options)? {
-        if rgraphd.grammar.lang_of(e.path) == 0 || rgraphd.index.ignored_path(e.path) { continue }
+        if plain(e.path) || rgraphd.index.ignored_path(e.path) { continue }
         let f = s.find_file(e.path)
         if f != rgraphd.snap.NONE { gone[f.to_u64()] = true }
         texts.remove(e.path)
@@ -172,7 +179,10 @@ priv fn assemble(s: rgraphd.snap.Snapshot, root: str, move gone: Vec<bool>, move
     let w = rgraphd.parse.Walker.new()
     for i in 0..o.changed.len() {
         let path = o.changed[i].path.clone()
-        let f = w.extract(rgraphd.grammar.lang_of(path), o.changed[i].text)
+        let lang = rgraphd.grammar.lang_of(path)
+        if !rgraphd.index.searchable(lang, o.changed[i].text) { o.changed[i].text = [] }
+        if lang == 0 { continue }
+        let f = w.extract(lang, o.changed[i].text)
         let old: Set<str> = Set.new()
         let new: Set<str> = Set.new()
         let id = s.find_file(path)

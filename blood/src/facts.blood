@@ -2,7 +2,7 @@
 namespace rgraphd.facts
 
 /// Bump when the extractor's output changes.
-pub const VERSION: u32 = 3
+pub const VERSION: u32 = 5
 
 pub const NONE: u32 = 0xFFFFFFFF
 
@@ -27,6 +27,7 @@ pub const CONST: u8 = 9
 pub const TYPE_ALIAS: u8 = 10
 pub const FIELD: u8 = 11
 pub const MACRO: u8 = 12
+pub const VARIANT: u8 = 13
 
 // Edge kinds, as stored in a snapshot.
 pub const CALLS: u32 = 1
@@ -35,9 +36,15 @@ pub const IMPLEMENTS: u32 = 3
 pub const OVERRIDES: u32 = 4
 pub const IMPORTS: u32 = 5
 pub const CONTAINS: u32 = 6
+/// Only in facts: a name passed to a call. It becomes a reference if it turns out to be a function.
+pub const VALUE: u32 = 7
+/// Only in facts: a struct that another one takes its methods from, as Go does.
+pub const EMBEDS: u32 = 8
 
 pub const EXPORTED: u8 = 1
 pub const IS_TEST: u8 = 2
+/// A field, variant, constant or interface method: listed, but calls by bare name never mean it.
+pub const MEMBER: u8 = 4
 
 @derive(Copy)
 pub struct Sym {
@@ -45,6 +52,8 @@ pub struct Sym {
     pub parent: Span
     pub sig: Span
     pub doc: Span
+    /// Note (see `rgraphd.infer`) of the type that a function returns or a field, constant or alias has.
+    pub ty: Span
     pub start: u32
     pub end: u32
     pub kind: u8
@@ -68,10 +77,10 @@ pub struct Facts {
     pub imports: Vec<Import> = []
     pub names: Vec<Span> = []
     pub refs: Vec<Ref> = []
-    /// `use a as b` and type aliases: name, then what it stands for.
+    /// `use a as b`: name, then what it stands for.
     pub aliases: Vec<Pair> = []
-    /// Functions and the type they return.
-    pub returns: Vec<Pair> = []
+    /// Fields that only an assignment tells of, as `Type::field`, and the note of their type.
+    pub fields: Vec<Pair> = []
 }
 
 pub fn Facts.str(f: Facts, s: Span) -> [u8] { f.txt.view_of()[s.lo.to_u64()..s.hi.to_u64()] }

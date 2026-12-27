@@ -1,12 +1,15 @@
 /// Joins the facts of every file into one graph and lays it out as a snapshot.
 ///
-/// A snapshot is a header and twelve arrays, each starting at a multiple of 8 bytes, that can be
-/// used straight from the page cache. The layout, and the order of everything in it, is the one
-/// `crates/rgraphd/src/store.rs` defines: both builds read each other's files.
+/// A snapshot is a header and fourteen arrays, each starting at a multiple of 8 bytes, that can be
+/// used straight from the page cache. The first twelve are as in the Rust build's `store.rs`, but
+/// an edge is there once for each line, and the top bit of its line says that it is a guess.
 namespace rgraphd.graph
 
-pub const SCHEMA: u32 = 1
-pub const HEADER_LEN: u64 = 232
+pub const SCHEMA: u32 = 2
+pub const PARTS: u64 = 14
+pub const HEADER_LEN: u64 = 264
+/// Set in an edge's line when only the name fits.
+pub const GUESS: u32 = rgraphd.link.GUESS
 
 priv const NONE: u32 = 0xFFFFFFFF
 
@@ -32,7 +35,7 @@ priv fn fnv_lower(b: [u8]) -> u64 {
 pub fn module_hash(path: [u8]) -> u64 { fnv(fnv(FNV_START, b"\0path:"), path) }
 
 /// Every distinct string once, numbered in the order they came.
-struct Pool {
+pub struct Pool {
     data: std.bytes.Bytes
     offs: Vec<u32>
     hashes: Vec<u64>
@@ -40,7 +43,7 @@ struct Pool {
     mask: u64
 }
 
-fn Pool.new(bits: u64) -> Pool {
+pub fn Pool.new(bits: u64) -> Pool {
     Pool {
         data: std.bytes.Bytes.new(), offs: [0], hashes: [],
         slots: Vec.filled<u32>(1 << bits, NONE), mask: (1 << bits) - 1,
@@ -48,12 +51,12 @@ fn Pool.new(bits: u64) -> Pool {
 }
 
 @inline(always)
-fn Pool.get(p: Pool, id: u32) -> [u8] {
+pub fn Pool.get(p: Pool, id: u32) -> [u8] {
     let i = id.to_u64()
     p.data.view_of()[p.offs[i].to_u64()..p.offs[i + 1].to_u64()]
 }
 
-fn Pool.len(p: Pool) -> u64 { p.hashes.len() }
+pub fn Pool.len(p: Pool) -> u64 { p.hashes.len() }
 
 /// The slot that holds `b`, or the empty one where it belongs.
 @inline
@@ -68,9 +71,9 @@ priv fn Pool.slot(p: Pool, h: u64, b: [u8]) -> u64 {
     at
 }
 
-fn Pool.find(p: Pool, b: [u8]) -> u32 { p.slots[p.slot(std.hash.wyhash(b, 0), b)] }
+pub fn Pool.find(p: Pool, b: [u8]) -> u32 { p.slots[p.slot(std.hash.wyhash(b, 0), b)] }
 
-fn Pool.add(mut p: Pool, b: [u8]) -> u32 {
+pub fn Pool.add(mut p: Pool, b: [u8]) -> u32 {
     let h = std.hash.wyhash(b, 0)
     let at = p.slot(h, b)
     if p.slots[at] != NONE { return p.slots[at] }
@@ -94,54 +97,7 @@ priv fn Pool.grow(mut p: Pool) {
     }
 }
 
-/// `xs[i]`, or `NONE` past the end.
-@inline(always)
-priv fn at_or(xs: [u32], i: u32) -> u32 { if i.to_u64() < xs.len { xs[i.to_u64()] } else { NONE } }
-
-@derive(Copy)
-priv struct Edge { priv from: u32, priv to: u32, priv kind_line: u32 }
-
 pub struct Built { pub bytes: std.bytes.Bytes, pub files: u64, pub nodes: u64, pub edges: u64 }
-
-/// What `resolve` looks things up in. Lists are indexed by a string's number in `pool`.
-struct Names {
-    pool: Pool
-    /// First symbol with this name, and how many there are.
-    first: Vec<u32>
-    count: Vec<u32>
-    /// First symbol with this qualified name.
-    qual: Vec<u32>
-    /// The symbol of this name in the file being resolved, which `here_file` tells.
-    here: Vec<u32>
-    here_file: Vec<u32>
-    /// The last file that imports this name.
-    imported: Vec<u32>
-    scratch: std.bytes.Bytes
-}
-
-fn Names.resolve(mut n: Names, name: [u8], has_qual: bool, qual: [u8], file: u32) -> u32 {
-    // 1. `Type::method`, `Trait::method` or `mod::func`.
-    if has_qual && !std.bytes.starts_with(qual, b"@ret:") {
-        n.scratch.clear()
-        n.scratch.push_bytes(qual)
-        n.scratch.push_str("::")
-        n.scratch.push_bytes(name)
-        let q = n.pool.find(n.scratch.view_of())
-        if q != NONE && n.qual[q.to_u64()] != NONE { return n.qual[q.to_u64()] }
-        // A known type without that method: don't guess at another type's.
-        let t = n.pool.find(qual)
-        if t != NONE && n.count[t.to_u64()] > 0 { return NONE }
-    }
-    let id = n.pool.find(name)
-    if id == NONE { return NONE }
-    let i = id.to_u64()
-    // 2. Defined in the same file.
-    if n.here_file[i] == file { return n.here[i] }
-    // 3. The only one, or one that the file imports. Common names like `new` stay unresolved.
-    let c = n.count[i]
-    if c == 1 || (c > 0 && c <= 8 && n.imported[i] == file) || (has_qual && c > 0 && c <= 4) { return n.first[i] }
-    NONE
-}
 
 /// Builds the snapshot of `entries`, which are sorted by path. `facts_of[i]` is the index of the
 /// facts of file `i`, or `NONE` when it couldn't be read.
@@ -157,14 +113,14 @@ pub fn build(commit: [u8; 20], entries: [Entry], facts: [rgraphd.facts.Facts], f
     let import_keys: Vec<(u64, u32)> = [(fnv(FNV_START, b"\0module-import-index-v2"), NONE)]
     let sym_name: Vec<u32> = Vec.with_capacity<u32>(total)
     let sym_qual: Vec<u32> = Vec.with_capacity<u32>(total)
+    let sym_kind: Vec<(u8, u8)> = Vec.with_capacity<(u8, u8)>(total)
     let starts: Vec<u32> = [0]
     let qual = std.bytes.Bytes.new()
     let paths: Map<str, u32> = Map.new()
     for i in 0..entries.len() { paths.insert(entries[i].path.clone(), i.to_u32()) }
-    // Type aliases and return types, by name; the first one wins.
-    let types = Pool.new(12)
-    let alias: Vec<u32> = []
-    let returns: Vec<u32> = []
+    let modules: Vec<u32> = []
+    // For each file, the symbol that stands for its code outside of all others.
+    let top: Vec<u32> = []
 
     for i in 0..entries.len() {
         let e = entries[i]
@@ -173,6 +129,7 @@ pub fn build(commit: [u8; 20], entries: [Entry], facts: [rgraphd.facts.Facts], f
         path_keys.push((fnv(FNV_START, path), i.to_u32()))
         let start = sym_name.len().to_u32()
         let lines: u32 = 0
+        let outer = NONE
         if facts_of[i] != NONE {
             let f = facts[facts_of[i].to_u64()]
             lines = f.lines
@@ -201,20 +158,38 @@ pub fn build(commit: [u8; 20], entries: [Entry], facts: [rgraphd.facts.Facts], f
                 name_keys.push((fnv_lower(name), id))
                 sym_name.push(name_id)
                 sym_qual.push(qual_id)
+                sym_kind.push((s.kind, s.flags))
             }
             for m in f.imports {
+                let to = NONE
                 if e.lang >= rgraphd.grammar.TYPESCRIPT && e.lang <= rgraphd.grammar.JAVASCRIPT {
                     if module(e.path, f.str(m.path), paths) is .Some(t) {
                         import_keys.push((module_hash(entries[t.to_u64()].path), i.to_u32()))
+                        to = t
                     }
                 }
+                modules.push(to)
                 for k in m.names_lo.to_u64()..m.names_hi.to_u64() {
                     import_keys.push((fnv(FNV_START, f.str(f.names[k])), i.to_u32()))
                 }
             }
-            for p in f.aliases { put(mut types, mut alias, f.str(p.key), f.str(p.value)) }
-            for p in f.returns { put(mut types, mut returns, f.str(p.key), f.str(p.value)) }
+            for r in f.refs {
+                if r.from != NONE || r.kind == rgraphd.facts.IMPLEMENTS { continue }
+                // Named after the file; last, since symbols are in the order they start.
+                outer = sym_name.len().to_u32()
+                let slash = rgraphd.text.rfind_byte(path, rgraphd.text.R { lo: 0, hi: path.len }, '/')
+                let name = path[if slash < path.len { slash + 1 } else { 0 }..path.len]
+                let name_id = pool.add(name)
+                for v in [i.to_u32(), name_id, name_id, 0, 0, 1, f.lines] { nodes.push_u32_le(v) }
+                nodes.push_u32_le(rgraphd.facts.MODULE.to_u32() | (rgraphd.facts.MEMBER.to_u32() << 8))
+                name_keys.push((fnv_lower(name), outer))
+                sym_name.push(name_id)
+                sym_qual.push(name_id)
+                sym_kind.push((rgraphd.facts.MODULE, rgraphd.facts.MEMBER))
+                break
+            }
         }
+        top.push(outer)
         starts.push(sym_name.len().to_u32())
         files.push_u32_le(path_id)
         files.push_u32_le(start)
@@ -224,25 +199,23 @@ pub fn build(commit: [u8; 20], entries: [Entry], facts: [rgraphd.facts.Facts], f
         files.push_u32_le(e.lang.to_u32())
     }
 
-    let count = pool.len()
-    let n = Names {
-        pool: pool, first: Vec.filled<u32>(count, NONE), count: Vec.filled<u32>(count, 0), qual: Vec.filled<u32>(count, NONE),
-        here: Vec.filled<u32>(count, NONE), here_file: Vec.filled<u32>(count, NONE), imported: Vec.filled<u32>(count, NONE),
-        scratch: std.bytes.Bytes.new(),
+    let count = sym_name.len()
+    let l = rgraphd.link.Linker.new(move pool, entries, facts, facts_of, starts, move sym_name, move sym_qual, move sym_kind, move modules, paths)
+    let loose: Vec<(u32, u32, u32)> = []
+    let edges = l.link(facts, facts_of, starts, top, mut loose)
+    std.slice.sort_unstable(mut loose)
+    let open = std.bytes.Bytes.with_capacity(loose.len() * 12)
+    for i in 0..loose.len() {
+        if i > 0 && loose[i] == loose[i - 1] { continue }
+        open.push_u32_le(loose[i].0)
+        open.push_u32_le(loose[i].1)
+        open.push_u32_le(loose[i].2)
     }
-    for id in 0..sym_name.len() {
-        let a = sym_name[id].to_u64()
-        if n.count[a] == 0 { n.first[a] = id.to_u32() }
-        n.count[a] += 1
-        let q = sym_qual[id].to_u64()
-        if n.qual[q] == NONE { n.qual[q] = id.to_u32() }
-    }
-    let edges = link(mut n, entries.len(), facts, facts_of, starts, sym_name, types, alias, returns)
 
     let forward = std.bytes.Bytes.new()
-    let forward_offs = lay_out(edges, sym_name.len(), false, mut forward)
+    let forward_offs = lay_out(edges, count, false, mut forward)
     let reverse = std.bytes.Bytes.new()
-    let reverse_offs = lay_out(edges, sym_name.len(), true, mut reverse)
+    let reverse_offs = lay_out(edges, count, true, mut reverse)
 
     let imports_at = std.bytes.Bytes.new()
     let importers = std.bytes.Bytes.new()
@@ -261,83 +234,15 @@ pub fn build(commit: [u8; 20], entries: [Entry], facts: [rgraphd.facts.Facts], f
     }
 
     let edge_count = forward.len() / 8
-    let bytes = write(commit, n.pool, files, nodes, forward_offs, forward, reverse_offs, reverse,
-        keys(mut name_keys), keys(mut path_keys), imports_at, importers)
-    Built { bytes: bytes, files: entries.len(), nodes: sym_name.len(), edges: edge_count }
-}
-
-priv fn put(mut types: Pool, mut to: Vec<u32>, key: [u8], value: [u8]) {
-    let k = types.add(key).to_u64()
-    let v = types.add(value)
-    while to.len() <= k { to.push(NONE) }
-    if to[k] == NONE { to[k] = v }
-}
-
-/// Resolves the references of every file to edges.
-priv fn link(
-    mut n: Names, file_count: u64, facts: [rgraphd.facts.Facts], facts_of: [u32], starts: [u32], sym_name: [u32],
-    types: Pool, alias: [u32], returns: [u32],
-) -> Vec<Edge> {
-    let edges: Vec<Edge> = []
-    for i in 0..file_count {
-        if facts_of[i] == NONE { continue }
-        let f = facts[facts_of[i].to_u64()]
-        let file = i.to_u32()
-        for id in starts[i]..starts[i + 1] {
-            let a = sym_name[id.to_u64()].to_u64()
-            n.here[a] = id
-            n.here_file[a] = file
-        }
-        for m in f.names {
-            let id = n.pool.find(f.str(m))
-            if id != NONE { n.imported[id.to_u64()] = file }
-        }
-        for r in f.refs {
-            let target = f.str(r.target)
-            let kind_line = (r.kind << 28) | (r.line & 0x0FFFFFFF)
-            if r.from == NONE {
-                // `impl Trait for Type` stands outside any symbol; the edge starts at the type.
-                if r.kind != rgraphd.facts.IMPLEMENTS || r.qual.missing() { continue }
-                let t = n.pool.find(f.str(r.qual))
-                if t == NONE { continue }
-                let from = if n.here_file[t.to_u64()] == file { n.here[t.to_u64()] } else { n.first[t.to_u64()] }
-                if from == NONE { continue }
-                let to = n.resolve(target, false, b"", file)
-                if to != NONE { edges.push(Edge { from: from, to: to, kind_line: kind_line }) }
-                continue
-            }
-            let from = starts[i] + r.from
-            let to = if r.qual.missing() {
-                n.resolve(target, false, b"", file)
-            } else {
-                let q = f.str(r.qual)
-                let id = NONE
-                if std.bytes.starts_with(q, b"@ret:") {
-                    let fun = types.find(q[5..q.len])
-                    if fun != NONE { id = at_or(returns, fun) }
-                } else {
-                    id = types.find(q)
-                }
-                if id == NONE {
-                    n.resolve(target, true, q, file)
-                } else {
-                    for _ in 0..8 {
-                        let next = at_or(alias, id)
-                        if next == NONE { break }
-                        id = next
-                    }
-                    n.resolve(target, true, types.get(id), file)
-                }
-            }
-            if to != NONE && to != from { edges.push(Edge { from: from, to: to, kind_line: kind_line }) }
-        }
-    }
-    edges
+    let outline = overview(entries, facts, facts_of, starts, l.kinds, reverse_offs, reverse)
+    let bytes = write(commit, l.pool, files, nodes, forward_offs, forward, reverse_offs, reverse,
+        keys(mut name_keys), keys(mut path_keys), imports_at, importers, open, outline)
+    Built { bytes: bytes, files: entries.len(), nodes: count, edges: edge_count }
 }
 
 /// Groups edges by their start (or their end, for `reverse`), sorted, without repeats of the same
-/// end and kind. Returns where each group starts.
-priv fn lay_out(edges: [Edge], count: u64, reverse: bool, mut out: std.bytes.Bytes) -> std.bytes.Bytes {
+/// end, kind and line. Returns where each group starts.
+priv fn lay_out(edges: [rgraphd.link.Edge], count: u64, reverse: bool, mut out: std.bytes.Bytes) -> std.bytes.Bytes {
     let at: Vec<u32> = Vec.filled<u32>(count + 1, 0)
     for e in edges { at[(if reverse { e.to } else { e.from }).to_u64() + 1] += 1 }
     for i in 0..count { at[i + 1] += at[i] }
@@ -355,8 +260,7 @@ priv fn lay_out(edges: [Edge], count: u64, reverse: bool, mut out: std.bytes.Byt
         let hi = at[i + 1].to_u64()
         if hi - lo > 1 { sort_small(mut keys, lo, hi) }
         for j in lo..hi {
-            // The end and the kind are the top 36 bits.
-            if j > lo && (keys[j] >> 28) == (keys[j - 1] >> 28) { continue }
+            if j > lo && keys[j] == keys[j - 1] { continue }
             out.push_u32_le((keys[j] >> 32).to_u32())
             out.push_u32_le((keys[j] & 0xFFFFFFFF).to_u32())
         }
@@ -399,7 +303,7 @@ priv fn keys(mut xs: Vec<(u64, u32)>) -> std.bytes.Bytes {
 }
 
 /// The file that a relative import means.
-priv fn module(importer: str, spec: [u8], paths: Map<str, u32>) -> Option<u32> {
+pub fn module(importer: str, spec: [u8], paths: Map<str, u32>) -> Option<u32> {
     let dots = std.bytes.eq(spec, b".") || std.bytes.eq(spec, b"..")
     if !dots && !std.bytes.starts_with(spec, b"./") && !std.bytes.starts_with(spec, b"../") { return .None }
     let from: [u8] = importer
@@ -443,15 +347,15 @@ priv fn module(importer: str, spec: [u8], paths: Map<str, u32>) -> Option<u32> {
 
 priv fn write(
     commit: [u8; 20], pool: Pool, files: [u8], nodes: [u8], forward_offs: [u8], forward: [u8], reverse_offs: [u8],
-    reverse: [u8], names: [u8], paths: [u8], imports_at: [u8], importers: [u8],
+    reverse: [u8], names: [u8], paths: [u8], imports_at: [u8], importers: [u8], open: [u8], outline: [u8],
 ) -> std.bytes.Bytes {
     let offs = std.bytes.Bytes.with_capacity(pool.offs.len() * 4)
     for o in pool.offs { offs.push_u32_le(o) }
-    let sizes: [u64; 12] = [
+    let sizes: [u64; 14] = [
         pool.data.len(), offs.len(), files.len, nodes.len, forward_offs.len, forward.len, reverse_offs.len,
-        reverse.len, names.len, paths.len, imports_at.len, importers.len,
+        reverse.len, names.len, paths.len, imports_at.len, importers.len, open.len, outline.len,
     ]
-    let item: [u64; 12] = [1, 4, 40, 32, 4, 8, 4, 8, 16, 16, 16, 4]
+    let item: [u64; 14] = [1, 4, 40, 32, 4, 8, 4, 8, 16, 16, 16, 4, 12, 1]
     let size = HEADER_LEN
     for s in sizes { size = (size + 7) / 8 * 8 + s }
     let out = std.bytes.Bytes.with_capacity(size)
@@ -461,7 +365,7 @@ priv fn write(
     out.push_bytes(commit)
     out.push_u32_le(0)
     let at = HEADER_LEN
-    for i in 0..12 {
+    for i in 0..PARTS {
         at = (at + 7) / 8 * 8
         out.push_u64_le(at)
         out.push_u64_le(sizes[i] / item[i])
@@ -479,10 +383,109 @@ priv fn write(
     section(mut out, paths)
     section(mut out, imports_at)
     section(mut out, importers)
+    section(mut out, open)
+    section(mut out, outline)
     out
 }
 
 priv fn section(mut out: std.bytes.Bytes, b: [u8]) {
     while out.len() % 8 != 0 { out.push_byte(0) }
     out.push_bytes(b)
+}
+
+/// Counts that describe the whole repository, as numbers: files, lines and symbols of each file
+/// kind, symbols of each symbol kind, tests, and the symbols and files that most others use.
+///
+/// Layout: `u32` count of file kinds, then for each a `u32` example file, files, lines, symbols;
+/// 16 `u32` symbol counts by kind; `u32` tests; `u32` count of symbols, then id and users of each;
+/// `u32` count of files, then number and users of each; `u32` count of top directories, then a file
+/// in each, the length of its name, files, symbols.
+priv fn overview(
+    entries: [Entry], facts: [rgraphd.facts.Facts], facts_of: [u32], starts: [u32], sym_kind: [(u8, u8)],
+    reverse_offs: [u8], reverse: [u8],
+) -> std.bytes.Bytes {
+    let kinds: Map<str, u32> = Map.new()
+    let rows: Vec<(u32, u32, u32, u32)> = []
+    let file_of: Vec<u32> = Vec.with_capacity<u32>(sym_kind.len)
+    let by_kind: [u32; 16] = [0; 16]
+    let tests: u32 = 0
+    for i in 0..entries.len {
+        let name = rgraphd.grammar.file_kind(entries[i].path, entries[i].lang)
+        let at = if kinds.lookup(name) is .Some(k) { k } else {
+            kinds.insert(name.clone(), rows.len().to_u32())
+            rows.push((i.to_u32(), 0, 0, 0))
+            rows.len().to_u32() - 1
+        }
+        let r = rows[at.to_u64()]
+        let lines: u32 = if facts_of[i] == NONE { 0 } else { facts[facts_of[i].to_u64()].lines }
+        rows[at.to_u64()] = (r.0, r.1 + 1, r.2 + lines, r.3 + starts[i + 1] - starts[i])
+        for _ in starts[i]..starts[i + 1] { file_of.push(i.to_u32()) }
+    }
+    for k in sym_kind {
+        by_kind[(k.0 & 15).to_u64()] += 1
+        if k.1 & rgraphd.facts.IS_TEST != 0 { tests += 1 }
+    }
+    // Users outside tests, each counted once; for files, other files.
+    let symbols: Vec<(u32, u32)> = []
+    let used: Vec<u32> = Vec.filled<u32>(entries.len, 0)
+    let mark: Vec<u32> = Vec.filled<u32>(entries.len, NONE)
+    for f in 0..entries.len {
+        for id in starts[f]..starts[f + 1] {
+            let lo = std.bytes.load_u32_le(reverse_offs, id.to_u64() * 4).to_u64()
+            let hi = std.bytes.load_u32_le(reverse_offs, id.to_u64() * 4 + 4).to_u64()
+            let n: u32 = 0
+            let last = NONE
+            for e in lo..hi {
+                let from = std.bytes.load_u32_le(reverse, e * 8)
+                let line = std.bytes.load_u32_le(reverse, e * 8 + 4)
+                if from == last || line & GUESS != 0 || sym_kind[from.to_u64()].1 & rgraphd.facts.IS_TEST != 0 { continue }
+                last = from
+                n += 1
+                let g = file_of[from.to_u64()].to_u64()
+                if g != f && mark[g] != f.to_u32() {
+                    mark[g] = f.to_u32()
+                    used[f] += 1
+                }
+            }
+            if n > 2 && sym_kind[id.to_u64()].1 & rgraphd.facts.IS_TEST == 0 { symbols.push((n, id)) }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(rows.len().to_u32())
+    for r in rows { for v in [r.0, r.1, r.2, r.3] { out.push_u32_le(v) } }
+    for v in by_kind { out.push_u32_le(v) }
+    out.push_u32_le(tests)
+    top(mut out, mut symbols)
+    let files: Vec<(u32, u32)> = []
+    for f in 0..entries.len { if used[f] > 1 { files.push((used[f], f.to_u32())) } }
+    top(mut out, mut files)
+    // Files are sorted by path, but `a-b/x` sorts before `a/x`, so a directory can come back.
+    let dirs: Vec<(str, u32, u32, u32)> = []
+    for i in 0..entries.len {
+        let p: [u8] = entries[i].path
+        let top = std.text.from_utf8_lossy(p[0..std.bytes.find_byte(p, 0, p.len, '/')])
+        let k = dirs.len()
+        while k > 0 && dirs[k - 1].0 != top { k -= 1 }
+        if k == 0 {
+            dirs.push((top, i.to_u32(), 0, 0))
+            k = dirs.len()
+        }
+        dirs[k - 1].2 += 1
+        dirs[k - 1].3 += starts[i + 1] - starts[i]
+    }
+    dirs.sort_by() { x, y => std.text.cmp(x.0, y.0) }
+    out.push_u32_le(dirs.len().to_u32())
+    for d in dirs { for v in [d.1, d.0.len().to_u32(), d.2, d.3] { out.push_u32_le(v) } }
+    out
+}
+
+/// Writes the ten entries with the highest count.
+priv fn top(mut out: std.bytes.Bytes, mut xs: Vec<(u32, u32)>) {
+    std.slice.sort_by(mut xs) { a, b => if a.0 > b.0 || (a.0 == b.0 && a.1 < b.1) { .Less } else if a == b { .Equal } else { .Greater } }
+    let n = std.num.min(xs.len(), 10)
+    out.push_u32_le(n.to_u32())
+    for i in 0..n {
+        out.push_u32_le(xs[i].1)
+        out.push_u32_le(xs[i].0)
+    }
 }

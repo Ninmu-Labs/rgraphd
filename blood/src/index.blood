@@ -27,7 +27,7 @@ priv fn walk_tree(mut store: git.object.Store, tree: git.Oid, prefix: str, mut o
             walk_tree(mut store, e.oid, path, mut out)?
         } else if e.is_file() {
             let lang = rgraphd.grammar.lang_of(path)
-            if lang != 0 { out.push(rgraphd.graph.Entry { path: path, oid: raw(e.oid), lang: lang }) }
+            out.push(rgraphd.graph.Entry { path: path, oid: raw(e.oid), lang: lang })
         }
     }
 }
@@ -40,7 +40,7 @@ pub fn head(root: str) -> Option<git.Oid> needs { std.sys.Fs } {
     git.refs.resolve_head(repo) catch { _ => .None }
 }
 
-/// The source files of `HEAD`, sorted by path.
+/// The files of `HEAD`, sorted by path. Only those in a known language have symbols.
 pub fn list(repo: git.Repo) -> Listing needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     let .Some(head) = git.refs.resolve_head(repo)? else { fail git.Error.ObjectNotFound }
     let store = git.object.Store.open(repo)?
@@ -65,14 +65,22 @@ pub struct Done { pub stats: Stats, pub snapshot: str, pub segment: str }
 
 /// Larger files are generated or minified: they stay out of the text index.
 priv const MAX_TEXT: u64 = 2097152
+/// The same for files that aren't code, such as data and lock files.
+priv const MAX_OTHER: u64 = 262144
+
+/// Whether a file's content belongs in the text index.
+pub fn searchable(lang: u8, b: [u8]) -> bool {
+    if lang != 0 { return b.len <= MAX_TEXT }
+    b.len <= MAX_OTHER && std.bytes.find_byte(b, 0, std.num.min(b.len, 8192), 0) == std.num.min(b.len, 8192)
+}
 
 /// What a file still needs.
 @derive(Copy)
 priv struct Job { priv entry: u32, priv parse: bool, priv words: bool }
 
-struct Read { of: u32, facts: rgraphd.facts.Facts, text: Vec<u8>, doc: u32 }
+struct Read { of: u32, facts: rgraphd.facts.Facts, doc: u32 }
 
-struct Part { done: Vec<Read>, words: rgraphd.words.Collector, records: std.bytes.Bytes }
+struct Part { done: Vec<Read>, words: rgraphd.words.Collector, records: std.bytes.Bytes, failed: Option<std.sys.IoError> }
 
 priv enum Wrote {
     Graph { built: rgraphd.graph.Built }
@@ -96,6 +104,10 @@ pub fn run(
     let texts: Set<git.Oid> = Set.new()
     for i in 0..l.entries.len() {
         let oid = git.Oid.from_sha1(l.entries[i].oid)
+        if l.entries[i].lang == 0 && rgraphd.grammar.is_binary(l.entries[i].path) {
+            facts_of.push(rgraphd.facts.NONE)
+            continue
+        }
         let key = (oid, l.entries[i].lang)
         if seen.lookup(key) is .Some(j) {
             facts_of.push(j)
@@ -119,18 +131,21 @@ pub fn run(
     let todo: Vec<u32> = []
     for i in 0..jobs.len() { if jobs[i].parse || jobs[i].words { todo.push(i.to_u32()) } }
     let parts: Vec<Part> = []
+    let end = std.sync.Atomic.new(0u64)
+    std.sys.Fs.remove(rgraphd.words.part_of(segment)) catch { _ => () }
     if todo.len() > 0 {
         let next = std.sync.Atomic.new(0u64)
-        parts = std.tasks.run_workers(workers) { _w => read_files(repo, l.entries, jobs, todo, next) }
+        parts = std.tasks.run_workers(workers) { _w => read_files(repo, l.entries, jobs, todo, next, segment, end) }
     }
 
     let sources: Vec<rgraphd.words.Source> = []
     let collectors: Vec<rgraphd.words.Collector> = []
-    let records = std.bytes.Bytes.new()
     let parsed: u64 = 0
     let where: Vec<(u32, u32, u32)> = []
     for k in 0..parts.len() {
-        records.push_bytes(parts[k].records)
+        if std.mem.take(mut parts[k].failed) is .Some(e) { fail e }
+        cache.append(parts[k].records)?
+        parts[k].records = std.bytes.Bytes.new()
         for i in 0..parts[k].done.len() {
             let j = parts[k].done[i].of.to_u64()
             if jobs[j].parse {
@@ -142,10 +157,8 @@ pub fn run(
     }
     std.slice.sort_unstable(mut where)
     for (j, k, i) in where {
-        let r = i.to_u64()
-        let text = std.mem.take(mut parts[k.to_u64()].done[r].text)
         sources.push(rgraphd.words.Source {
-            oid: l.entries[jobs[j.to_u64()].entry.to_u64()].oid, worker: k, doc: parts[k.to_u64()].done[r].doc, text: text,
+            oid: l.entries[jobs[j.to_u64()].entry.to_u64()].oid, worker: k, doc: parts[k.to_u64()].done[i.to_u64()].doc,
         })
     }
     for p in move parts { collectors.push(p.words) }
@@ -154,10 +167,9 @@ pub fn run(
     let wrote = std.tasks.run_workers(std.num.min(workers, 2)) { w =>
         let r: Vec<Wrote> = []
         if w == 0 { r.push(write_graph(l, facts, facts_of, out)) }
-        if w == 1 || workers == 1 { r.push(write_texts(collectors, sources, segment)) }
+        if w == 1 || workers == 1 { r.push(write_texts(collectors, sources, segment, end.load(.Relaxed))) }
         r
     }
-    cache.append(records)?
     let stats = Stats { files: l.entries.len(), nodes: 0, edges: 0, parsed: parsed, texts: sources.len(), ms: 0 }
     for r in move wrote {
         for x in move r {
@@ -183,8 +195,9 @@ pub fn graph_only(root: str, workers: u64) -> rgraphd.graph.Built
     let jobs = [Job { entry: i.to_u32(), parse: true, words: false } for i in 0..l.entries.len()]
     let todo = [i.to_u32() for i in 0..l.entries.len()]
     let next = std.sync.Atomic.new(0u64)
+    let end = std.sync.Atomic.new(0u64)
     let facts = [rgraphd.facts.Facts {} for _ in 0..jobs.len()]
-    let parts = std.tasks.run_workers(workers) { _w => read_files(repo, l.entries, jobs, todo, next) }
+    let parts = std.tasks.run_workers(workers) { _w => read_files(repo, l.entries, jobs, todo, next, "", end) }
     for p in move parts {
         for r in move p.done { facts[r.of.to_u64()] = r.facts }
     }
@@ -198,18 +211,17 @@ priv fn write_graph(l: Listing, facts: [rgraphd.facts.Facts], facts_of: [u32], o
     .Graph { built: b }
 }
 
-priv fn write_texts(parts: [rgraphd.words.Collector], sources: [rgraphd.words.Source], path: str) -> Wrote needs { std.sys.Fs } {
+priv fn write_texts(parts: [rgraphd.words.Collector], sources: [rgraphd.words.Source], path: str, body: u64) -> Wrote needs { std.sys.Fs } {
     if sources.len == 0 { return .Nothing }
-    let b = rgraphd.words.layout(parts, sources)
-    for s in sources { b.push_bytes(s.text) }
-    std.sys.Fs.write_durable(path, b, .Stable) catch { e => return .Failed { error: e } }
+    rgraphd.words.save(path, rgraphd.words.layout(parts, sources, body), body) catch { e => return .Failed { error: e } }
     .Nothing
 }
 
 priv fn read_files(
     repo: git.Repo, entries: [rgraphd.graph.Entry], jobs: [Job], todo: [u32], next: std.sync.Atomic<u64>,
+    segment: str, end: std.sync.Atomic<u64>,
 ) -> Part needs { std.sys.Fs, rgraphd.ts.C, rgraphd.ts.Mem } {
-    let part = Part { done: [], words: rgraphd.words.Collector.new(), records: std.bytes.Bytes.new() }
+    let part = Part { done: [], words: rgraphd.words.Collector.new(), records: std.bytes.Bytes.new(), failed: .None }
     let store = git.object.Store.open(repo) catch { _ => return part }
     let w = rgraphd.parse.Walker.new()
     while true {
@@ -219,19 +231,25 @@ priv fn read_files(
         let e = entries[j.entry.to_u64()]
         let oid = git.Oid.from_sha1(e.oid)
         let src = store.read_blob(oid) catch { _ => continue }
-        let r = Read { of: todo[t], facts: rgraphd.facts.Facts {}, text: [], doc: 0 }
+        let r = Read { of: todo[t], facts: rgraphd.facts.Facts {}, doc: 0 }
         if j.parse {
-            r.facts = w.extract(e.lang, src)
+            if e.lang != 0 { r.facts = w.extract(e.lang, src) } else { r.facts.lines = (std.bytes.count_byte(src, '\n') + 1).to_u32() }
             rgraphd.cache.encode((oid, e.lang), r.facts, mut part.records)
         }
         if j.words {
-            if src.len() > MAX_TEXT { src.clear() }
+            if !searchable(e.lang, src) { src.clear() }
             r.doc = part.words.docs.len().to_u32()
             part.words.add(todo[t], src)
-            r.text = src
+            if part.words.is_full() {
+                part.words.flush(segment, end) catch { e => {
+                    part.failed = .Some(e)
+                    break
+                } }
+            }
         }
         part.done.push(r)
     }
+    part.words.flush(segment, end) catch { e => { part.failed = .Some(e) } }
     w.close()
     part
 }

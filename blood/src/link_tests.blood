@@ -1,0 +1,145 @@
+/// Who calls what, for the ways that code names things in each language.
+namespace rgraphd.link_tests
+
+
+priv fn git(dir: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let c = std.sys.command("git")
+    c.cwd = dir.clone()
+    c.args = ["-c", "user.name=test", "-c", "user.email=test@example.com"]
+    c.args.append_cloned(args)
+    let _ = std.sys.Process.run(c)?
+}
+
+/// Runs each question on an index of `files`: tool, arguments, then what the answer must have, or,
+/// after a `!`, must not have.
+priv fn check(name: str, files: [(str, str)], asks: [(str, str, [str])])
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem } fails { git.Error, std.sys.IoError, std.sys.Nonzero } {
+    let top = "/tmp/rgraphd-link-$name-${std.sys.Process.pid()}"
+    let repo = "$top/app"
+    defer std.sys.Fs.remove_tree(top) catch { _ => () }
+    for (path, text) in files {
+        let slash = path.len()
+        while slash > 0 && path[slash - 1..slash] != "/" { slash -= 1 }
+        std.sys.Fs.make_dir_all("$repo/${path[0..slash]}")?
+        std.sys.Fs.write("$repo/$path", std.bytes.of_str(text))?
+    }
+    git(repo, ["init", "-q", "-b", "main"])?
+    git(repo, ["add", "."])?
+    git(repo, ["commit", "-q", "-m", "initial"])?
+    let cache = rgraphd.cache.open(top)
+    let known: Set<git.Oid> = Set.new()
+    let _ = rgraphd.index.run(repo, mut cache, known, "$top/1.csr", "$top/1.seg", 2)?
+    let w = rgraphd.query.World.empty()
+    if rgraphd.snap.open("$top/1.csr", "app", repo) is .Some(s) { w.repos.push_linear(move s) }
+    if rgraphd.words.open("$top/1.seg") is .Some(s) { w.segs.push_linear(move s) }
+    w.link()
+    defer rgraphd.query.World.close(move w)
+    for (tool, args, wants) in asks {
+        let got = match try w.call(tool, rgraphd.query.Args { c: std.json.Cursor.new(args) }, rgraphd.overlay.Overlay {}) {
+            .Ok(b) => std.text.from_utf8_lossy(b),
+            .Err(e) => "error: ${e.message}",
+        }
+        for want in wants {
+            let ok = if want.starts_with("!") { !got.contains(want[1..want.len()]) } else { got.contains(want) }
+            if !ok { std.sys.Stdio.eprintln("$tool $args: wanted $want in $got") }
+            assert ok
+        }
+    }
+}
+
+test "Rust: modules, imports, macros and types lead to the function meant" {
+    provide { std.sys.Host, std.tasks.PoolTasks, rgraphd.ts.C, rgraphd.ts.Mem } {
+        check("rust", [
+            ("src/lib.rs", "pub mod store;\npub mod other;\npub mod api;\n"),
+            ("src/store.rs", "pub struct Pool { scope: u32 }\nimpl Pool {\n    pub fn new() -> Self { Pool { scope: 1 } }\n    pub fn scope(&self) -> u32 { self.scope }\n}\npub fn open(name: &str) -> Result<Pool, ()> { Ok(Pool::new()) }\npub fn purge() {}\n"),
+            ("src/other.rs", "pub fn purge() {}\npub struct Cursor;\nimpl Cursor { pub fn position(&self) -> u32 { 0 } }\n"),
+            ("src/api.rs", "use super::*;\nuse crate::store::{self, open as open_store};\nmacro_rules! fns { ($$($$t:tt)*) => { $$($$t)* }; }\nfns! {\n    fn wrapped() -> u32 { helper() }\n}\nfn helper() -> u32 { 1 }\npub fn clean() {\n    crate::store::purge();\n    let pool = open_store(\"a\")?;\n    println!(\"{}\", pool.scope());\n}\npub fn find(b: &[u8]) -> Option<usize> { b.iter().position(|c| *c == 0) }\npub fn more() { other::purge() }\nfn arrow() { m!(a => (b).helper(1)); n!(f<-(c).d(2)) }\npub fn each() { [1].iter().for_each(helper_of); }\nfn helper_of(x: &u32) {}\n"),
+        ], [
+            ("get_callers", "{\"id\":\"src/store.rs::purge\",\"depth\":1}", ["api.rs::clean", "!api.rs::more"]),
+            ("get_callers", "{\"id\":\"src/other.rs::purge\",\"depth\":1}", ["api.rs::more", "!api.rs::clean"]),
+            ("get_callers", "{\"id\":\"src/store.rs::open\",\"depth\":1}", ["api.rs::clean"]),
+            // The method, not the field of the same name; and a call inside a macro's arguments.
+            ("get_callers", "{\"id\":\"src/store.rs::Pool::scope\",\"depth\":1}", ["api.rs::clean", "\"confidence\":\"exact\"", "println!"]),
+            ("get_callers", "{\"id\":\"src/api.rs::helper\",\"depth\":1}", ["api.rs::wrapped", "\"edge_line\":5"]),
+            // Passed on, not called.
+        ("find_usages", "{\"id\":\"src/api.rs::helper_of\"}", ["api.rs::each", "\"kind\":\"references\""]),
+        // `position` of the standard library is nobody's method here.
+            ("get_callers", "{\"id\":\"src/other.rs::Cursor::position\",\"depth\":1}", ["\"count\":0"]),
+            ("get_symbol", "{\"id\":\"src/store.rs::open\"}", ["-> Result<Pool, ()>", "\"called_by\""]),
+        ])?
+    }
+}
+
+test "Go: embedded structs, type switches and values passed as functions" {
+    provide { std.sys.Host, std.tasks.PoolTasks, rgraphd.ts.C, rgraphd.ts.Mem } {
+        check("go", [
+            ("go.mod", "module example.com/app\n"),
+            ("pkg/base.go", "package pkg\n\ntype Base struct{ n int }\n\nfunc (b *Base) Close() error { return nil }\n\ntype Conn struct {\n\tBase\n\tname string\n}\n\nfunc Dial(name string) (*Conn, error) { return &Conn{name: name}, nil }\n\ntype Msg struct{}\n\nfunc (m Msg) Apply() {}\n\nfunc Handle(x int) {}\n"),
+            ("main.go", "package main\n\nimport \"example.com/app/pkg\"\n\nfunc run(f func(int)) {}\n\nfunc main() {\n\tc, err := pkg.Dial(\"a\")\n\tif err != nil {\n\t\treturn\n\t}\n\tc.Close()\n\trun(pkg.Handle)\n}\n\nfunc update(m any) {\n\tswitch m := m.(type) {\n\tcase pkg.Msg:\n\t\tm.Apply()\n\t}\n}\n"),
+        ], [
+            ("get_callers", "{\"id\":\"pkg/base.go::Base::Close\",\"depth\":1}", ["main.go::main"]),
+            ("get_callers", "{\"id\":\"pkg/base.go::Msg::Apply\",\"depth\":1}", ["main.go::update"]),
+            ("find_usages", "{\"id\":\"pkg/base.go::Handle\"}", ["main.go::main", "\"kind\":\"references\"", "run(pkg.Handle)"]),
+        ])?
+    }
+}
+
+test "TypeScript and Python: imports, constructors, components and attributes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, rgraphd.ts.C, rgraphd.ts.Mem } {
+        check("script", [
+            ("web/api.ts", "export class Api {\n  constructor(private base: string) {}\n  load(id: string): Promise<string> { return fetch(this.base + id) }\n}\nexport const make = (): Api => new Api('/')\n"),
+            ("web/page.tsx", "import { make as create } from './api'\nimport { Card } from './card'\n\nconst api = create()\ncreate()\nwindow.setTimeout(Page, 5)\n\nexport function Page() {\n  api.load('1')\n  return <Card title=\"a\" />\n}\n"),
+            ("web/card.tsx", "export function Card(p: { title: string }) { return <b>{p.title}</b> }\n"),
+            ("jobs/queue.py", "class Queue:\n    def push(self, x):\n        \"\"\"Puts a job at the end.\"\"\"\n        pass\n"),
+            ("jobs/worker.py", "from jobs.queue import Queue\n\nclass Worker:\n    def __init__(self):\n        self.queue = Queue()\n\n    def run(self):\n        self.queue.push(1)\n"),
+        ], [
+            ("get_callers", "{\"id\":\"web/api.ts::Api::load\",\"depth\":1}", ["page.tsx::Page"]),
+            // Code outside of all functions counts as the file.
+            ("get_callers", "{\"id\":\"web/api.ts::make\",\"depth\":1}", ["web/page.tsx::page.tsx", "web/page.tsx::api"]),
+            ("get_callers", "{\"id\":\"web/card.tsx::Card\",\"depth\":1}", ["page.tsx::Page"]),
+            ("get_callers", "{\"id\":\"jobs/queue.py::Queue::push\",\"depth\":1}", ["worker.py::Worker::run"]),
+        ])?
+    }
+}
+
+test "a task in plain words finds its code, documents and details" {
+    provide { std.sys.Host, std.tasks.PoolTasks, rgraphd.ts.C, rgraphd.ts.Mem } {
+        check("task", [
+            ("src/billing.rs", "/// Sends an invoice again after a failed payment.\npub fn retry_invoice(id: u64) -> bool { id > 0 }\npub struct Plan;\n"),
+            ("src/login.rs", "pub fn login(name: &str) {}\npub fn logout() {}\n"),
+            ("docs/billing.md", "# Billing\n\nFailed invoices are tried again three times.\n"),
+            ("quote.sh", "echo \"a\\tb\" 'c\\\\d'\n"),
+        ], [
+            ("explore", "{\"task\":\"retry failed invoices\"}", ["billing.rs::retry_invoice", "docs/billing.md", "!login.rs::login"]),
+            ("smart_context", "{\"task\":\"retry failed invoices\"}", ["\"files_to_edit\"", "\"neighbors\"", "src/billing.rs"]),
+            ("get_symbol", "{\"id\":\"src/billing.rs::retry_invoice\"}", ["\"doc\":\"Sends an invoice again after a failed payment.\"", "\"language\":\"rust\""]),
+            ("search_text", "{\"query\":\"three times\"}", ["docs/billing.md"]),
+            ("get_repo_outline", "{}", ["{\"dir\":\"docs\",\"files\":1,\"symbols\":0}", "{\"dir\":\"src\",\"files\":2,\"symbols\":4}", "\"language\":\"markdown\""]),
+            ("read_file", "{\"path\":\"quote.sh\"}", ["echo \\\"a\\\\tb\\\" 'c\\\\\\\\d'"]),
+        ])?
+    }
+}
+
+test "answers as JSON strings read back the same" {
+    let b = std.bytes.Bytes.new()
+    // Quotes, backslashes and controls at every place in a block of 16, and other alphabets.
+    for i in 0..600u64 {
+        b.push_byte(match i % 23 { 3 => '"', 7 => '\\', 11 => (i % 32).to_u8(), n => 'a' + (n % 26).to_u8() })
+    }
+    b.push_str("é漢字🙂")
+    for n in [0u64, 1, 15, 16, 17, 33, 500, b.len()] {
+        let o = std.bytes.Bytes.new()
+        rgraphd.query.embed(mut o, b.view_of()[0..n])
+        let want = std.bytes.Bytes.new()
+        std.json.push_str_bytes(mut want, b.view_of()[0..n])
+        assert std.json.Cursor.new(o.view_of()).as_str()? == std.json.Cursor.new(want.view_of()).as_str()?
+    }
+}
+
+test "lower case eight bytes at a time is the same as one at a time" {
+    let b = std.bytes.Bytes.new()
+    for i in 0..775u64 { b.push_byte((i % 256).to_u8()) }
+    let low = rgraphd.words.lower_all(b)
+    assert low.len() == b.len()
+    for i in 0..b.len() { assert low.view_of()[i] == rgraphd.words.lower(b.view_of()[i]) }
+}

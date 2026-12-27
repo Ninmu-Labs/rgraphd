@@ -1,10 +1,31 @@
 /// The full-text index: which words are in which file contents, ranked with BM25.
 ///
 /// Each indexing run writes one segment file and never changes it again. A segment holds the
-/// contents themselves too, so that searches can show the exact lines.
+/// contents themselves too, so that searches can show the exact lines. They come first in the
+/// file, written while the files are read, so that they never pile up in memory.
 namespace rgraphd.words
 
 @inline(always) pub fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// `b` in ASCII lower case, eight bytes at a time.
+@overflow(wrap)
+pub fn lower_all(b: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let i: u64 = 0
+    while i + 8 <= b.len {
+        let x = std.bytes.load_u64_le(b, i)
+        let low = x & 0x7F7F7F7F7F7F7F7F
+        // The top bit of each byte: at least 'A', and not past 'Z', and ASCII.
+        let up = (low + 0x3F3F3F3F3F3F3F3F) & ~(low + 0x2525252525252525) & ~x & 0x8080808080808080
+        out.push_u64_le(x + (up >> 2))
+        i += 8
+    }
+    while i < b.len {
+        out.push_byte(lower(b[i]))
+        i += 1
+    }
+    out
+}
 
 /// A letter or digit.
 @inline(always)
@@ -85,14 +106,37 @@ pub struct Collector {
     /// Word number and count, document after document.
     posts: Vec<(u32, u32)>
     pub docs: Vec<Doc>
+    /// Where every 16th line starts, document after document, so that a line is found at once.
+    marks: Vec<u32>
+    /// Texts that aren't in the file yet, and the first document among them.
+    text: std.bytes.Bytes
+    waiting: u64
 }
+
+priv const STRIDE: u64 = 16
 
 @derive(Copy)
-pub struct Doc { pub job: u32, pub words: u32, pub lo: u64, pub hi: u64 }
+pub struct Doc { pub job: u32, pub words: u32, pub lo: u64, pub hi: u64, pub marks: u64, pub at: u64, pub len: u32 }
 
 pub fn Collector.new() -> Collector {
-    Collector { hashes: [], slots: Vec.filled<u32>(65536, 0), counts: [], touched: [], posts: [], docs: [] }
+    Collector { hashes: [], slots: Vec.filled<u32>(65536, 0), counts: [], touched: [], posts: [], docs: [], marks: [], text: std.bytes.Bytes.new(), waiting: 0 }
 }
+
+/// Puts the waiting texts in the segment to be `path`. All workers share `end`, the end of the texts.
+pub fn Collector.flush(mut c: Collector, path: str, end: std.sync.Atomic<u64>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if c.text.len() == 0 { return }
+    let base = end.fetch_add(c.text.len(), .Relaxed)
+    let fd = std.sys.Fs.open(part_of(path), .ReadWriteCreate)?
+    let r = try { let _ = std.sys.Fs.write_at(fd, HEAD + base, c.text)? }
+    std.sys.Fs.close(move fd) catch { _ => () }
+    r?
+    for i in c.waiting..c.docs.len() { c.docs[i].at += base }
+    c.waiting = c.docs.len()
+    c.text.clear()
+}
+
+/// Whether enough texts wait to be worth writing.
+pub fn Collector.is_full(c: Collector) -> bool { c.text.len() >= CHUNK }
 
 pub fn Collector.add(mut c: Collector, job: u32, s: [u8]) {
     let w = Words { at: 0, hash: 0, len: 0 }
@@ -109,7 +153,16 @@ pub fn Collector.add(mut c: Collector, job: u32, s: [u8]) {
         c.counts[id.to_u64()] = 0
     }
     c.touched.clear()
-    c.docs.push(Doc { job: job, words: words, lo: lo, hi: c.posts.len() })
+    let marks = c.marks.len()
+    let at: u64 = 0
+    let line: u64 = 0
+    while at < s.len {
+        if line % STRIDE == 0 { c.marks.push(at.to_u32()) }
+        at = std.bytes.find_byte(s, at, s.len, '\n') + 1
+        line += 1
+    }
+    c.docs.push(Doc { job: job, words: words, lo: lo, hi: c.posts.len(), marks: marks, at: c.text.len(), len: s.len.to_u32() })
+    c.text.push_bytes(s)
 }
 
 @inline
@@ -139,8 +192,8 @@ priv fn Collector.grow(mut c: Collector) {
     }
 }
 
-/// One document to write: its content's id and its bytes.
-pub struct Source { pub oid: [u8; 20], pub worker: u32, pub doc: u32, pub text: Vec<u8> }
+/// One document to write: its content's id, and which one it is of which worker.
+pub struct Source { pub oid: [u8; 20], pub worker: u32, pub doc: u32 }
 
 priv const HEAD: u64 = 64
 priv const DOC: u64 = 40
@@ -155,8 +208,9 @@ priv fn varint(mut out: std.bytes.Bytes, v: u32) {
     out.push_byte(x.to_u8())
 }
 
-/// Lays out a segment: header, documents, words sorted by hash, postings. The texts follow it.
-pub fn layout(parts: [Collector], sources: [Source]) -> std.bytes.Bytes {
+/// Lays out all of a segment but the `body` bytes of texts between the header and the rest:
+/// documents, words sorted by hash, postings, line marks.
+pub fn layout(parts: [Collector], sources: [Source], body: u64) -> std.bytes.Bytes {
     // Number the words of all workers by hash.
     let all: Vec<u64> = []
     for p in parts { all.append_cloned(p.hashes) }
@@ -191,7 +245,7 @@ pub fn layout(parts: [Collector], sources: [Source]) -> std.bytes.Bytes {
     let next = starts.clone()
     let lists: Vec<(u32, u32)> = Vec.filled<(u32, u32)>(starts[n].to_u64(), (0, 0))
     let docs = std.bytes.Bytes.with_capacity(sources.len() * DOC)
-    let body: u64 = 0
+    let marks = std.bytes.Bytes.new()
     let words: u64 = 0
     for i in 0..sources.len() {
         let s = sources[i]
@@ -203,12 +257,14 @@ pub fn layout(parts: [Collector], sources: [Source]) -> std.bytes.Bytes {
             lists[next[g].to_u64()] = (i.to_u32(), c)
             next[g] += 1
         }
-        docs.push_u64_le(body)
-        docs.push_u32_le(s.text.len().to_u32())
+        docs.push_u64_le(d.at)
+        docs.push_u32_le(d.len)
         docs.push_u32_le(d.words)
         docs.push_bytes(s.oid)
-        docs.push_u32_le(0)
-        body += s.text.len()
+        docs.push_u32_le((marks.len() / 4).to_u32())
+        let next_doc = s.doc.to_u64() + 1
+        let end = if next_doc < parts[k].docs.len() { parts[k].docs[next_doc].marks } else { parts[k].marks.len() }
+        for j in d.marks..end { marks.push_u32_le(parts[k].marks[j]) }
         words += d.words.to_u64()
     }
     let terms = std.bytes.Bytes.with_capacity(n * TERM)
@@ -225,28 +281,54 @@ pub fn layout(parts: [Collector], sources: [Source]) -> std.bytes.Bytes {
             last = d
         }
     }
-    let out = std.bytes.Bytes.with_capacity(HEAD + docs.len() + terms.len() + posts.len())
-    out.push_str("RGTEXT01")
+    let out = std.bytes.Bytes.with_capacity(HEAD + docs.len() + terms.len() + posts.len() + marks.len())
+    out.push_str("RGTEXT03")
     out.push_u64_le(sources.len())
     out.push_u64_le(n)
     out.push_u64_le(posts.len())
     out.push_u64_le(body)
     out.push_u64_le(words)
-    out.push_u64_le(0)
+    out.push_u64_le(marks.len())
     out.push_u64_le(0)
     out.push_bytes(docs)
     out.push_bytes(terms)
     out.push_bytes(posts)
+    out.push_bytes(marks)
     out
 }
+
+/// Writes the tables after the texts, which are there already. The segment appears under its name
+/// only once it is whole and on disk.
+pub fn save(path: str, tables: [u8], body: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let part = part_of(path)
+    let fd = std.sys.Fs.open(part, .ReadWriteCreate)?
+    let r = try {
+        let _ = std.sys.Fs.write_at(fd, HEAD + body, tables[HEAD..tables.len])?
+        std.sys.Fs.truncate(fd, body + tables.len)?
+        let _ = std.sys.Fs.write_at(fd, 0, tables[0..HEAD])?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.close(move fd) catch { _ => () }
+    r?
+    std.sys.Fs.rename(part, path)?
+    let slash = rgraphd.text.rfind_byte(path, rgraphd.text.R { lo: 0, hi: path.len() }, '/')
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path[0..slash].clone()))?
+}
+
+pub fn part_of(path: str) -> str { "$path.part" }
+
+priv const CHUNK: u64 = 1048576
 
 /// An open segment.
 pub linear struct Segment {
     pub path: str
     priv map: std.ReadMap
+    /// Where the documents start, after the texts.
+    priv base: u64
     pub docs: u64
     priv terms: u64
     priv posts: u64
+    priv marks: u64
     pub words: u64
 }
 
@@ -259,19 +341,24 @@ pub fn open(path: str) -> Option<Segment> needs { std.sys.Fs } {
     let terms: u64 = 0
     let posts: u64 = 0
     let words: u64 = 0
-    if b.len >= HEAD && std.bytes.starts_with(b, b"RGTEXT01") {
+    let marks: u64 = 0
+    let base: u64 = 0
+    if b.len >= HEAD && std.bytes.starts_with(b, b"RGTEXT03") {
         docs = std.bytes.load_u64_le(b, 8)
         terms = std.bytes.load_u64_le(b, 16)
         posts = std.bytes.load_u64_le(b, 24)
         words = std.bytes.load_u64_le(b, 40)
+        marks = std.bytes.load_u64_le(b, 48)
         let body = std.bytes.load_u64_le(b, 32)
-        ok = docs < b.len && terms < b.len && posts < b.len && body < b.len && HEAD + docs * DOC + terms * TERM + posts + body == b.len
+        base = HEAD + body
+        ok = docs < b.len && terms < b.len && posts < b.len && body < b.len && marks < b.len
+            && HEAD + docs * DOC + terms * TERM + posts + marks + body == b.len
     }
     if !ok {
         std.ReadMap.close(move map) catch { _ => () }
         return .None
     }
-    .Some(Segment { path: path.clone(), map: move map, docs: docs, terms: terms, posts: posts, words: words })
+    .Some(Segment { path: path.clone(), map: move map, base: base, docs: docs, terms: terms, posts: posts, marks: marks, words: words })
 }
 
 pub fn Segment.close(move s: Segment) {
@@ -282,23 +369,38 @@ pub fn Segment.close(move s: Segment) {
 pub fn Segment.disk_bytes(s: Segment) -> u64 { s.map.len() }
 
 pub fn Segment.oid(s: Segment, doc: u64) -> [u8] {
-    let p = HEAD + doc * DOC + 16
+    let p = s.base + doc * DOC + 16
     s.map.view_of()[p..p + 20]
 }
 
-pub fn Segment.doc_words(s: Segment, doc: u64) -> u32 { std.bytes.load_u32_le(s.map.view_of(), HEAD + doc * DOC + 12) }
+pub fn Segment.doc_words(s: Segment, doc: u64) -> u32 { std.bytes.load_u32_le(s.map.view_of(), s.base + doc * DOC + 12) }
 
 pub fn Segment.text(s: Segment, doc: u64) -> [u8] {
     let b = s.map.view_of()
-    let p = HEAD + doc * DOC
-    let lo = HEAD + s.docs * DOC + s.terms * TERM + s.posts + std.bytes.load_u64_le(b, p)
+    let p = s.base + doc * DOC
+    let lo = HEAD + std.bytes.load_u64_le(b, p)
     b[lo..lo + std.bytes.load_u32_le(b, p + 8).to_u64()]
+}
+
+/// Line `line` of a document, counted from 1, without its end; empty past the last one.
+pub fn Segment.line(s: Segment, doc: u64, line: u32) -> [u8] {
+    let t = s.text(doc)
+    if line == 0 { return t[0..0] }
+    let b = s.map.view_of()
+    let base = s.base + s.docs * DOC + s.terms * TERM + s.posts
+    let i = std.bytes.load_u32_le(b, s.base + doc * DOC + 36).to_u64() + (line - 1).to_u64() / STRIDE
+    if i * 4 >= s.marks { return t[0..0] }
+    let at = std.bytes.load_u32_le(b, base + i * 4).to_u64()
+    for _ in 0..(line - 1).to_u64() % STRIDE { at = std.bytes.find_byte(t, std.num.min(at, t.len), t.len, '\n') + 1 }
+    if at >= t.len { return t[0..0] }
+    let end = std.bytes.find_byte(t, at, t.len, '\n')
+    t[at..if end > at && t[end - 1] == '\r' { end - 1 } else { end }]
 }
 
 /// The documents that have a word, with how often.
 pub fn Segment.postings(s: Segment, hash: u64) -> Vec<(u32, u32)> {
     let b = s.map.view_of()
-    let base = HEAD + s.docs * DOC
+    let base = s.base + s.docs * DOC
     let lo: u64 = 0
     let hi = s.terms
     while lo < hi {
@@ -421,6 +523,8 @@ priv fn score_word(segs: [Segment], phrase: Vec<u64>, docs: f32, average: f32, m
 pub fn merge(old: Vec<str>, live: Set<git.Oid>, path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let c = Collector.new()
     let sources: Vec<Source> = []
+    let end = std.sync.Atomic.new(0u64)
+    std.sys.Fs.remove(part_of(path)) catch { _ => () }
     for p in old {
         let .Some(s) = open(p) else { return false }
         for d in 0..s.docs {
@@ -429,13 +533,19 @@ pub fn merge(old: Vec<str>, live: Set<git.Oid>, path: str) -> bool needs { std.s
             let oid: [u8; 20] = [0; 20]
             for i in 0..20 { oid[i] = id.byte(i) }
             c.add(0, s.text(d))
-            sources.push(Source { oid: oid, worker: 0, doc: sources.len().to_u32(), text: s.text(d).to_vec() })
+            sources.push(Source { oid: oid, worker: 0, doc: sources.len().to_u32() })
+            if c.is_full() {
+                c.flush(path, end) catch { e => {
+                    s.close()
+                    fail e
+                } }
+            }
         }
         s.close()
     }
+    c.flush(path, end)?
     if sources.len() == 0 { return true }
-    let b = layout([c], sources)
-    for s in sources { b.push_bytes(s.text) }
-    std.sys.Fs.write_durable(path, b, .Stable)?
+    let body = end.load(.Relaxed)
+    save(path, layout([c], sources, body), body)?
     true
 }

@@ -1,0 +1,1028 @@
+/// Links references to symbols.
+///
+/// Names alone don't tell which of several symbols is meant, so candidates are weighed by where they
+/// are: in the same file, in the file or package that an import names, in the same package. For
+/// methods, the notes of the parser (see `rgraphd.infer`) lead to the type first, through fields,
+/// return types, embedded structs and traits. What stays open is kept as "possible".
+namespace rgraphd.link
+
+pub const NONE: u32 = 0xFFFFFFFF
+/// The type is known, but it isn't one of the repository's.
+priv const OUTSIDE: u32 = 0xFFFFFFFE
+/// A name for an imported module; `Linker.module` tells which.
+priv const MODULE: u32 = 0xFFFFFFFD
+
+/// Marks an edge whose end was chosen by name only; part of the line number.
+pub const GUESS: u32 = 0x08000000
+pub const LINE: u32 = 0x07FFFFFF
+
+@derive(Copy)
+pub struct Edge { pub from: u32, pub to: u32, pub kind_line: u32 }
+
+// Sets of symbol kinds, a bit for each.
+priv const TYPES: u32 = (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 10)
+priv const CALLABLE: u32 = (1 << 1) | (1 << 12) | (1 << 7) | (1 << 3)
+priv const METHODS: u32 = (1 << 1) | (1 << 2) | (1 << 12)
+priv const VALUES: u32 = 1 << 9
+priv const FIELDS: u32 = (1 << 11) | (1 << 9)
+priv const ANY: u32 = 0xFFFF
+
+/// Strings as numbers, with chains of what has them.
+priv struct Chains { priv first: Vec<u32>, priv next: Vec<u32> }
+
+pub struct Linker {
+    pub pool: rgraphd.graph.Pool
+    // For each symbol.
+    names: Vec<u32>
+    quals: Vec<u32>
+    kinds: Vec<(u8, u8)>
+    files: Vec<u32>
+    /// The type that a symbol gives, once known.
+    gives: Vec<u32>
+    /// Symbols by name and by qualified name, in order.
+    by_name: Chains
+    by_qual: Chains
+    // For each file.
+    langs: Vec<u8>
+    dirs: Vec<u32>
+    /// Where the crate starts, for Rust.
+    crates: Vec<u32>
+    /// Which of its path's parts are its module, for Rust.
+    inner_at: Vec<u32>
+    inner_end: Vec<u32>
+    /// Rust's modules: a hash of crate and path to the file.
+    modules: Map<u64, u32>
+    crate_named: Map<u32, u32>
+    /// Imports and renames of every Rust file, by file and word.
+    brought_by: Map<u64, u32>
+    renamed_by: Map<u64, u32>
+    /// Parts of paths and imports, as numbers in `parts`.
+    parts: rgraphd.graph.Pool
+    dull: Vec<bool>
+    path_parts: Vec<u32>
+    path_at: Vec<u32>
+    import_parts: Vec<u32>
+    import_at: Vec<u32>
+    /// Imported names and what they are renamed from, as numbers.
+    words: rgraphd.graph.Pool
+    /// The file that each import means, where that can be told from the path.
+    import_file: Vec<u32>
+    /// Whether an import starts at the crate that it is in.
+    import_near: Vec<bool>
+    import_all: Vec<bool>
+    first_import: Vec<u32>
+    // About the file being read: for each name the import that brings it, and what it stands for.
+    file: u32
+    brought: Vec<u32>
+    brought_in: Vec<u32>
+    renamed: Vec<u32>
+    renamed_in: Vec<u32>
+    /// Imports of everything, `use x::*`.
+    all_of: Vec<u32>
+    known_type: Vec<u32>
+    known_in: Vec<u32>
+    /// Traits, base classes and embedded structs of a type.
+    supers: Map<u32, Vec<u32>>
+    /// Types of fields that only assignments tell, by qualified name.
+    extra: Map<u32, u32>
+    scratch: std.bytes.Bytes
+    module: u32
+    guess: bool
+    open: bool
+}
+
+priv fn chains(ids: Vec<u32>, count: u64) -> Chains {
+    let c = Chains { first: Vec.filled<u32>(count, NONE), next: Vec.filled<u32>(ids.len(), NONE) }
+    let i = ids.len()
+    while i > 0 {
+        i -= 1
+        c.next[i] = c.first[ids[i].to_u64()]
+        c.first[ids[i].to_u64()] = i.to_u32()
+    }
+    c
+}
+
+/// Numbers for the parts of a path or an import, `-` written as `_`. The last extension is left out.
+priv fn split_parts(mut parts: rgraphd.graph.Pool, s: [u8], is_path: bool, mut out: Vec<u32>) {
+    let hi = s.len
+    if is_path {
+        let dot = rgraphd.text.rfind_byte(s, rgraphd.text.R { lo: 0, hi: s.len }, '.')
+        let slash = rgraphd.text.rfind_byte(s, rgraphd.text.R { lo: 0, hi: s.len }, '/')
+        if dot < s.len && (slash == s.len || dot > slash) { hi = dot }
+    }
+    let one = std.bytes.Bytes.new()
+    for i in 0..hi + 1 {
+        let c: u8 = if i < hi { s[i] } else { '/' }
+        if (c < 0x80 && c != '-' && c != '_' && !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) && !(is_path && c != '/') {
+            if one.len() > 0 { out.push(parts.add(one)) }
+            one.clear()
+        } else {
+            one.push_byte(if c == '-' { '_' } else { c })
+        }
+    }
+}
+
+pub fn Linker.new(
+    move pool: rgraphd.graph.Pool, entries: [rgraphd.graph.Entry], facts: [rgraphd.facts.Facts], facts_of: [u32], starts: [u32],
+    move names: Vec<u32>, move quals: Vec<u32>, move kinds: Vec<(u8, u8)>, move import_file: Vec<u32>, paths: Map<str, u32>,
+) -> Linker {
+    let parts = rgraphd.graph.Pool.new(12)
+    for d in ["src", "lib", "mod", "index", "main", "crates", "packages", "internal", "pkg", "crate", "super", "self", "import", "from", "use", "as", "cmd", "app"] { let _ = parts.add(std.bytes.of_str(d)) }
+    let dull = parts.len()
+    let path_parts: Vec<u32> = []
+    let path_at: Vec<u32> = [0]
+    let langs: Vec<u8> = []
+    let dirs: Vec<u32> = []
+    let crates: Vec<u32> = []
+    let files: Vec<u32> = Vec.with_capacity<u32>(names.len())
+    let import_parts: Vec<u32> = []
+    let import_at: Vec<u32> = [0]
+    let import_near: Vec<bool> = []
+    let inner_at: Vec<u32> = []
+    let inner_end: Vec<u32> = []
+    let modules: Map<u64, u32> = Map.new()
+    let crate_named: Map<u32, u32> = Map.new()
+    let import_all: Vec<bool> = []
+    let words = rgraphd.graph.Pool.new(12)
+    let first_import: Vec<u32> = [0]
+    for i in 0..entries.len {
+        let p: [u8] = entries[i].path
+        for _ in starts[i]..starts[i + 1] { files.push(i.to_u32()) }
+        split_parts(mut parts, p, true, mut path_parts)
+        path_at.push(path_parts.len().to_u32())
+        langs.push(entries[i].lang)
+        let slash = rgraphd.text.rfind_byte(p, rgraphd.text.R { lo: 0, hi: p.len }, '/')
+        dirs.push(parts.add(p[0..if slash < p.len { slash } else { 0 }]))
+        let root = p.len
+        let skip: u64 = 0
+        for d in ["src/", "tests/", "examples/", "benches/"] {
+            let at = std.bytes.find(p, 0, p.len, d)
+            if at < root && (at == 0 || p[at - 1] == '/') {
+                root = at
+                skip = d.len()
+            }
+        }
+        if root == p.len { root = 0 }
+        // `x/src` counts as `x`; each other directory is on its own.
+        crates.push(parts.add(p[0..if skip == 4 { root } else { root + skip }]))
+        let depth = std.bytes.count_byte(p[0..root + skip], '/').to_u32()
+        inner_at.push(path_at[i] + depth)
+        if entries[i].lang == rgraphd.grammar.RUST {
+            // Where modules are: `a/mod.rs` and `a.rs` are both `a`.
+            let end = path_parts.len()
+            let stem = parts.get(path_parts[end - 1])
+            if std.bytes.eq(stem, b"mod") || std.bytes.eq(stem, b"lib") || std.bytes.eq(stem, b"main") { end -= 1 }
+            // Each file right in `tests/` is a program of its own.
+            let program = skip > 0 && skip != 4 && inner_at[i].to_u64() + 1 == path_parts.len()
+            if program { end = inner_at[i].to_u64() }
+            inner_end.push(end.to_u32())
+            let h = crates[i].to_u64() + 1
+            for k in inner_at[i].to_u64()..(if program { path_parts.len() } else { end }) { h = mix(h, path_parts[k]) }
+            if !std.bytes.eq(stem, b"main") || modules.lookup(h) is .None { modules.insert(h, i.to_u32()) }
+            if skip == 4 && depth > 1 {
+                let name = path_parts[inner_at[i].to_u64() - 2]
+                if !(crate_named.lookup(name) is .Some(_)) { crate_named.insert(name, crates[i]) }
+            }
+        } else {
+            inner_end.push(path_parts.len().to_u32())
+        }
+        if facts_of[i] != NONE {
+            let f = facts[facts_of[i].to_u64()]
+            for m in f.imports {
+                let t = f.str(m.path)
+                split_parts(mut parts, t, false, mut import_parts)
+                import_all.push(std.bytes.find_byte(t, 0, t.len, '*') < t.len)
+                for k in m.names_lo.to_u64()..m.names_hi.to_u64() { let _ = words.add(f.str(f.names[k])) }
+                import_at.push(import_parts.len().to_u32())
+                import_near.push(std.bytes.starts_with(t, b"crate") || std.bytes.starts_with(t, b"super") || std.bytes.starts_with(t, b"self"))
+            }
+            for a in f.aliases {
+                let _ = words.add(f.str(a.key))
+                let _ = words.add(f.str(a.value))
+            }
+        }
+        first_import.push(import_near.len().to_u32())
+    }
+    let marks: Vec<bool> = Vec.filled<bool>(parts.len(), false)
+    for i in 0..dull { marks[i] = true }
+    let count = pool.len()
+    let gives: Vec<u32> = Vec.filled<u32>(names.len(), NONE)
+    let by_name = chains(names, count)
+    let by_qual = chains(quals, count)
+    let l = Linker {
+        inner_at: inner_at, inner_end: inner_end, modules: modules, crate_named: crate_named, brought_by: Map.new(), renamed_by: Map.new(),
+        pool: pool, names: names, quals: quals, kinds: kinds, files: files, gives: gives, by_name: by_name, by_qual: by_qual,
+        langs: langs, dirs: dirs, crates: crates, parts: parts, dull: marks, path_parts: path_parts, path_at: path_at,
+        import_parts: import_parts, import_at: import_at, import_file: import_file, import_near: import_near,
+        first_import: first_import, import_all: import_all, all_of: [], file: NONE,
+        brought: Vec.filled<u32>(words.len(), NONE), brought_in: Vec.filled<u32>(words.len(), NONE),
+        renamed: Vec.filled<u32>(words.len(), NONE), renamed_in: Vec.filled<u32>(words.len(), NONE), words: words,
+        known_type: Vec.filled<u32>(count, NONE), known_in: Vec.filled<u32>(count, NONE),
+        supers: Map.new(), extra: Map.new(), scratch: std.bytes.Bytes.new(), module: NONE, guess: false, open: false,
+    }
+    for i in 0..entries.len {
+        if entries[i].lang != rgraphd.grammar.RUST || facts_of[i] == NONE { continue }
+        let f = facts[facts_of[i].to_u64()]
+        for p in f.fields {
+            let k = f.str(p.key)
+            if !std.bytes.starts_with(k, b"mod ") { continue }
+            let to = rgraphd.graph.module(entries[i].path, std.bytes.of_str("./${std.text.from_utf8_lossy(f.str(p.value))}"), paths)
+            if to is .Some(t) {
+                let own: Vec<u32> = [l.path_parts[x] for x in l.inner_at[i].to_u64()..l.inner_end[i].to_u64()]
+                own.push(l.parts.add(k[4..k.len]))
+                l.modules.insert(l.key(l.crates[i], own, [], 0, 0), t)
+            }
+        }
+    }
+    // Rust's imports lead from module to module, also through others that pass names on.
+    for i in 0..entries.len {
+        if entries[i].lang != rgraphd.grammar.RUST || facts_of[i] == NONE { continue }
+        let f = facts[facts_of[i].to_u64()]
+        let first = l.first_import[i].to_u64()
+        for k in 0..f.imports.len() {
+            let m = f.imports[k]
+            let path: Vec<u32> = [l.import_parts[x] for x in l.import_at[first + k].to_u64()..l.import_at[first + k + 1].to_u64()]
+            l.import_file[first + k] = l.module_file(i.to_u32(), path)
+            for x in m.names_lo.to_u64()..m.names_hi.to_u64() {
+                l.brought_by.insert((i << 32) | l.words.find(f.str(f.names[x])).to_u64(), (first + k).to_u32())
+            }
+        }
+        for a in f.aliases { l.renamed_by.insert((i << 32) | l.words.find(f.str(a.key)).to_u64(), l.words.find(f.str(a.value))) }
+    }
+    l
+}
+
+@inline(always) priv fn mix(h: u64, x: u32) -> u64 { (h ^ (x.to_u64() + 0x9E37)).wrapping_mul(0x100000001B3) }
+
+/// The file of the module that `path` leads to from `file`, or of the nearest one around it.
+priv fn Linker.module_file(l: Linker, file: u32, path: Vec<u32>) -> u32 {
+    if path.len() == 0 { return NONE }
+    let i = file.to_u64()
+    let own: Vec<u32> = [l.path_parts[x] for x in l.inner_at[i].to_u64()..l.inner_end[i].to_u64()]
+    let first = l.parts.get(path[0])
+    if std.bytes.eq(first, b"crate") { return l.module_at(l.crates[i], [], path, 1) }
+    if std.bytes.eq(first, b"self") { return l.module_at(l.crates[i], own, path, 1) }
+    if std.bytes.eq(first, b"super") {
+        let k: u64 = 0
+        while k < path.len() && std.bytes.eq(l.parts.get(path[k]), b"super") {
+            if own.len() > 0 { own.truncate(own.len() - 1) }
+            k += 1
+        }
+        return l.module_at(l.crates[i], own, path, k)
+    }
+    // A module next to or below this one, or another crate.
+    if l.modules.lookup(l.key(l.crates[i], own, path, 0, 1)) is .Some(_) { return l.module_at(l.crates[i], own, path, 0) }
+    if l.modules.lookup(l.key(l.crates[i], [], path, 0, 1)) is .Some(_) { return l.module_at(l.crates[i], [], path, 0) }
+    if l.crate_named.lookup(path[0]) is .Some(c) { return l.module_at(c, [], path, 1) }
+    NONE
+}
+
+priv fn Linker.key(_l: Linker, crate_id: u32, base: Vec<u32>, path: Vec<u32>, lo: u64, hi: u64) -> u64 {
+    let h = crate_id.to_u64() + 1
+    for x in base { h = mix(h, x) }
+    for k in lo..hi { h = mix(h, path[k]) }
+    h
+}
+
+/// The longest part of `base::path[from..]` that is a module.
+priv fn Linker.module_at(l: Linker, crate_id: u32, base: Vec<u32>, path: Vec<u32>, from: u64) -> u32 {
+    let hi = path.len()
+    while true {
+        if l.modules.lookup(l.key(crate_id, base, path, from, hi)) is .Some(f) { return f }
+        if hi == from { return NONE }
+        hi -= 1
+    }
+    NONE
+}
+
+/// What `name` means in the module that is `file`: declared there, or brought in from elsewhere.
+/// `OUTSIDE` when it comes from another project.
+priv fn Linker.visible(l: Linker, file: u32, name: [u8], want: u32, depth: u64) -> u32 {
+    let id = l.pool.find(name)
+    let c = if id == NONE { NONE } else { l.by_name.first[id.to_u64()] }
+    while c != NONE {
+        let kind = l.kinds[c.to_u64()].0
+        if l.files[c.to_u64()] == file && (want >> kind.to_u32()) & 1 != 0 && kind != rgraphd.facts.METHOD && kind != rgraphd.facts.FIELD && kind != rgraphd.facts.VARIANT { return c }
+        c = l.by_name.next[c.to_u64()]
+    }
+    if depth == 0 { return NONE }
+    let word = l.words.find(name)
+    if word != NONE && l.brought_by.lookup((file.to_u64() << 32) | word.to_u64()) is .Some(k) {
+        let to = l.import_file[k.to_u64()]
+        if to == NONE { return OUTSIDE }
+        let real: [u8] = if l.renamed_by.lookup((file.to_u64() << 32) | word.to_u64()) is .Some(x) { l.words.get(x) } else { name }
+        return if to == file { NONE } else { l.visible(to, real, want, depth - 1) }
+    }
+    for k in l.first_import[file.to_u64()].to_u64()..l.first_import[file.to_u64() + 1].to_u64() {
+        let to = l.import_file[k]
+        if !l.import_all[k] || to == NONE || to == file { continue }
+        let s = l.visible(to, name, want, depth - 1)
+        if s < MODULE { return s }
+    }
+    NONE
+}
+
+/// The file of the module `path` as written in the current file, where its first name may be imported.
+priv fn Linker.written_module(l: Linker, path: [u8]) -> u32 {
+    let list: Vec<u32> = []
+    for p in rgraphd.text.split(path, rgraphd.text.R { lo: 0, hi: path.len }, ':') {
+        if p.empty() { continue }
+        let x = l.parts.find(path[p.lo..p.hi])
+        if x == NONE { return NONE }
+        list.push(x)
+    }
+    if list.len() == 0 { return NONE }
+    // Look for the import here, and where a `*` leads.
+    let e = std.bytes.find(path, 0, path.len, b"::")
+    let word = l.words.find(path[0..e])
+    let from = l.file
+    if word != NONE {
+        for _ in 0..4 {
+            let key = (from.to_u64() << 32) | word.to_u64()
+            if l.brought_by.lookup(key) is .Some(k) {
+                let to = l.import_file[k.to_u64()]
+                let whole: Vec<u32> = [l.import_parts[x] for x in l.import_at[k.to_u64()].to_u64()..l.import_at[k.to_u64() + 1].to_u64()]
+                if to == NONE && whole.len() > 0 { return NONE }
+                let own: [u8] = if l.renamed_by.lookup(key) is .Some(x) { l.words.get(x) } else { path[0..e] }
+                let own_part = l.parts.find(own)
+                if own_part == NONE { return NONE }
+                whole.push(own_part)
+                for j in 1..list.len() { whole.push(list[j]) }
+                return l.module_file(from, whole)
+            }
+            let next = NONE
+            for k in l.first_import[from.to_u64()].to_u64()..l.first_import[from.to_u64() + 1].to_u64() {
+                if l.import_all[k] && l.import_file[k] != NONE && l.import_file[k] != from && next == NONE { next = l.import_file[k] }
+            }
+            if next == NONE { break }
+            from = next
+        }
+    }
+    l.module_file(l.file, list)
+}
+
+/// Makes `file` the one that names are read in.
+priv fn Linker.enter(mut l: Linker, file: u32, f: rgraphd.facts.Facts) {
+    l.file = file
+    let first = l.first_import[file.to_u64()]
+    l.all_of.clear()
+    for i in 0..f.imports.len() {
+        let m = f.imports[i]
+        if l.import_all[first.to_u64() + i] { l.all_of.push(first + i.to_u32()) }
+        for k in m.names_lo.to_u64()..m.names_hi.to_u64() {
+            let id = l.words.find(f.str(f.names[k])).to_u64()
+            if l.brought_in[id] == file { continue }
+            l.brought_in[id] = file
+            l.brought[id] = first + i.to_u32()
+        }
+    }
+    for p in f.aliases {
+        let id = l.words.find(f.str(p.key))
+        let to = l.words.find(f.str(p.value))
+        l.renamed_in[id.to_u64()] = file
+        l.renamed[id.to_u64()] = to
+    }
+}
+
+/// The import that brings `name` into the current file.
+priv fn Linker.import_of(l: Linker, name: [u8]) -> u32 {
+    let id = l.words.find(name)
+    if id != NONE && l.brought_in[id.to_u64()] == l.file { l.brought[id.to_u64()] } else { NONE }
+}
+
+/// What `name` stands for in the current file, after `use a as b`.
+priv fn Linker.real_name(l: Linker, name: [u8]) -> [u8] {
+    let id = l.words.find(name)
+    if id != NONE && l.renamed_in[id.to_u64()] == l.file { l.words.get(l.renamed[id.to_u64()]) } else { name }
+}
+
+/// The number of the symbol name that `name` means in the current file.
+priv fn Linker.id_of(l: Linker, name: [u8]) -> u32 { l.pool.find(l.real_name(name)) }
+
+/// Whether code in language `a` can use what language `b` declares.
+priv fn related(a: u8, b: u8) -> bool {
+    a == b || (a >= rgraphd.grammar.TYPESCRIPT && a <= rgraphd.grammar.JAVASCRIPT && b >= rgraphd.grammar.TYPESCRIPT && b <= rgraphd.grammar.JAVASCRIPT)
+}
+
+/// How well a file fits an import: 0 when it doesn't.
+priv fn Linker.fits(l: Linker, import: u32, file: u32) -> u32 {
+    let k = import.to_u64()
+    if l.import_file[k] == file { return 900 }
+    let lo = l.path_at[file.to_u64()].to_u64()
+    let hi = l.path_at[file.to_u64() + 1].to_u64()
+    let a = l.import_at[k].to_u64()
+    let b = l.import_at[k + 1].to_u64()
+    if l.langs[file.to_u64()] == rgraphd.grammar.GO {
+        // The package is the directory: compare from its end.
+        let n: u32 = 0
+        let i = hi - 1
+        let j = b
+        while i > lo && j > a && l.path_parts[i - 1] == l.import_parts[j - 1] {
+            n += 1
+            i -= 1
+            j -= 1
+        }
+        return n * 100
+    }
+    let n: u32 = 0
+    for i in lo..hi {
+        let p = l.path_parts[i]
+        if l.dull[p.to_u64()] { continue }
+        for j in a..b {
+            if l.import_parts[j] == p {
+                // The file's own name says more than a directory's.
+                n += if i + 1 == hi { 150 } else { 100 }
+                break
+            }
+        }
+    }
+    if l.import_near[k] { return if l.crates[file.to_u64()] == l.crates[l.file.to_u64()] { n + 50 } else { 0 } }
+    n
+}
+
+/// How many directories two files share from the top.
+priv fn Linker.shared(l: Linker, a: u32, b: u32) -> u32 {
+    let i = l.path_at[a.to_u64()].to_u64()
+    let j = l.path_at[b.to_u64()].to_u64()
+    let n: u32 = 0
+    while i < l.path_at[a.to_u64() + 1].to_u64() && j < l.path_at[b.to_u64() + 1].to_u64() && l.path_parts[i] == l.path_parts[j] {
+        n += 1
+        i += 1
+        j += 1
+    }
+    std.num.min(n, 20)
+}
+
+/// A little more for files that aren't deep down.
+priv fn Linker.short(l: Linker, f: u32) -> u32 { 20 - std.num.min(l.path_at[f.to_u64() + 1] - l.path_at[f.to_u64()], 20) }
+
+/// The best of the symbols called `id` seen from file `from`, and how good it is: 3 in the same file
+/// or where the import says, 2 in the same package, 1 anywhere else. `NONE` when two are as good.
+priv fn Linker.pick(l: Linker, id: u32, by_qual: bool, want: u32, from: u32, import: u32) -> (u32, u32) {
+    if id == NONE { return (NONE, 0) }
+    let best: u32 = 0
+    let found = NONE
+    let sure: u32 = 0
+    let same = false
+    let lang = l.langs[from.to_u64()]
+    let c = if by_qual { l.by_qual.first[id.to_u64()] } else { l.by_name.first[id.to_u64()] }
+    while c != NONE {
+        let s = c
+        c = if by_qual { l.by_qual.next[s.to_u64()] } else { l.by_name.next[s.to_u64()] }
+        if (want >> l.kinds[s.to_u64()].0.to_u32()) & 1 == 0 { continue }
+        let f = l.files[s.to_u64()]
+        if f != from && !related(lang, l.langs[f.to_u64()]) { continue }
+        let score: u32 = 1
+        let how: u32 = 1
+        if f == from {
+            score = 2000
+            how = 3
+        } else {
+            if import != NONE {
+                let n = l.fits(import, f)
+                if n > 0 {
+                    how = 3
+                    score += n
+                }
+            }
+            if l.dirs[f.to_u64()] == l.dirs[from.to_u64()] {
+                score += 50
+                how = std.num.max(how, 2)
+            } else if lang == rgraphd.grammar.RUST && l.crates[f.to_u64()] == l.crates[from.to_u64()] {
+                score += 25
+                how = std.num.max(how, 2)
+            }
+            score += l.shared(f, from) + l.short(f)
+        }
+        if score > best {
+            best = score
+            found = s
+            sure = how
+            same = false
+        } else if score == best && f != l.files[found.to_u64()] {
+            same = true
+        }
+    }
+    if same { (NONE, sure) } else { (found, sure) }
+}
+
+/// The type called `name` in the current file; `from` is the package before the name.
+priv fn Linker.type_of(mut l: Linker, name: [u8], from: [u8]) -> u32 {
+    let raw = l.id_of(name)
+    if raw == NONE { return OUTSIDE }
+    if from.len > 0 && l.langs[l.file.to_u64()] == rgraphd.grammar.RUST {
+        let m = l.written_module(from)
+        if m != NONE {
+            let s = l.visible(m, name, TYPES, 4)
+            if s < MODULE { return s }
+        }
+        return if std.bytes.eq(from, b"Self") { NONE } else { OUTSIDE }
+    }
+    if from.len == 0 && l.known_in[raw.to_u64()] == l.file { return l.known_type[raw.to_u64()] }
+    let lang = l.langs[l.file.to_u64()]
+    let import = l.import_of(name)
+    if from.len > 0 {
+        import = l.import_of(from)
+        if import == NONE && lang == rgraphd.grammar.GO { return OUTSIDE }
+    }
+    if lang == rgraphd.grammar.RUST {
+        let s = l.visible(l.file, name, TYPES, 4)
+        if s < MODULE || s == OUTSIDE {
+            l.known_in[raw.to_u64()] = l.file
+            l.known_type[raw.to_u64()] = s
+            return s
+        }
+    }
+    let (t, how) = l.pick(raw, false, TYPES, l.file, import)
+    if how < 3 && import == NONE && from.len == 0 {
+        for k in 0..l.all_of.len() {
+            let (t2, how2) = l.pick(raw, false, TYPES, l.file, l.all_of[k])
+            if how2 == 3 && t2 != NONE {
+                t = t2
+                how = how2
+                break
+            }
+        }
+    }
+    let out = t
+    if t == NONE {
+        out = if how == 0 { OUTSIDE } else { NONE }
+    } else if how < 3 {
+        let ok = match lang {
+            // Without a package name it is this package's.
+            2 => how == 2 && from.len == 0,
+            // An import that points elsewhere, or none at all: the name must come from outside.
+            1 => import == NONE,
+            3 | 4 | 5 | 6 => import == NONE && how == 2,
+            _ => true,
+        }
+        if !ok { out = OUTSIDE }
+    }
+    if from.len == 0 {
+        l.known_in[raw.to_u64()] = l.file
+        l.known_type[raw.to_u64()] = out
+    }
+    out
+}
+
+@inline(always) priv fn real(t: u32) -> bool { t < MODULE }
+
+/// What a type alias stands for, when that is one of the repository's types.
+priv fn Linker.settle(l: Linker, t: u32) -> u32 {
+    let x = t
+    for _ in 0..4 {
+        if !real(x) || l.kinds[x.to_u64()].0 != rgraphd.facts.TYPE_ALIAS || !real(l.gives[x.to_u64()]) { break }
+        x = l.gives[x.to_u64()]
+    }
+    x
+}
+
+/// The member `name` of a type, or of one that it extends, implements or embeds.
+priv fn Linker.member(mut l: Linker, t0: u32, name: [u8], want: u32, depth: u64) -> u32 {
+    let t = l.settle(t0)
+    l.scratch.clear()
+    l.scratch.push_bytes(l.pool.get(l.names[t.to_u64()]))
+    l.scratch.push_str("::")
+    l.scratch.push_bytes(name)
+    let q = l.pool.find(l.scratch.view_of())
+    let home = l.files[t.to_u64()]
+    if q != NONE {
+        let (m, how) = l.pick(q, true, want, home, NONE)
+        // In Go a type and its methods share a package.
+        if m != NONE && (how >= 2 || l.langs[home.to_u64()] != rgraphd.grammar.GO) { return m }
+    }
+    if depth == 0 { return NONE }
+    let ups: Vec<u32> = if l.supers.lookup(t) is .Some(v) { v.clone() } else { [] }
+    for u in ups {
+        let m = l.member(u, name, want, depth - 1)
+        if m != NONE { return m }
+    }
+    NONE
+}
+
+/// The type that a symbol stands for or gives.
+priv fn Linker.result(l: Linker, s: u32) -> u32 {
+    let kind = l.kinds[s.to_u64()].0
+    if (TYPES >> kind.to_u32()) & 1 != 0 { return s }
+    if kind == rgraphd.facts.VARIANT {
+        let e = s
+        while e > 0 && l.kinds[e.to_u64()].0 == rgraphd.facts.VARIANT || (e > 0 && l.kinds[e.to_u64()].0 == rgraphd.facts.FIELD) { e -= 1 }
+        return e
+    }
+    l.gives[s.to_u64()]
+}
+
+/// Methods of containers and pointers that give what is inside, or the thing itself.
+priv fn passes(name: str) -> bool {
+    match name {
+        "unwrap" | "expect" | "unwrap_or" | "unwrap_or_default" | "unwrap_or_else" | "clone" | "cloned" | "copied" | "as_ref"
+            | "as_mut" | "as_deref" | "as_deref_mut" | "borrow" | "borrow_mut" | "lock" | "read" | "write" | "iter" | "iter_mut" | "into_iter"
+            | "next" | "first" | "last" | "get" | "get_mut" | "pop" | "take" | "to_owned" | "into_inner" | "ok" | "ok_or"
+            | "ok_or_else" | "map_err" | "context" | "with_context" | "deref" | "filter" | "rev" | "skip" | "collect"
+            | "or_insert_with" | "or_default" | "or_insert" | "entry" | "load" | "load_full" | "find" | "at" | "shift" | "values"
+            | "values_mut" | "remove" | "peek" | "nth" | "min_by_key" | "max_by_key" | "pop_front" | "pop_back" | "slice" | "to_vec"
+            | "current" | "value" | "values_view" | "inspect" | "await" | "enumerate" | "chain" | "inspect_err" | "or_else" | "or" | "as_slice"
+            | "try_lock" | "blocking_lock" | "get_or_init" | "get_or_insert_with" | "swap_remove" | "front" | "back" | "last_mut" | "first_mut" => true,
+        _ => false,
+    }
+}
+
+/// Reads a note in the current file.
+priv fn Linker.eval(mut l: Linker, note: [u8]) -> u32 {
+    if note.len < 2 { return NONE }
+    let i: u64 = 1
+    while i < note.len && note[i] != '.' && note[i] != '(' && note[i] != '/' { i += 1 }
+    let name = note[1..i]
+    let t = NONE
+    let mark = note[0]
+    if mark == ':' {
+        if i < note.len && note[i] == '/' {
+            let lo = i + 1
+            i = lo
+            while i < note.len && note[i] != '.' { i += 1 }
+            t = l.type_of(note[lo..i], name)
+        } else {
+            t = l.type_of(name, b"")
+        }
+    } else if mark == '=' {
+        i = std.num.min(i + 2, note.len)
+        let at = rgraphd.text.rfind_colons(name, rgraphd.text.R { lo: 0, hi: name.len })
+        let s = if at < name.len { l.of_path(name[at + 2..name.len], name[0..at], ANY) } else { l.plain(name, CALLABLE | TYPES | (1 << 2)) }
+        t = if s == NONE { if l.open { NONE } else { OUTSIDE } } else { l.result(s) }
+        // `Config::default()` comes from a derive, and gives a `Config`.
+        if s == NONE && at < name.len {
+            let owner = l.type_of(name[0..at], b"")
+            if real(owner) { t = owner }
+        }
+    } else if mark == '$' {
+        t = l.value(name)
+    }
+    while i < note.len {
+        if note[i] != '.' { return NONE }
+        let lo = i + 1
+        i = lo
+        while i < note.len && note[i] != '.' && note[i] != '(' { i += 1 }
+        let step = note[lo..i]
+        let call = i < note.len && note[i] == '('
+        if call { i += 2 }
+        if t == NONE { return NONE }
+        if t == OUTSIDE { continue }
+        if t == MODULE {
+            let s = l.in_module(step, l.module, b"", false, ANY)
+            t = if s == NONE { OUTSIDE } else { l.result(s) }
+            continue
+        }
+        let m = l.member(t, step, if call { METHODS | FIELDS } else { FIELDS | METHODS }, 3)
+        if m != NONE {
+            t = l.gives[m.to_u64()]
+        } else {
+            let known = l.settle(t)
+            l.scratch.clear()
+            l.scratch.push_bytes(l.pool.get(l.names[known.to_u64()]))
+            l.scratch.push_str("::")
+            l.scratch.push_bytes(step)
+            let q = l.pool.find(l.scratch.view_of())
+            let more: Option<u32> = if q == NONE { .None } else { l.extra.lookup(q) }
+            if more is .Some(x) { t = x } else if !passes(std.text.from_utf8_lossy(step)) { t = NONE }
+        }
+    }
+    t
+}
+
+/// What a name outside of functions means: a constant's type, a type, or a module.
+priv fn Linker.value(mut l: Linker, name: [u8]) -> u32 {
+    let id = l.id_of(name)
+    let import = l.import_of(name)
+    let (c, how) = l.pick(id, false, VALUES, l.file, import)
+    if c != NONE && (how == 3 || (how == 2 && l.langs[l.file.to_u64()] == rgraphd.grammar.GO)) { return l.gives[c.to_u64()] }
+    if import != NONE {
+        let (t, sure) = l.pick(id, false, TYPES, l.file, import)
+        if t != NONE && sure == 3 && l.langs[l.file.to_u64()] != rgraphd.grammar.GO { return t }
+        l.module = import
+        return MODULE
+    }
+    let t = l.type_of(name, b"")
+    if real(t) { t } else { NONE }
+}
+
+/// `name` in the module that `import` brings, or that is called `module`.
+/// With `near` it has to be in the same crate.
+priv fn Linker.in_module(l: Linker, name: [u8], import: u32, module: [u8], near: bool, want: u32) -> u32 {
+    let id = l.pool.find(name)
+    if id == NONE { return NONE }
+    let part = NONE
+    if module.len > 0 {
+        part = l.parts.find(module)
+        if part == NONE && import == NONE { return NONE }
+    }
+    let best: u32 = 0
+    let found = NONE
+    let same = false
+    let lang = l.langs[l.file.to_u64()]
+    let c = l.by_name.first[id.to_u64()]
+    while c != NONE {
+        let s = c
+        c = l.by_name.next[s.to_u64()]
+        let kind = l.kinds[s.to_u64()].0
+        if (want >> kind.to_u32()) & 1 == 0 || kind == rgraphd.facts.METHOD || kind == rgraphd.facts.FIELD { continue }
+        let f = l.files[s.to_u64()]
+        if !related(lang, l.langs[f.to_u64()]) { continue }
+        let score: u32 = 0
+        if import != NONE { score = l.fits(import, f) }
+        if near && l.crates[f.to_u64()] != l.crates[l.file.to_u64()] { continue }
+        if part != NONE {
+            for i in l.path_at[f.to_u64()].to_u64()..l.path_at[f.to_u64() + 1].to_u64() {
+                if l.path_parts[i] == part { score = std.num.max(score, 100) + 60 }
+            }
+            // `a::b::f` with `b` alone must not reach into `b/c/`.
+            let end = l.path_at[f.to_u64() + 1].to_u64()
+            if score > 0 && l.path_parts[end - 1] == part { score += 60 }
+            // `mod inner { .. }` in some file.
+            let q = l.pool.get(l.quals[s.to_u64()])
+            if q.len == module.len + 2 + name.len && std.bytes.starts_with(q, module) { score = std.num.max(score, 100) + 80 }
+        }
+        if score == 0 { continue }
+        if l.crates[f.to_u64()] == l.crates[l.file.to_u64()] { score += 25 }
+        score += l.shared(f, l.file) + l.short(f)
+        if score > best {
+            best = score
+            found = s
+            same = false
+        } else if score == best && f != l.files[found.to_u64()] {
+            same = true
+        }
+    }
+    if same { NONE } else { found }
+}
+
+/// `path::name`, where `path` is a type or a module.
+priv fn Linker.of_path(mut l: Linker, name: [u8], whole: [u8], want: u32) -> u32 {
+    let lang = l.langs[l.file.to_u64()]
+    let at = rgraphd.text.rfind_colons(whole, rgraphd.text.R { lo: 0, hi: whole.len })
+    let path = if at < whole.len { whole[at + 2..whole.len] } else { whole }
+    let near = at < whole.len && (std.bytes.starts_with(whole, b"crate::") || std.bytes.starts_with(whole, b"super::") || std.bytes.starts_with(whole, b"self::"))
+    let raw = l.id_of(path)
+    if raw != NONE && lang != rgraphd.grammar.GO {
+        let t = l.type_of(path, if lang == rgraphd.grammar.RUST && at < whole.len { whole[0..at] } else { whole[0..0] })
+        if real(t) {
+            return l.member(t, name, want | (1 << 13), 3)
+        }
+        // `inner::f` or a module's function: the nearest that is called so in full.
+        if lang == rgraphd.grammar.ELIXIR || lang == rgraphd.grammar.BLOOD {
+            l.scratch.clear()
+            l.scratch.push_bytes(l.pool.get(raw))
+            l.scratch.push_str("::")
+            l.scratch.push_bytes(name)
+            let (s, _how) = l.pick(l.pool.find(l.scratch.view_of()), true, want, l.file, NONE)
+            if s != NONE { return s }
+        }
+    }
+    if lang == rgraphd.grammar.RUST {
+        let m = l.written_module(whole)
+        if m != NONE {
+            let s = l.visible(m, name, want, 4)
+            if s != NONE { return if s == OUTSIDE { NONE } else { s } }
+        }
+    }
+    // `a::b::f`: the import can be of `a`.
+    let import = l.import_of(path)
+    if import == NONE && at < whole.len && !near {
+        let e = std.bytes.find(whole, 0, whole.len, b"::")
+        import = l.import_of(whole[0..e])
+    }
+    let real_name = l.real_name(path)
+    if std.bytes.eq(path, b"self") || std.bytes.eq(path, b"super") || std.bytes.eq(path, b"crate") {
+        let (s, how) = l.pick(l.pool.find(name), false, want & ~(1u32 << 2), l.file, NONE)
+        return if how >= 2 { s } else { NONE }
+    }
+    let module: [u8] = if lang == rgraphd.grammar.GO { b"" } else { real_name }
+    l.in_module(name, import, module, near, want)
+}
+
+/// A bare name.
+priv fn Linker.plain(mut l: Linker, name: [u8], want: u32) -> u32 {
+    l.guess = false
+    l.open = false
+    let id = l.id_of(name)
+    if id == NONE { return NONE }
+    let import = l.import_of(name)
+    let lang = l.langs[l.file.to_u64()]
+    if lang == rgraphd.grammar.RUST {
+        let s = l.visible(l.file, name, want, 4)
+        if s != NONE { return if s == OUTSIDE { NONE } else { s } }
+    }
+    let (s, how) = l.pick(id, false, want, l.file, import)
+    if how == 3 { return s }
+    if import == NONE {
+        for k in 0..l.all_of.len() {
+            let (s2, how2) = l.pick(id, false, want, l.file, l.all_of[k])
+            if how2 == 3 && s2 != NONE { return s2 }
+        }
+    }
+    // Constants can be called only where they can be seen.
+    if lang >= rgraphd.grammar.TYPESCRIPT && lang <= rgraphd.grammar.PYTHON {
+        let (c, sure) = l.pick(id, false, VALUES, l.file, import)
+        if c != NONE && sure == 3 { return c }
+    }
+    if how == 0 { return NONE }
+    match lang {
+        2 => if how == 2 { s } else { NONE },
+        1 => {
+            // Macros and `use x::*` need no import by name.
+            if import != NONE { return NONE }
+            if l.all_of.len() == 0 && s != NONE && l.kinds[s.to_u64()].0 != rgraphd.facts.MACRO { return NONE }
+            l.guess = how < 2
+            l.open = s == NONE
+            s
+        },
+        3 | 4 | 5 | 6 => {
+            if import != NONE {
+                // Brought in through a file that passes it on, if only one fits.
+                l.guess = true
+                return if l.only(id, want) && l.import_file[import.to_u64()] != NONE { s } else { NONE }
+            }
+            l.guess = true
+            if how == 2 && l.only(id, want) { s } else { NONE }
+        },
+        _ => {
+            l.guess = true
+            l.open = s == NONE
+            s
+        },
+    }
+}
+
+/// Whether one symbol alone has this name and one of these kinds, in a language that fits.
+priv fn Linker.only(l: Linker, id: u32, want: u32) -> bool {
+    let n: u64 = 0
+    let c = l.by_name.first[id.to_u64()]
+    while c != NONE && n < 2 {
+        if (want >> l.kinds[c.to_u64()].0.to_u32()) & 1 != 0 && related(l.langs[l.file.to_u64()], l.langs[l.files[c.to_u64()].to_u64()]) { n += 1 }
+        c = l.by_name.next[c.to_u64()]
+    }
+    n == 1
+}
+
+/// Names that the standard libraries use too, so that they say nothing on their own.
+priv fn is_common(name: str) -> bool {
+    if passes(name) { return true }
+    match name {
+        "push" | "insert" | "len" | "map" | "add" | "set" | "contains" | "is_empty" | "to_string" | "clear" | "send" | "recv" | "join"
+            | "split" | "trim" | "parse" | "from" | "into" | "new" | "default" | "fmt" | "eq" | "cmp" | "hash" | "drop" | "close" | "open"
+            | "run" | "start" | "stop" | "wait" | "extend" | "append" | "keys" | "sort" | "min" | "max" | "sum" | "count" | "any" | "all"
+            | "fold" | "for_each" | "forEach" | "then" | "catch" | "match" | "replace" | "find_map" | "flat_map" | "zip" | "as_str" | "as_bytes"
+            | "bind" | "execute" | "query" | "fetch_one" | "fetch_all" | "status" | "body" | "text" | "json" | "headers" | "header"
+            | "path" | "name" | "id" | "error" | "Error" | "String" | "Close" | "Write" | "Read" | "Get" | "Set" | "Add" | "Len" | "Run"
+            | "Start" | "Stop" | "Done" | "Wait" | "Lock" | "Unlock" | "Next" | "Scan" | "Do" | "Call" | "build" | "spawn" | "flush" | "reset"
+            | "update" | "delete" | "delete_one" | "find_one" | "log" | "info" | "warn" | "debug" | "has" | "includes" | "store" | "swap"
+            | "commit" | "rollback" | "begin" | "connect" | "call" | "poll" | "abort" | "arg" | "args" | "env" | "output" | "exists" | "exit" | "state"
+            // More of what the standard libraries have.
+            | "position" | "retain" | "truncate" | "chunks" | "windows" | "last" | "first" | "get" | "remove" | "entry" | "read" | "write"
+            | "seek" | "rev" | "enumerate" | "skip" | "elapsed" | "timestamp" | "next" | "iter" | "contains_key" | "starts_with"
+            | "ends_with" | "indexOf" | "concat" | "slice" | "splice" | "resolve" | "test" | "exec" | "strip" | "lower" | "upper"
+            | "format" | "items" | "values" | "pop" | "index" | "group" | "sub" => true,
+        _ => false,
+    }
+}
+
+/// The symbol that a reference means, or `NONE`.
+priv fn Linker.resolve(mut l: Linker, name: [u8], qual: Option<[u8]>, kind: u32) -> u32 {
+    l.guess = false
+    l.open = false
+    let .Some(q) = qual else {
+        if kind == rgraphd.facts.REFERENCES || kind == rgraphd.facts.IMPLEMENTS || kind == rgraphd.facts.EMBEDS {
+            let t = l.type_of(name, b"")
+            if real(t) { return t }
+            // Python's `@wraps`.
+            if l.langs[l.file.to_u64()] != rgraphd.grammar.PYTHON { return NONE }
+        }
+        // Elixir's and Blood's functions in modules count as methods.
+        let lang = l.langs[l.file.to_u64()]
+        return l.plain(name, if lang >= rgraphd.grammar.ELIXIR { CALLABLE | (1 << 2) } else { CALLABLE })
+    }
+    if q.len == 0 { return NONE }
+    let mark = q[0]
+    if mark != ':' && mark != '=' && mark != '$' && mark != '?' {
+        if kind == rgraphd.facts.REFERENCES || kind == rgraphd.facts.IMPLEMENTS || kind == rgraphd.facts.EMBEDS {
+            if l.langs[l.file.to_u64()] == rgraphd.grammar.GO {
+                let t = l.type_of(name, q)
+                return if real(t) { t } else { NONE }
+            }
+        }
+        return l.of_path(name, q, ANY & ~(1u32 << 11))
+    }
+    let t = if mark == '?' { NONE } else { l.eval(q) }
+    l.guess = false
+    l.open = false
+    if t == OUTSIDE { return NONE }
+    if t == MODULE { return l.in_module(name, l.module, b"", false, ANY) }
+    if t != NONE {
+        let m = l.member(t, name, METHODS | VALUES, 3)
+        // A type parameter or a type from outside with the same name can still have it.
+        return m
+    }
+    // Nothing is known about the receiver.
+    let id = l.pool.find(name)
+    if id == NONE { return NONE }
+    l.guess = true
+    if l.only(id, 1 << 2) && !is_common(std.text.from_utf8_lossy(name)) {
+        let c = l.by_name.first[id.to_u64()]
+        while c != NONE {
+            if l.kinds[c.to_u64()].0 == rgraphd.facts.METHOD && related(l.langs[l.file.to_u64()], l.langs[l.files[c.to_u64()].to_u64()]) { return c }
+            c = l.by_name.next[c.to_u64()]
+        }
+    }
+    l.open = true
+    NONE
+}
+
+/// Resolves the references of every file to edges. `top[i]` is the symbol that stands for what is
+/// outside of all others in file `i`. Calls that stay open go to `loose` as name, caller and line.
+pub fn Linker.link(mut l: Linker, facts: [rgraphd.facts.Facts], facts_of: [u32], starts: [u32], top: [u32], mut loose: Vec<(u32, u32, u32)>) -> Vec<Edge> {
+    // Types that are written out first, then those that follow from them.
+    for i in 0..facts_of.len {
+        if facts_of[i] == NONE { continue }
+        let f = facts[facts_of[i].to_u64()]
+        l.enter(i.to_u32(), f)
+        for k in 0..f.syms.len() {
+            let ty = f.syms[k].ty
+            if ty.missing() { continue }
+            let note = f.str(ty)
+            if note[0] == ':' && std.bytes.find_byte(note, 0, note.len, '.') == note.len { l.gives[starts[i].to_u64() + k] = l.eval(note) }
+        }
+        for r in f.refs {
+            if r.kind != rgraphd.facts.IMPLEMENTS && r.kind != rgraphd.facts.EMBEDS { continue }
+            let target = f.str(r.target)
+            let from = NONE
+            let to = NONE
+            if r.from == NONE {
+                if r.qual.missing() { continue }
+                from = l.type_of(f.str(r.qual), b"")
+                to = l.type_of(target, b"")
+            } else {
+                from = starts[i] + r.from
+                to = l.resolve(target, if r.qual.missing() { .None } else { .Some(f.str(r.qual)) }, r.kind)
+            }
+            if !real(from) || !real(to) || from == to { continue }
+            let list = if l.supers.remove(from) is .Some(v) { v } else { [] }
+            if !list.contains(to) { list.push(to) }
+            l.supers.insert(from, move list)
+        }
+    }
+    for _ in 0..2 {
+        for i in 0..facts_of.len {
+            if facts_of[i] == NONE { continue }
+            let f = facts[facts_of[i].to_u64()]
+            l.enter(i.to_u32(), f)
+            for k in 0..f.syms.len() {
+                let ty = f.syms[k].ty
+                let at = starts[i].to_u64() + k
+                if !ty.missing() && l.gives[at] == NONE { l.gives[at] = l.eval(f.str(ty)) }
+            }
+            for p in f.fields {
+                let q = l.pool.find(f.str(p.key))
+                if q == NONE || std.bytes.starts_with(f.str(p.key), b"mod ") || l.extra.lookup(q) is .Some(_) { continue }
+                let t = l.eval(f.str(p.value))
+                if t != NONE { l.extra.insert(q, t) }
+            }
+        }
+    }
+
+    let edges: Vec<Edge> = []
+    for i in 0..facts_of.len {
+        if facts_of[i] == NONE { continue }
+        let f = facts[facts_of[i].to_u64()]
+        l.enter(i.to_u32(), f)
+        for r in f.refs {
+            if r.kind == rgraphd.facts.EMBEDS { continue }
+            let target = f.str(r.target)
+            let from = if r.from == NONE { top[i] } else { starts[i] + r.from }
+            let to = NONE
+            if r.from == NONE && r.kind == rgraphd.facts.IMPLEMENTS {
+                // `impl Trait for Type` stands outside any symbol; the edge starts at the type.
+                if r.qual.missing() { continue }
+                from = l.type_of(f.str(r.qual), b"")
+                to = l.type_of(target, b"")
+                l.guess = false
+                if !real(from) || !real(to) { continue }
+            } else {
+                if from == NONE { continue }
+                to = l.resolve(target, if r.qual.missing() { .None } else { .Some(f.str(r.qual)) }, r.kind)
+            }
+            let kind = r.kind
+            if kind == rgraphd.facts.VALUE {
+                if to == NONE || l.guess { continue }
+                let k = l.kinds[to.to_u64()].0
+                if k != rgraphd.facts.FUNCTION && k != rgraphd.facts.METHOD { continue }
+                kind = rgraphd.facts.REFERENCES
+            }
+            let line = r.line & LINE
+            if to != NONE {
+                if to != from { edges.push(Edge { from: from, to: to, kind_line: (kind << 28) | line | (if l.guess { GUESS } else { 0 }) }) }
+            } else if l.open && kind == rgraphd.facts.CALLS {
+                loose.push((l.pool.find(target), from, line))
+            }
+        }
+    }
+    edges
+}

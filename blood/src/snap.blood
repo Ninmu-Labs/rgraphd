@@ -13,6 +13,8 @@ priv const NAMES: u64 = 8
 priv const PATHS: u64 = 9
 priv const IMPORTS: u64 = 10
 priv const IMPORTERS: u64 = 11
+priv const LOOSE: u64 = 12
+priv const OUTLINE: u64 = 13
 
 pub const NONE: u32 = 0xFFFFFFFF
 
@@ -30,10 +32,10 @@ pub struct Node {
 }
 
 @derive(Copy)
-pub struct File { pub path: u32, pub lo: u32, pub hi: u32, pub lines: u32 }
+pub struct File { pub path: u32, pub lo: u32, pub hi: u32, pub lines: u32, pub lang: u8 }
 
 @derive(Copy)
-pub struct Edge { pub target: u32, pub kind: u32, pub line: u32 }
+pub struct Edge { pub target: u32, pub kind: u32, pub line: u32, pub guess: bool }
 
 /// An open snapshot, and the repository it belongs to.
 pub linear struct Snapshot {
@@ -43,8 +45,8 @@ pub linear struct Snapshot {
     pub path: str
     priv map: std.ReadMap
     /// Start and length in items of each array.
-    priv at: [u64; 12]
-    priv count: [u64; 12]
+    priv at: [u64; 14]
+    priv count: [u64; 14]
     /// All strings in ASCII lower case, at the same places as in the snapshot, for searches.
     pub lower: std.bytes.Bytes
 }
@@ -52,24 +54,23 @@ pub linear struct Snapshot {
 /// Opens a snapshot; `.None` when the file isn't one.
 pub fn open(path: str, repo: str, root: str) -> Option<Snapshot> needs { std.sys.Fs } {
     let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { _ => return .None }
-    let at: [u64; 12] = [0; 12]
-    let count: [u64; 12] = [0; 12]
+    let at: [u64; 14] = [0; 14]
+    let count: [u64; 14] = [0; 14]
     if !header(map.view_of(), mut at, mut count) {
         std.ReadMap.close(move map) catch { _ => () }
         return .None
     }
-    let lower = std.bytes.Bytes.with_capacity(count[0])
-    for c in map.view_of()[at[0]..at[0] + count[0]] { lower.push_byte(rgraphd.words.lower(c)) }
+    let lower = rgraphd.words.lower_all(map.view_of()[at[0]..at[0] + count[0]])
     .Some(Snapshot {
         repo: repo.clone(), root: root.clone(), path: path.clone(), map: move map, at: at, count: count, lower: lower,
     })
 }
 
-priv fn header(b: [u8], mut at: [u64; 12], mut count: [u64; 12]) -> bool {
+priv fn header(b: [u8], mut at: [u64; 14], mut count: [u64; 14]) -> bool {
     if b.len < rgraphd.graph.HEADER_LEN || !std.bytes.starts_with(b, b"RGRPHCSR") { return false }
     if std.bytes.load_u32_le(b, 8) != rgraphd.graph.SCHEMA { return false }
-    let item: [u64; 12] = [1, 4, 40, 32, 4, 8, 4, 8, 16, 16, 16, 4]
-    for i in 0..12 {
+    let item: [u64; 14] = [1, 4, 40, 32, 4, 8, 4, 8, 16, 16, 16, 4, 12, 1]
+    for i in 0..rgraphd.graph.PARTS {
         at[i] = std.bytes.load_u64_le(b, 40 + i * 16)
         count[i] = std.bytes.load_u64_le(b, 48 + i * 16)
         if at[i] > b.len || count[i] > (b.len - at[i]) / item[i] { return false }
@@ -83,6 +84,9 @@ pub fn Snapshot.close(move s: Snapshot) {
 }
 
 @inline(always) priv fn Snapshot.word(s: Snapshot, part: u64, i: u64) -> u32 { std.bytes.load_u32_le(s.map.view_of(), s.at[part] + i * 4) }
+
+/// All strings one after another, as written.
+pub fn Snapshot.pool(s: Snapshot) -> [u8] { s.map.view_of()[s.at[0]..s.at[0] + s.count[0]] }
 
 pub fn Snapshot.commit(s: Snapshot) -> [u8] { s.map.view_of()[16..36] }
 pub fn Snapshot.disk_bytes(s: Snapshot) -> u64 { s.map.len() }
@@ -117,7 +121,7 @@ pub fn Snapshot.file(s: Snapshot, id: u32) -> File {
     let p = s.at[FILES] + id.to_u64() * 40
     File {
         path: std.bytes.load_u32_le(b, p), lo: std.bytes.load_u32_le(b, p + 4), hi: std.bytes.load_u32_le(b, p + 8),
-        lines: std.bytes.load_u32_le(b, p + 12),
+        lines: std.bytes.load_u32_le(b, p + 12), lang: b[p + 36],
     }
 }
 
@@ -126,6 +130,9 @@ pub fn Snapshot.oid(s: Snapshot, file: u32) -> [u8] {
     let p = s.at[FILES] + file.to_u64() * 40 + 16
     s.map.view_of()[p..p + 20]
 }
+
+/// The string that is the path of a file.
+@inline(always) pub fn Snapshot.path_id(s: Snapshot, file: u32) -> u32 { s.word(FILES, file.to_u64() * 10) }
 
 pub fn Snapshot.file_path(s: Snapshot, file: u32) -> [u8] { s.str(s.file(file).path) }
 
@@ -138,8 +145,50 @@ pub fn Snapshot.edge_range(s: Snapshot, id: u32, incoming: bool) -> (u64, u64) {
 pub fn Snapshot.edge(s: Snapshot, i: u64, incoming: bool) -> Edge {
     let p = s.at[if incoming { REV } else { FWD }] + i * 8
     let kl = std.bytes.load_u32_le(s.map.view_of(), p + 4)
-    Edge { target: std.bytes.load_u32_le(s.map.view_of(), p), kind: kl >> 28, line: kl & 0x0FFFFFFF }
+    Edge { target: std.bytes.load_u32_le(s.map.view_of(), p), kind: kl >> 28, line: kl & 0x07FFFFFF, guess: kl & rgraphd.graph.GUESS != 0 }
 }
+
+/// Whether edge `i` only repeats the one before it on another line. `lo` starts the symbol's range.
+pub fn Snapshot.repeats(s: Snapshot, i: u64, lo: u64, incoming: bool) -> bool {
+    if i == lo { return false }
+    let a = s.edge(i, incoming)
+    let b = s.edge(i - 1, incoming)
+    a.target == b.target && a.kind == b.kind
+}
+
+/// How many different symbols are at the other end of a symbol's edges.
+pub fn Snapshot.degree(s: Snapshot, id: u32, incoming: bool) -> u64 {
+    let (lo, hi) = s.edge_range(id, incoming)
+    let n: u64 = 0
+    let last = NONE
+    for i in lo..hi {
+        let t = s.edge(i, incoming).target
+        if t != last { n += 1 }
+        last = t
+    }
+    n
+}
+
+/// Calls of something named `name` (a string's number) that could not be linked to one symbol:
+/// the caller and the line.
+pub fn Snapshot.loose(s: Snapshot, name: u32) -> Vec<(u32, u32)> {
+    let b = s.map.view_of()
+    let lo: u64 = 0
+    let hi = s.count[LOOSE]
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if std.bytes.load_u32_le(b, s.at[LOOSE] + mid * 12) < name { lo = mid + 1 } else { hi = mid }
+    }
+    let out: Vec<(u32, u32)> = []
+    while lo < s.count[LOOSE] && std.bytes.load_u32_le(b, s.at[LOOSE] + lo * 12) == name {
+        out.push((std.bytes.load_u32_le(b, s.at[LOOSE] + lo * 12 + 4), std.bytes.load_u32_le(b, s.at[LOOSE] + lo * 12 + 8)))
+        lo += 1
+    }
+    out
+}
+
+/// Counts about the whole repository; `rgraphd.graph.overview` describes them.
+pub fn Snapshot.overview(s: Snapshot) -> [u8] { s.map.view_of()[s.at[OUTLINE]..s.at[OUTLINE] + s.count[OUTLINE]] }
 
 /// The first entry of a sorted hash index whose hash is at least `h`.
 priv fn Snapshot.lower_bound(s: Snapshot, part: u64, h: u64) -> u64 {
@@ -214,17 +263,38 @@ pub fn Snapshot.resolve(s: Snapshot, id: [u8]) -> u32 {
         let name = std.bytes.Bytes.with_capacity(clean.len)
         for c in clean { name.push_byte(rgraphd.words.lower(c)) }
         let found = s.named(name.view_of())
-        return if found.len() > 0 { found[0] } else { NONE }
+        // Of several, the one that most code uses; fields only when there is nothing else.
+        let best = NONE
+        let most: u32 = 0
+        for id in found {
+            let (lo, hi) = s.edge_range(id, true)
+            let n = (hi - lo).to_u32() * 2 + (if s.node(id).flags & rgraphd.facts.MEMBER == 0 { 0x80000000u32 } else { 1 })
+            if n > most {
+                most = n
+                best = id
+            }
+        }
+        return best
     }
     let file = s.find_file(clean[0..sep])
     if file == NONE { return NONE }
     let qual = clean[sep + 2..clean.len]
     let f = s.file(file)
+    // A field and a method can share a name: the method wins.
+    let best = NONE
+    let rank: u32 = 0
     for i in f.lo..f.hi {
         let n = s.node(i)
-        if std.bytes.eq(s.str(n.qual), qual) || std.bytes.eq(s.str(n.name), qual) { return i }
+        let whole = std.bytes.eq(s.str(n.qual), qual)
+        if !whole && !std.bytes.eq(s.str(n.name), qual) { continue }
+        let r: u32 = (if whole { 2 } else { 0 }) + (if n.flags & rgraphd.facts.MEMBER == 0 { 2 } else { 1 })
+        if r == 4 { return i }
+        if r > rank {
+            rank = r
+            best = i
+        }
     }
-    NONE
+    best
 }
 
 /// `path` without a leading `<repo>/`.
@@ -236,7 +306,7 @@ pub fn Snapshot.strip_repo(s: Snapshot, path: [u8]) -> [u8] {
 pub fn kind_name(kind: u8) -> str {
     match kind {
         1 => "function", 2 => "method", 3 => "struct", 4 => "enum", 5 => "trait", 6 => "interface", 7 => "class",
-        8 => "module", 9 => "const", 10 => "type", 11 => "field", 12 => "macro", _ => "unknown",
+        8 => "module", 9 => "const", 10 => "type", 11 => "field", 12 => "macro", 13 => "variant", _ => "unknown",
     }
 }
 

@@ -76,107 +76,166 @@ pub fn encode(k: (git.Oid, u8), f: rgraphd.facts.Facts, mut out: std.bytes.Bytes
     out.push_u32_le((rgraphd.facts.VERSION << 8) | k.1.to_u32())
     out.push_u64_le(0)
     let at = out.len()
-    for n in [f.lines.to_u64(), f.txt.len(), f.syms.len(), f.imports.len(), f.names.len(), f.refs.len(), f.aliases.len(), f.returns.len()] {
+    for n in [f.lines.to_u64(), f.txt.len(), f.syms.len(), f.imports.len(), f.names.len(), f.refs.len(), f.aliases.len(), f.fields.len()] {
         out.push_u32_le(n.to_u32())
     }
     out.push_bytes(f.txt)
+    // Most numbers are close to the one before, so small steps in few bytes save most of the space.
+    let w = Packer { last: 0, line: 0 }
     for s in f.syms {
-        span(mut out, s.name)
-        span(mut out, s.parent)
-        span(mut out, s.sig)
-        span(mut out, s.doc)
-        out.push_u32_le(s.start)
-        out.push_u32_le(s.end)
-        out.push_u32_le(s.kind.to_u32() | (s.flags.to_u32() << 8))
+        w.span(mut out, s.name)
+        w.span(mut out, s.parent)
+        w.span(mut out, s.sig)
+        w.span(mut out, s.doc)
+        w.span(mut out, s.ty)
+        w.line(mut out, s.start)
+        number(mut out, s.end - s.start)
+        out.push_byte(s.kind)
+        out.push_byte(s.flags)
     }
     for m in f.imports {
-        span(mut out, m.path)
-        out.push_u32_le(m.names_lo)
-        out.push_u32_le(m.names_hi)
-        out.push_u32_le(if m.reexport { 1 } else { 0 })
-        out.push_u32_le(m.line)
+        w.span(mut out, m.path)
+        number(mut out, m.names_lo)
+        number(mut out, m.names_hi - m.names_lo)
+        out.push_byte(if m.reexport { 1 } else { 0 })
+        w.line(mut out, m.line)
     }
-    for n in f.names { span(mut out, n) }
+    for n in f.names { w.span(mut out, n) }
     for r in f.refs {
-        out.push_u32_le(r.from)
-        span(mut out, r.target)
-        span(mut out, r.qual)
-        out.push_u32_le(r.kind)
-        out.push_u32_le(r.line)
+        number(mut out, if r.from == rgraphd.facts.NONE { 0 } else { r.from + 1 })
+        w.span(mut out, r.target)
+        w.span(mut out, r.qual)
+        out.push_byte(r.kind.to_u8())
+        w.line(mut out, r.line)
     }
     for p in f.aliases {
-        span(mut out, p.key)
-        span(mut out, p.value)
+        w.span(mut out, p.key)
+        w.span(mut out, p.value)
     }
-    for p in f.returns {
-        span(mut out, p.key)
-        span(mut out, p.value)
+    for p in f.fields {
+        w.span(mut out, p.key)
+        w.span(mut out, p.value)
     }
     let sum = std.hash.wyhash(out.view_of()[at..out.len()], 0)
     out.put_u32_le(start + 4, (out.len() - at).to_u32())
     out.put_u64_le(start + 32, sum)
 }
 
-priv fn span(mut out: std.bytes.Bytes, s: rgraphd.facts.Span) {
-    out.push_u32_le(s.lo)
-    out.push_u32_le(s.hi)
+/// A number in as many bytes as it needs, seven bits in each.
+@inline
+priv fn number(mut out: std.bytes.Bytes, v: u32) {
+    let x = v
+    while x >= 0x80 {
+        out.push_byte(((x & 0x7F) | 0x80).to_u8())
+        x = x >> 7
+    }
+    out.push_byte(x.to_u8())
 }
 
-priv struct Reader { priv at: u64 }
+/// A step in either direction as a number: 0, -1, 1, -2, ...
+@inline(always)
+priv fn step(from: u32, to: u32) -> u32 { if to >= from { (to - from) * 2 } else { (from - to) * 2 - 1 } }
+
+/// What the next span and the next line are written relative to.
+priv struct Packer { priv last: u32, priv line: u32 }
+
+@inline
+priv fn Packer.span(mut p: Packer, mut out: std.bytes.Bytes, s: rgraphd.facts.Span) {
+    if s.missing() {
+        out.push_byte(0)
+        return
+    }
+    number(mut out, step(p.last, s.lo) + 1)
+    number(mut out, s.hi - s.lo)
+    p.last = s.hi
+}
+
+@inline
+priv fn Packer.line(mut p: Packer, mut out: std.bytes.Bytes, v: u32) {
+    number(mut out, step(p.line, v))
+    p.line = v
+}
+
+priv struct Reader { priv at: u64, priv last: u32, priv line: u32 }
 
 @inline(always)
-priv fn Reader.word(mut r: Reader, b: [u8]) -> u32 {
-    let v = std.bytes.load_u32_le(b, r.at)
-    r.at += 4
+priv fn Reader.byte(mut r: Reader, b: [u8]) -> u8 {
+    r.at += 1
+    b[r.at - 1]
+}
+
+@inline
+priv fn Reader.number(mut r: Reader, b: [u8]) -> u32 {
+    let v: u32 = 0
+    let shift: u32 = 0
+    while true {
+        let c = r.byte(b)
+        v = v | ((c & 0x7F).to_u32() << shift)
+        if c < 0x80 { break }
+        shift += 7
+    }
     v
 }
 
 @inline(always)
+priv fn back(from: u32, s: u32) -> u32 { if s & 1 == 0 { from + s / 2 } else { from - (s / 2 + 1) } }
+
+@inline
 priv fn Reader.span(mut r: Reader, b: [u8]) -> rgraphd.facts.Span {
-    let lo = r.word(b)
-    rgraphd.facts.Span { lo: lo, hi: r.word(b) }
+    let s = r.number(b)
+    if s == 0 { return rgraphd.facts.NO_SPAN }
+    let lo = back(r.last, s - 1)
+    r.last = lo + r.number(b)
+    rgraphd.facts.Span { lo: lo, hi: r.last }
+}
+
+@inline
+priv fn Reader.next_line(mut r: Reader, b: [u8]) -> u32 {
+    r.line = back(r.line, r.number(b))
+    r.line
 }
 
 priv fn decode(b: [u8]) -> Option<rgraphd.facts.Facts> {
     if b.len < 32 { return .None }
-    let r = Reader { at: 0 }
     let n: [u64; 8] = [0; 8]
-    for i in 0..8 { n[i] = r.word(b).to_u64() }
-    if 32 + n[1] + n[2] * 44 + n[3] * 24 + n[4] * 8 + n[5] * 28 + (n[6] + n[7]) * 16 != b.len { return .None }
+    for i in 0..8 { n[i] = std.bytes.load_u32_le(b, i * 4).to_u64() }
+    if 32 + n[1] > b.len { return .None }
     let f = rgraphd.facts.Facts {
         lines: n[0].to_u32(), txt: std.bytes.Bytes.with_capacity(n[1]),
         syms: Vec.with_capacity<rgraphd.facts.Sym>(n[2]), imports: Vec.with_capacity<rgraphd.facts.Import>(n[3]),
         names: Vec.with_capacity<rgraphd.facts.Span>(n[4]), refs: Vec.with_capacity<rgraphd.facts.Ref>(n[5]),
     }
     f.txt.push_bytes(b[32..32 + n[1]])
-    r.at = 32 + n[1]
+    let r = Reader { at: 32 + n[1], last: 0, line: 0 }
     for _ in 0..n[2] {
         let name = r.span(b)
         let parent = r.span(b)
         let sig = r.span(b)
         let doc = r.span(b)
-        let start = r.word(b)
-        let end = r.word(b)
-        let kf = r.word(b)
+        let ty = r.span(b)
+        let start = r.next_line(b)
+        let end = start + r.number(b)
+        let kind = r.byte(b)
         f.syms.push(rgraphd.facts.Sym {
-            name: name, parent: parent, sig: sig, doc: doc, start: start, end: end,
-            kind: (kf & 0xFF).to_u8(), flags: (kf >> 8).to_u8(),
+            name: name, parent: parent, sig: sig, doc: doc, ty: ty, start: start, end: end, kind: kind, flags: r.byte(b),
         })
     }
     for _ in 0..n[3] {
         let path = r.span(b)
-        let lo = r.word(b)
-        let hi = r.word(b)
-        let re = r.word(b)
-        f.imports.push(rgraphd.facts.Import { path: path, names_lo: lo, names_hi: hi, reexport: re != 0, line: r.word(b) })
+        let lo = r.number(b)
+        let hi = lo + r.number(b)
+        let re = r.byte(b)
+        f.imports.push(rgraphd.facts.Import { path: path, names_lo: lo, names_hi: hi, reexport: re != 0, line: r.next_line(b) })
     }
     for _ in 0..n[4] { f.names.push(r.span(b)) }
     for _ in 0..n[5] {
-        let from = r.word(b)
+        let from = r.number(b)
         let target = r.span(b)
         let qual = r.span(b)
-        let kind = r.word(b)
-        f.refs.push(rgraphd.facts.Ref { from: from, target: target, qual: qual, kind: kind, line: r.word(b) })
+        let kind = r.byte(b).to_u32()
+        f.refs.push(rgraphd.facts.Ref {
+            from: if from == 0 { rgraphd.facts.NONE } else { from - 1 }, target: target, qual: qual, kind: kind, line: r.next_line(b),
+        })
     }
     for _ in 0..n[6] {
         let key = r.span(b)
@@ -184,20 +243,20 @@ priv fn decode(b: [u8]) -> Option<rgraphd.facts.Facts> {
     }
     for _ in 0..n[7] {
         let key = r.span(b)
-        f.returns.push(rgraphd.facts.Pair { key: key, value: r.span(b) })
+        f.fields.push(rgraphd.facts.Pair { key: key, value: r.span(b) })
     }
-    .Some(f)
+    if r.at == b.len { .Some(f) } else { .None }
 }
 
 /// Adds encoded records to the log and waits until they are on disk.
 pub fn Cache.append(mut c: Cache, records: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     if records.len == 0 { return }
+    // Not forced to disk: a record that gets lost costs reading one file again.
     let fd = std.sys.Fs.open(c.path, .ReadWriteCreate)?
     let r = try {
         // Drop what an interrupted write left behind.
         std.sys.Fs.truncate(fd, c.end)?
         let _ = std.sys.Fs.write_at(fd, c.end, records)?
-        std.sys.Fs.sync(fd, .Stable)?
     }
     std.sys.Fs.close(move fd) catch { _ => () }
     r?

@@ -130,10 +130,11 @@ test "joining text segments drops dead contents" {
             let text = std.bytes.of_str(if i == 0 { "alpha shared words" } else { "beta shared words" })
             c.add(0, text)
             let oid: [u8; 20] = [i.to_u8() + 1; 20]
-            let b = rgraphd.words.layout([c], [rgraphd.words.Source { oid: oid, worker: 0, doc: 0, text: text.clone() }])
-            b.push_bytes(text)
             files.push("$top/$i.seg")
-            std.sys.Fs.write_durable(files[i], b, .Ordered)?
+            let end = std.sync.Atomic.new(0u64)
+            c.flush(files[i], end)?
+            let b = rgraphd.words.layout([c], [rgraphd.words.Source { oid: oid, worker: 0, doc: 0 }], text.len())
+            rgraphd.words.save(files[i], b, text.len())?
         }
         let live: Set<git.Oid> = Set.new()
         live.insert(rgraphd.cache.oid_at([2; 20], 0))

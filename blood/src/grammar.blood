@@ -17,6 +17,42 @@ pub fn lang_name(l: u8) -> str {
     }
 }
 
+/// The part of a path after its last dot; empty for hidden files and files without one.
+pub fn extension(path: str) -> str {
+    let p: [u8] = path
+    let dot = p.len
+    while dot > 0 && p[dot - 1] != '.' && p[dot - 1] != '/' { dot -= 1 }
+    if dot < 2 || p[dot - 1] != '.' || p[dot - 2] == '/' { "" } else { std.text.from_utf8_lossy(p[dot..p.len]) }
+}
+
+/// What a file is written in, for people: also for files without symbols.
+pub fn file_kind(path: [u8], lang: u8) -> str {
+    if lang != 0 { return lang_name(lang) }
+    other_kind(std.text.from_utf8_lossy(path))
+}
+
+priv fn other_kind(path: str) -> str {
+    match extension(path) {
+        "md" | "mdx" | "markdown" => "markdown", "sh" | "bash" | "zsh" => "shell", "yml" | "yaml" => "yaml",
+        "json" | "jsonc" => "json", "toml" => "toml", "sql" => "sql", "html" | "htm" => "html", "css" | "scss" => "css",
+        "proto" => "protobuf", "astro" => "astro", "vue" => "vue", "svelte" => "svelte", "tf" => "terraform",
+        "rb" => "ruby", "java" => "java", "kt" => "kotlin", "c" | "h" => "c", "cc" | "cpp" | "hpp" => "cpp",
+        "cs" => "csharp", "php" => "php", "swift" => "swift", "tla" => "tlaplus", "txt" => "text", "csv" | "tsv" => "table",
+        _ => "other",
+    }
+}
+
+/// Files whose name says that they hold no text. Their content is never read.
+pub fn is_binary(path: str) -> bool {
+    match extension(path) {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "ico" | "icns" | "bmp" | "tiff" | "psd" | "mp3" | "mp4" | "mov"
+            | "webm" | "wav" | "ogg" | "flac" | "m4a" | "pdf" | "zip" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "tar" | "7z"
+            | "jar" | "war" | "woff" | "woff2" | "ttf" | "otf" | "eot" | "wasm" | "so" | "a" | "o" | "dylib" | "dll"
+            | "exe" | "bin" | "class" | "pyc" | "db" | "sqlite" | "docx" | "xlsx" | "pptx" | "parquet" | "onnx" | "pt" => true,
+        _ => false,
+    }
+}
+
 /// The language of a path by its extension, or 0.
 pub fn lang_of(path: str) -> u8 {
     let p: [u8] = path
@@ -85,6 +121,28 @@ pub enum Kind {
     Clause
     Question
     Derive
+    /// A field of a struct, class or interface.
+    Member
+    /// A method that an interface asks for.
+    Signature
+    Variant
+    EnumBody
+    Assign
+    Constant
+    Scoped
+    New
+    Jsx
+    JsxValue
+    Heritage
+    Decorator
+    /// `if let`, `:=` and the like: names on the left, a value on the right.
+    Bind
+    For
+    Where
+    Switch
+    Case
+    /// An interface inside another.
+    Embed
 }
 
 priv fn kind_of(lang: u8, name: str) -> Kind {
@@ -106,12 +164,18 @@ priv fn kind_of(lang: u8, name: str) -> Kind {
             "impl_item" => .Impl,
             "use_declaration" => .Use,
             "let_declaration" => .Let,
+            "let_condition" => .Bind,
+            "where_clause" => .Where,
+            "for_expression" => .For,
             "call_expression" => .Call,
             "macro_invocation" => .MacroCall,
             "type_identifier" => .TypeName,
             "visibility_modifier" => .Visibility,
             "parameter" => .Param,
             "self_parameter" => .SelfParam,
+            "field_declaration" => .Member,
+            "enum_variant" => .Variant,
+            "scoped_identifier" | "scoped_type_identifier" => .Scoped,
             _ => .Other,
         }
     } else if lang == GO {
@@ -122,6 +186,15 @@ priv fn kind_of(lang: u8, name: str) -> Kind {
             "struct_type" => .StructType,
             "interface_type" => .InterfaceType,
             "import_spec" => .ImportSpec,
+            "field_declaration" => .Member,
+            "method_elem" => .Signature,
+            "const_spec" | "var_spec" => .Constant,
+            "short_var_declaration" => .Bind,
+            "range_clause" => .For,
+            "type_switch_statement" => .Switch,
+            "type_case" => .Case,
+            "type_elem" => .Embed,
+            "parameter_declaration" | "variadic_parameter_declaration" => .Param,
             "call_expression" => .Call,
             "type_identifier" => .TypeName,
             _ => .Other,
@@ -142,6 +215,16 @@ priv fn kind_of(lang: u8, name: str) -> Kind {
             "identifier" => .Identifier,
             "import_specifier" => .ImportSpecifier,
             "import_clause" | "named_imports" | "namespace_import" => .ImportGroup,
+            "property_signature" | "public_field_definition" | "field_definition" => .Member,
+            "method_signature" => .Signature,
+            "enum_body" => .EnumBody,
+            "type_identifier" => .TypeName,
+            "new_expression" => .New,
+            "required_parameter" | "optional_parameter" => .Param,
+            "for_in_statement" => .For,
+            "jsx_opening_element" | "jsx_self_closing_element" => .Jsx,
+            "jsx_expression" => .JsxValue,
+            "class_heritage" | "extends_clause" | "implements_clause" | "extends_type_clause" => .Heritage,
             _ => .Other,
         }
     } else if lang == PYTHON {
@@ -150,6 +233,10 @@ priv fn kind_of(lang: u8, name: str) -> Kind {
             "class_definition" => .Class,
             "import_statement" | "import_from_statement" => .Import,
             "call" => .Call,
+            "assignment" => .Assign,
+            "decorator" => .Decorator,
+            "typed_parameter" | "typed_default_parameter" => .Param,
+            "for_statement" => .For,
             _ => .Other,
         }
     } else if lang == ELIXIR {
@@ -178,6 +265,8 @@ priv fn kind_of(lang: u8, name: str) -> Kind {
             "visibility" => .Visibility,
             "parameter" => .Param,
             "attribute" => .Derive,
+            "field" => .Member,
+            "variant" => .Variant,
             _ => .Other,
         }
     }
@@ -201,6 +290,14 @@ pub struct Fields {
     pub source: u16 = 0
     pub target: u16 = 0
     pub service: u16 = 0
+    pub body: u16 = 0
+    pub property: u16 = 0
+    pub left: u16 = 0
+    pub args: u16 = 0
+    pub constructor: u16 = 0
+    pub supers: u16 = 0
+    pub right: u16 = 0
+    pub alias: u16 = 0
 }
 
 pub struct Grammar {
@@ -245,12 +342,15 @@ pub fn load(lang: u8) -> Grammar needs { rgraphd.ts.C, rgraphd.ts.Mem } {
     Grammar {
         lang: lang, ptr: ptr, aliases: rgraphd.ts.Aliases.of(ptr), kinds: kinds, named: named,
         f: Fields {
-            name: field(ptr, b"name"), ret: if lang == BLOOD { field(ptr, b"return") } else { field(ptr, b"return_type") },
+            name: field(ptr, b"name"), ret: if lang == BLOOD { field(ptr, b"return") } else if lang == GO { field(ptr, b"result") } else { field(ptr, b"return_type") },
             typ: field(ptr, b"type"), trait_: field(ptr, b"trait"), pattern: field(ptr, b"pattern"),
             value: field(ptr, b"value"), function: field(ptr, b"function"), macro_: field(ptr, b"macro"),
             type_params: field(ptr, b"type_parameters"), params: field(ptr, b"parameters"),
             receiver: field(ptr, b"receiver"), path: field(ptr, b"path"), source: field(ptr, b"source"),
             target: field(ptr, b"target"), service: field(ptr, b"service"),
+            body: field(ptr, b"body"), property: field(ptr, b"property"), left: field(ptr, b"left"),
+            args: field(ptr, b"arguments"), constructor: field(ptr, b"constructor"), supers: field(ptr, b"superclasses"),
+            right: field(ptr, b"right"), alias: field(ptr, b"alias"),
         },
     }
 }
