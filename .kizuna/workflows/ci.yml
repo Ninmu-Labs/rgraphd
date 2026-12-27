@@ -1,0 +1,23 @@
+name: rgraphd CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  rust:
+    name: Format, Clippy, and Tests
+    runs-on: [self-hosted, linux]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check formatting, clippy, and unit tests
+        run: |
+          set -eu
+          export CARGO_HOME="$PWD/.cargo"
+          export CARGO_BUILD_JOBS=4
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace --locked
