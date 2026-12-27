@@ -169,6 +169,22 @@ pub fn run(
     Done { stats: stats, snapshot: out.clone(), segment: if stats.texts > 0 { segment.clone() } else { "" } }
 }
 
+/// Only the snapshot of `HEAD`, without a cache or a text index.
+pub fn graph_only(root: str, workers: u64) -> rgraphd.graph.Built
+    needs { std.sys.Fs, std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem } fails { git.Error, std.sys.IoError } {
+    let repo = git.open(root)?
+    let l = list(repo)?
+    let jobs = [Job { entry: i.to_u32(), parse: true, words: false } for i in 0..l.entries.len()]
+    let todo = [i.to_u32() for i in 0..l.entries.len()]
+    let next = std.sync.Atomic.new(0u64)
+    let facts = [rgraphd.facts.Facts {} for _ in 0..jobs.len()]
+    let parts = std.tasks.run_workers(workers) { _w => read_files(repo, l.entries, jobs, todo, next) }
+    for p in move parts {
+        for r in move p.done { facts[r.of.to_u64()] = r.facts }
+    }
+    rgraphd.graph.build(l.commit, l.entries, facts, todo)
+}
+
 priv fn write_graph(l: Listing, facts: [rgraphd.facts.Facts], facts_of: [u32], out: str) -> Wrote needs { std.sys.Fs } {
     let b = rgraphd.graph.build(l.commit, l.entries, facts, facts_of)
     std.sys.Fs.write_durable(out, b.bytes, .Stable) catch { e => return .Failed { error: e } }

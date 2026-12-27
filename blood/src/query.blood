@@ -22,6 +22,12 @@ pub fn World.empty() -> World {
     World { repos: Vec.new_linear<rgraphd.snap.Snapshot>(), segs: Vec.new_linear<rgraphd.words.Segment>(), ranges: [], places: [], facts_bytes: 0, contents: 0 }
 }
 
+/// Whether this still shows `commit` of `repo`.
+pub fn World.has(w: World, repo: str, commit: [u8]) -> bool {
+    for i in 0..w.repos.len() { if w.repos[i].repo == repo { return std.bytes.eq(w.repos[i].commit(), commit) } }
+    false
+}
+
 /// Links file contents to the files that have them. Call after filling `repos` and `segs`.
 pub fn World.link(mut w: World) {
     let by_oid: Map<git.Oid, Vec<Place>> = Map.new()
@@ -752,14 +758,18 @@ priv fn World.get_editing_context(w: World, a: Args, ov: rgraphd.overlay.Overlay
     let (r, file) = w.file(a.need("path")?, a.text("repo"))?
     let s: view rgraphd.snap.Snapshot = w.repos[r]
     let f = s.file(file)
-    let callers: Set<u32> = Set.new()
+    // By name, since overloads share one.
+    let callers: Set<str> = Set.new()
     key(mut o, "external_callers")
     o.push_byte('[')
     for id in f.lo..f.hi {
         let (lo, hi) = s.edge_range(id, true)
         for i in lo..hi {
             let c = s.edge(i, true).target
-            if callers.len() == 30 || s.node(c).file == file || !callers.insert(c) { continue }
+            if callers.len() == 30 || s.node(c).file == file { continue }
+            let name = std.bytes.Bytes.new()
+            s.push_id(c, mut name)
+            if !callers.insert(std.text.from_utf8_lossy(name)) { continue }
             sep(mut o)
             symbol_id(mut o, s, c)
         }

@@ -1,0 +1,30 @@
+/// Talks to a running daemon over its socket, one request at a time.
+namespace rgraphd.client
+
+pub struct Failed { pub message: str }
+
+/// Sends one request and returns the raw JSON of its `result`.
+pub fn request(dir: str, method: str, params: str) -> str needs { std.sys.Unix, std.sys.Net } fails { Failed } {
+    let fd = std.sys.Unix.connect(rgraphd.daemon.socket_path(dir)) catch { _ => fail Failed { message: "the daemon isn't running: start it with `rgraphd daemon`" } }
+    defer std.sys.Net.close_quiet(move fd)
+    let line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":$params}\n"
+    std.sys.Net.send(fd, line) catch { _ => fail Failed { message: "the daemon closed the connection" } }
+    let got = std.bytes.Bytes.new()
+    while got.len() == 0 || got.view_of()[got.len() - 1] != '\n' {
+        let n = std.sys.Net.recv_upto(fd, mut got, 1048576) catch { _ => 0 }
+        if n == 0 { fail Failed { message: "the daemon closed the connection" } }
+    }
+    let c = std.json.Cursor.new(got.view_of())
+    if (c.get_field("error") catch { _ => .None }) is .Some(e) {
+        if (e.get_field("message") catch { _ => .None }) is .Some(m) { fail Failed { message: m.as_str() catch { _ => "unknown error" } } }
+    }
+    let .Some(v) = c.get_field("result") catch { _ => .None } else { fail Failed { message: "the daemon sent no result" } }
+    std.text.from_utf8_lossy(v.raw() catch { _ => fail Failed { message: "the daemon sent an invalid result" } })
+}
+
+/// `s` as a JSON string.
+pub fn quoted(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    std.text.from_utf8_lossy(b)
+}

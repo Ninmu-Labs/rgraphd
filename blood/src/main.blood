@@ -1,13 +1,123 @@
+/// The `rgraphd` command.
 namespace rgraphd.main
 
-pub fn main() fails { std.sys.IoError, git.Error } {
-    provide { std.sys.Host, std.tasks.PoolTasks, rgraphd.ts.C, rgraphd.ts.Mem } {
-        let args = std.os.args()
-        let dir = args[1]
-        std.sys.Fs.make_dir_all("$dir/snapshots")?
-        std.sys.Fs.make_dir_all("$dir/text")?
-        let c = rgraphd.cache.open(dir)
-        let d = rgraphd.index.run(args[0], mut c, Set.new(), "$dir/snapshots/x.csr", "$dir/text/x.seg", 2)?
-        std.sys.Stdio.write_out("${d.stats.files} files, ${d.stats.nodes} nodes, ${d.stats.edges} edges in ${d.stats.ms} ms\n")?
+priv const HELP: str = "rgraphd: a code graph that all your agents share
+
+Usage: rgraphd <command> [--dir DIR]
+
+  daemon [--threads N]                       serve agents until `stop`; N indexing threads (2)
+  stop                                       stop the daemon
+  track [PATH] [--name NAME] [--threads N]   index a Git repository and keep it up to date
+  untrack NAME                               forget a repository
+  status                                     what is indexed, as JSON
+  query TOOL [JSON]                          call a tool, with its arguments
+  index PATH --out FILE [--threads N]        write a snapshot file and nothing else
+
+DIR holds the index: $$RGRAPHD_DIR, or ~/.cache/rgraphd.
+"
+
+priv struct Options { priv words: Vec<str>, priv dir: str, priv name: Option<str>, priv threads: u64, priv out: str }
+
+priv fn options(args: Vec<str>) -> Options needs { std.sys.Env } fails { rgraphd.client.Failed } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    let o = Options { words: [], dir: std.sys.Env.var("RGRAPHD_DIR") ?? "$home/.cache/rgraphd", name: .None, threads: 2, out: "" }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if !a.starts_with("--") || a == "--help" {
+            o.words.push(a)
+            continue
+        }
+        if i == args.len() { fail rgraphd.client.Failed { message: "$a needs a value" } }
+        let v = args[i].clone()
+        i += 1
+        match a {
+            "--dir" => o.dir = v,
+            "--name" => o.name = .Some(v),
+            "--out" => o.out = v,
+            "--threads" => o.threads = std.num.max(1, v.parse_u64() catch { _ => fail rgraphd.client.Failed { message: "--threads needs a number" } }),
+            _ => fail rgraphd.client.Failed { message: "unknown option $a; see `rgraphd --help`" },
+        }
+    }
+    o
+}
+
+priv fn number(c: std.json.Cursor, key: str) -> u64 {
+    let .Some(v) = c.get_field(key) catch { _ => .None } else { return 0 }
+    v.as_u64() catch { _ => 0 }
+}
+
+priv fn print(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(s) catch { _ => () } }
+
+priv fn run(args: Vec<str>)
+    needs {
+        std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.os.Libc,
+        std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem,
+    } fails { rgraphd.client.Failed } {
+    let o = options(args)?
+    let command = if o.words.len() > 0 { o.words[0].clone() } else { "help" }
+    let arg = if o.words.len() > 1 { o.words[1].clone() } else { "" }
+    match command {
+        "daemon" => {
+            if rgraphd.daemon.running(o.dir) { fail rgraphd.client.Failed { message: "a daemon is already running for ${o.dir}" } }
+            rgraphd.daemon.run(o.dir, o.threads) catch { e => fail rgraphd.client.Failed { message: "the daemon could not start: $e" } }
+        },
+        "stop" => {
+            rgraphd.client.request(o.dir, "rgraphd/shutdown", "{}")?
+            print("Stopped\n")
+        },
+        "track" => track(o, if arg.is_empty() { "." } else { arg })?,
+        "untrack" => {
+            if rgraphd.daemon.running(o.dir) {
+                rgraphd.client.request(o.dir, "rgraphd/untrack", "{\"name\":${rgraphd.client.quoted(arg)}}")?
+            } else {
+                let left: Vec<rgraphd.daemon.Repo> = []
+                for r in move rgraphd.daemon.load_repos(o.dir) { if r.name != arg { left.push(r) } }
+                rgraphd.daemon.save_repos(o.dir, left) catch { e => fail rgraphd.client.Failed { message: "$e" } }
+            }
+            print("Untracked $arg\n")
+        },
+        "status" => print("${rgraphd.client.request(o.dir, "rgraphd/status", "{}")?}\n"),
+        "query" => {
+            let json = if o.words.len() > 2 { o.words[2].clone() } else { "{}" }
+            let r = rgraphd.client.request(o.dir, "tools/call", "{\"name\":${rgraphd.client.quoted(arg)},\"arguments\":$json}")?
+            print("$r\n")
+        },
+        "index" => {
+            if arg.is_empty() || o.out.is_empty() { fail rgraphd.client.Failed { message: "usage: rgraphd index PATH --out FILE" } }
+            let b = rgraphd.index.graph_only(rgraphd.daemon.main_root(arg), o.threads) catch { _ => fail rgraphd.client.Failed { message: "could not index $arg: not a Git repository with a commit, or not readable" } }
+            std.sys.Fs.write_durable(o.out, b.bytes, .Ordered) catch { e => fail rgraphd.client.Failed { message: "$e" } }
+            print("${b.files} files, ${b.nodes} nodes, ${b.edges} edges\n")
+        },
+        "help" | "--help" => print(HELP),
+        _ => fail rgraphd.client.Failed { message: "unknown command $command; see `rgraphd --help`" },
+    }
+}
+
+priv fn track(o: Options, path: str)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Unix, std.sys.Net, std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem } fails { rgraphd.client.Failed } {
+    let root = rgraphd.daemon.main_root(path)
+    let name = if o.name is .Some(n) { n.clone() } else { rgraphd.daemon.base_name(root) }
+    if rgraphd.daemon.running(o.dir) {
+        let r = rgraphd.client.request(o.dir, "rgraphd/track", "{\"path\":${rgraphd.client.quoted(root)},\"name\":${rgraphd.client.quoted(name)}}")?
+        let c = std.json.Cursor.new(r)
+        print("Tracked $name ($root): ${number(c, "files")} files, ${number(c, "nodes")} nodes, ${number(c, "edges")} edges in ${number(c, "elapsed_ms")} ms\n")
+        return
+    }
+    let s = rgraphd.daemon.track_alone(o.dir, root, name, o.threads) catch {
+        _ => fail rgraphd.client.Failed { message: "could not index $path: not a Git repository with a commit, or not readable" }
+    }
+    print("Tracked $name ($root): ${s.files} files, ${s.nodes} nodes, ${s.edges} edges, ${s.texts} text blobs in ${s.ms} ms\n")
+}
+
+pub fn main() {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, rgraphd.ts.C, rgraphd.ts.Mem } {
+        run(std.os.args()) catch {
+            e => {
+                std.sys.Stdio.write_err_bytes("rgraphd: ${e.message}\n") catch { _ => () }
+                std.sys.Process.exit(1)
+            }
+        }
     }
 }

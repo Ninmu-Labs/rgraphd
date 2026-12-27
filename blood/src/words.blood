@@ -415,3 +415,27 @@ priv fn score_word(segs: [Segment], phrase: Vec<u64>, docs: f32, average: f32, m
         }
     }
 }
+
+/// Writes one segment to `path` with the documents of `old` whose content is in `live`. False when
+/// a segment can't be read, so that nothing gets lost.
+pub fn merge(old: Vec<str>, live: Set<git.Oid>, path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let c = Collector.new()
+    let sources: Vec<Source> = []
+    for p in old {
+        let .Some(s) = open(p) else { return false }
+        for d in 0..s.docs {
+            let id = rgraphd.cache.oid_at(s.oid(d), 0)
+            if !live.contains(id) { continue }
+            let oid: [u8; 20] = [0; 20]
+            for i in 0..20 { oid[i] = id.byte(i) }
+            c.add(0, s.text(d))
+            sources.push(Source { oid: oid, worker: 0, doc: sources.len().to_u32(), text: s.text(d).to_vec() })
+        }
+        s.close()
+    }
+    if sources.len() == 0 { return true }
+    let b = layout([c], sources)
+    for s in sources { b.push_bytes(s.text) }
+    std.sys.Fs.write_durable(path, b, .Stable)?
+    true
+}

@@ -1,0 +1,761 @@
+/// The background service: one process that all agents share, on a Unix socket, speaking one line
+/// of JSON-RPC 2.0 per message.
+///
+/// A few reactor threads each serve many connections. Each has its own `World`, a read-only view of
+/// the same mapped files, so queries take no locks for it. The single indexer thread writes new
+/// files and lists them in `Hub`; a reactor that sees a new list opens it before its next query.
+namespace rgraphd.daemon
+
+priv const REACTORS: u64 = 4
+/// Longer lines end the connection.
+priv const MAX_LINE: u64 = 67108864
+priv const MAX_OVERLAYS: u64 = 512
+/// An overlay older than this is checked against the worktree again, so agents see their edits.
+priv const OVERLAY_FRESH_NS: u64 = 2000000000
+priv const OVERLAY_IDLE_NS: u64 = 600000000000
+priv const IDLE_NS: u64 = 60000000000
+
+@derive(std.Json)
+pub struct Repo { pub name: str, pub root: str }
+
+/// One client. `tx[sent..]` still has to go out.
+priv linear struct Conn { priv fd: std.os.Fd, priv rx: std.bytes.Bytes, priv scanned: u64, priv tx: std.bytes.Bytes, priv sent: u64, priv closing: bool }
+
+priv enum Work {
+    Track { id: std.bytes.Bytes, path: str, name: Option<str> }
+    Untrack { id: std.bytes.Bytes, name: str }
+    Changed { root: str }
+}
+
+/// Work for the indexer, with the client that waits for the answer.
+priv linear struct Job { priv work: Work, priv from: Option<Conn> }
+
+priv linear struct Cached {
+    priv root: str
+    priv built: u64
+    priv used: u64
+    priv overlay: std.sync.Shared<rgraphd.overlay.Overlay>
+}
+
+/// What the threads share, behind one mutex that is only held for moments.
+priv linear struct Hub {
+    /// Changes with `repos`, `snapshots` or `segs`.
+    priv version: u64
+    priv repos: Vec<Repo>
+    /// Snapshot file of each repository; empty when it couldn't be indexed.
+    priv snapshots: Vec<str>
+    priv segs: Vec<str>
+    priv facts_bytes: u64
+    priv contents: u64
+    priv overlays: Vec<Cached>
+    priv hits: u64
+    priv misses: u64
+    /// New connections for each reactor, and what wakes it.
+    priv inbox: Vec<Vec<Conn>>
+    priv bells: Vec<Bell>
+    /// Repositories the watcher should start with.
+    priv watch: Vec<str>
+}
+
+/// The files that a `World` shows.
+priv struct Files { priv version: u64, priv repos: Vec<Repo>, priv snapshots: Vec<str>, priv segs: Vec<str>, priv facts_bytes: u64, priv contents: u64 }
+
+pub fn socket_path(dir: str) -> str { "$dir/rgraphd.sock" }
+
+/// The repositories to index, as saved by `track`.
+pub fn load_repos(dir: str) -> Vec<Repo> needs { std.sys.Fs } {
+    let b = std.sys.Fs.read("$dir/repos.json") catch { _ => return [] }
+    std.json.decode_bytes<Vec<Repo>>(b) catch { _ => [] }
+}
+
+pub fn save_repos(dir: str, repos: Vec<Repo>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_durable("$dir/repos.json", std.json.encode(repos), .Stable)?
+}
+
+/// The main checkout of the repository that `path` is in, also from a linked worktree.
+pub fn main_root(path: str) -> str needs { std.sys.Fs } {
+    let full = std.sys.Fs.resolve(path) catch { _ => path.clone() }
+    let repo = git.discover(full) catch { _ => return full }
+    let root = if repo.common_dir.ends_with("/.git") { repo.common_dir[0..repo.common_dir.len() - 5].clone() }
+        else if repo.root.is_empty() { full }
+        else { repo.root }
+    std.sys.Fs.resolve(root) catch { _ => root }
+}
+
+pub fn base_name(path: str) -> str {
+    let b: [u8] = path
+    let i = b.len
+    while i > 0 && b[i - 1] != '/' { i -= 1 }
+    if i == b.len { "repo" } else { path[i..path.len()].clone() }
+}
+
+/// True while a daemon holds the lock in `dir`.
+pub fn running(dir: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open("$dir/rgraphd.pid", .Read) catch { _ => return false }
+    let free = (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Ok(_)
+    std.sys.Fs.close(move fd) catch { _ => () }
+    !free
+}
+
+/// The segment files of the text index, in the order they were written.
+pub fn segments(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list("$dir/text") catch { _ => return out } {
+        if e.name.ends_with(".seg") { out.push("$dir/text/${e.name}") }
+    }
+    out.sort_by() { a, b => std.text.cmp(a, b) }
+    out
+}
+
+/// A name for the next file, after all that exist.
+pub fn next_segment(dir: str) -> str needs { std.sys.Fs } {
+    let all = segments(dir)
+    let n: u64 = 1
+    if all.len() > 0 {
+        let last = base_name(all[all.len() - 1])
+        n = 0
+        for c in std.bytes.of_str(last) { if c >= '0' && c <= '9' { n = n * 10 + (c - '0').to_u64() } }
+        n += 1
+    }
+    let digits = "$n"
+    while digits.len() < 8 { digits = "0$digits" }
+    "$dir/text/$digits.seg"
+}
+
+/// What only the indexer thread touches.
+priv struct Indexer {
+    priv dir: str
+    priv cache: rgraphd.cache.Cache
+    priv repos: Vec<Repo>
+    /// Snapshot file of each repository; empty before the first index.
+    priv snapshots: Vec<str>
+    priv segs: Vec<str>
+    priv known: Set<git.Oid>
+    priv serial: u64
+    priv workers: u64
+}
+
+priv fn Indexer.open(dir: str, workers: u64) -> Indexer needs { std.sys.Fs } {
+    let x = Indexer {
+        dir: dir.clone(), cache: rgraphd.cache.open(dir), repos: load_repos(dir), snapshots: [], segs: segments(dir),
+        known: Set.new(), serial: 0, workers: workers,
+    }
+    for p in x.segs.clone() { x.learn(p) }
+    x
+}
+
+/// `track` without a daemon: indexes one repository and saves it for the next daemon.
+pub fn track_alone(dir: str, root: str, name: str, workers: u64) -> rgraphd.index.Stats
+    needs { std.sys.Fs, std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem } fails { git.Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/snapshots")?
+    std.sys.Fs.make_dir_all("$dir/text")?
+    let x = Indexer.open(dir, workers)
+    let i: u64 = 0
+    while i < x.repos.len() && x.repos[i].name != name { i += 1 }
+    if i == x.repos.len() { x.repos.push(Repo { name: name.clone(), root: root.clone() }) } else { x.repos[i].root = root.clone() }
+    for _ in 0..x.repos.len() { x.snapshots.push("") }
+    let s = x.index(i)?
+    save_repos(dir, x.repos)?
+    s
+}
+
+priv fn Indexer.index(mut x: Indexer, i: u64) -> rgraphd.index.Stats
+    needs { std.sys.Fs, std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem } fails { git.Error, std.sys.IoError } {
+    x.serial += 1
+    let out = "${x.dir}/snapshots/${x.repos[i].name}-${x.serial}.csr"
+    let d = rgraphd.index.run(x.repos[i].root, mut x.cache, x.known, out, next_segment(x.dir), x.workers)?
+    if !d.segment.is_empty() {
+        x.learn(d.segment)
+        x.segs.push(d.segment)
+    }
+    x.snapshots[i] = d.snapshot
+    d.stats
+}
+
+/// Notes which contents a segment has.
+priv fn Indexer.learn(mut x: Indexer, path: str) needs { std.sys.Fs } {
+    if rgraphd.words.open(path) is .Some(s) {
+        for d in 0..s.docs { x.known.insert(rgraphd.cache.oid_at(s.oid(d), 0)) }
+        rgraphd.words.Segment.close(move s)
+    }
+}
+
+priv fn files(hub: std.sync.Mutex<Hub>) -> Files {
+    hub.with { mut h => Files {
+        version: h.version, repos: h.repos.clone(), snapshots: h.snapshots.clone(), segs: h.segs.clone(),
+        facts_bytes: h.facts_bytes, contents: h.contents,
+    } }
+}
+
+/// Opens everything that is indexed now. When the indexer replaces a file meanwhile, starts over.
+priv fn open_world(hub: std.sync.Mutex<Hub>, mut version: u64) -> rgraphd.query.World needs { std.sys.Fs } {
+    loop {
+        let f = files(hub)
+        let w = rgraphd.query.World.empty()
+        let whole = true
+        for i in 0..f.repos.len() {
+            if f.snapshots[i].is_empty() { continue }
+            if rgraphd.snap.open(f.snapshots[i], f.repos[i].name, f.repos[i].root) is .Some(s) { w.repos.push_linear(move s) } else { whole = false }
+        }
+        for p in f.segs { if rgraphd.words.open(p) is .Some(s) { w.segs.push_linear(move s) } else { whole = false } }
+        if !whole && (hub.with { mut h => h.version != f.version }) {
+            w.close()
+            continue
+        }
+        w.facts_bytes = f.facts_bytes
+        w.contents = f.contents
+        w.link()
+        version = f.version
+        return w
+    }
+}
+
+/// Lists what is indexed now and wakes the reactors, which then let go of the old files.
+priv fn publish(hub: std.sync.Mutex<Hub>, x: Indexer) {
+    hub.with { mut h =>
+        h.version += 1
+        h.repos = x.repos.clone()
+        h.snapshots = x.snapshots.clone()
+        h.segs = x.segs.clone()
+        h.facts_bytes = x.cache.disk_bytes()
+        h.contents = x.cache.len()
+        for i in 0..h.bells.len() { h.bells[i].waker.wake() }
+    }
+}
+
+/// Runs until a client asks for a shutdown.
+pub fn run(dir: str, workers: u64)
+    needs {
+        std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.os.Libc,
+        std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem,
+    } fails { std.sys.IoError } {
+    std.sys.Process.ignore_sigpipe()
+    std.sys.Fs.make_dir_all("$dir/snapshots")?
+    std.sys.Fs.make_dir_all("$dir/text")?
+    let lock = std.sys.Fs.open("$dir/rgraphd.pid", .ReadWriteCreate)?
+    defer std.sys.Fs.close(move lock) catch { _ => () }
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    std.sys.Fs.truncate(lock, 0)?
+    std.sys.Fs.write_all(lock, "${std.sys.Process.pid()}\n")?
+    std.sys.Fs.remove(socket_path(dir)) catch { _ => () }
+    // Snapshots are rebuilt from the cache at each start.
+    for e in std.sys.Fs.list("$dir/snapshots")? { std.sys.Fs.remove("$dir/snapshots/${e.name}") catch { _ => () } }
+
+    let x = Indexer.open(dir, workers)
+    let roots: Vec<str> = []
+    for i in 0..x.repos.len() {
+        x.snapshots.push("")
+        let _: Option<rgraphd.index.Stats> = try x.index(i)
+        roots.push(x.repos[i].root.clone())
+    }
+
+    let listener = std.sys.Unix.listen_with_mode(socket_path(dir), 1024, 0o600)?
+    defer std.sys.Fs.close(move listener) catch { _ => () }
+    std.sys.Net.set_nonblocking(listener, true)?
+    let inbox: Vec<Vec<Conn>> = Vec.new_linear<Vec<Conn>>()
+    for _ in 0..REACTORS { inbox.push_linear(Vec.new_linear<Conn>()) }
+    let hub = std.sync.Mutex.new<Hub>(Hub {
+        version: 0, repos: [], snapshots: [], segs: [], facts_bytes: 0, contents: 0, overlays: Vec.new_linear<Cached>(),
+        hits: 0, misses: 0, inbox: move inbox, bells: Vec.new_linear<Bell>(), watch: roots,
+    })
+    publish(hub, x)
+    let jobs = std.sync.Channel.new<Job>(0)
+    let first: Option<Indexer> = .Some(x)
+    let first = std.sync.Mutex.new<Option<Indexer>>(move first)
+    let _ = std.tasks.run_workers(REACTORS + 2) { w =>
+        if w < REACTORS {
+            reactor(hub, jobs, dir, listener, w) catch { _ => () }
+        } else if w == REACTORS {
+            let mine = first.with { mut s => std.mem.take(mut s) }
+            if mine is .Some(x) { index_loop(hub, jobs, x) }
+        } else {
+            watch_loop(hub, jobs)
+        }
+        true
+    }
+    std.sync.Channel.close_drain(move jobs) { move j =>
+        let Job { from, .. } = move j
+        if move from is .Some(c) { close_conn(move c) }
+    }
+    let _ = std.sync.Mutex.into_inner(move first)
+    let Hub { overlays, inbox, bells, .. } = std.sync.Mutex.into_inner(move hub)
+    Vec.drain_with(move overlays) { move c => drop_cached(move c) }
+    Vec.drain_with(move inbox) { move v => Vec.drain_with(move v) { move c => close_conn(move c) } }
+    Vec.drain_with(move bells) { move b =>
+        let Bell { waker, .. } = move b
+        std.sys.Waker.release(move waker)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Connections
+// ---------------------------------------------------------------------------------------------
+
+/// Wakes one reactor.
+priv linear struct Bell { priv reactor: u64, priv waker: std.sys.Waker }
+
+priv const LISTENER: u64 = 0xFFFF_FFFF
+
+priv fn close_conn(move c: Conn) needs { std.sys.Net } {
+    let Conn { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Gives work to the indexer.
+priv fn send(jobs: std.sync.Channel<Job>, move j: Job) needs { std.sys.Net } {
+    let sent = jobs.send(move j)
+    match move sent {
+        .Ok(_) => (),
+        .Err(.Full { item }) | .Err(.Closed { item }) => {
+            let Job { from, .. } = move item
+            if move from is .Some(c) { close_conn(move c) }
+        },
+    }
+}
+
+/// Gives a connection to a reactor.
+priv fn hand_over(hub: std.sync.Mutex<Hub>, k: u64, move c: Conn) {
+    hub.with { mut h =>
+        h.inbox[k].push_linear(move c)
+        for i in 0..h.bells.len() { if h.bells[i].reactor == k { h.bells[i].waker.wake() } }
+    }
+}
+
+priv fn reactor(hub: std.sync.Mutex<Hub>, jobs: std.sync.Channel<Job>, dir: str, listener: std.os.Fd, me: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, rgraphd.ts.C, rgraphd.ts.Mem } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    let waker = poll.waker(std.sys.WAKE_TOKEN)?
+    hub.with { mut h => h.bells.push_linear(Bell { reactor: me, waker: move waker }) }
+    if me == 0 { std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))? }
+    let conns: Vec<Option<Conn>> = Vec.new_linear<Option<Conn>>()
+    let free: Vec<u64> = []
+    let events: Vec<std.sys.PollEvent> = []
+    let next: u64 = 0
+    let version: u64 = 0
+    let world = open_world(hub, mut version)
+    while true {
+        if (hub.with { mut h => h.version != version }) {
+            let old = std.mem.replace(mut world, open_world(hub, mut version))
+            rgraphd.query.World.close(move old)
+        }
+        let arrived = hub.with { mut h => std.mem.replace(mut h.inbox[me], Vec.new_linear<Conn>()) }
+        Vec.drain_with(move arrived) { move c => serve(hub, jobs, dir, world, mut poll, mut conns, mut free, move c, .None) }
+        let _ = std.sys.Poll.wait(mut poll, mut events, .None) catch { _ => break }
+        for e in events {
+            if e.token.raw == std.sys.WAKE_TOKEN.raw { continue }
+            if e.token.raw == LISTENER {
+                while true {
+                    let fd = std.sys.Net.accept_nonblocking(listener) catch { _ => break }
+                    let c = Conn { fd: move fd, rx: std.bytes.Bytes.new(), scanned: 0, tx: std.bytes.Bytes.new(), sent: 0, closing: false }
+                    hand_over(hub, next % REACTORS, move c)
+                    next += 1
+                }
+                continue
+            }
+            let slot = e.token.raw
+            let taken = std.mem.take(mut conns[slot])
+            if move taken is .Some(c) { serve(hub, jobs, dir, world, mut poll, mut conns, mut free, move c, .Some(slot)) }
+        }
+    }
+    Vec.drain_with(move conns) { move c => if move c is .Some(c) { close_conn(move c) } }
+    rgraphd.query.World.close(move world)
+}
+
+/// Does what a connection is ready for, then puts it back, closes it, or gives it to the indexer.
+/// `slot` is its place in `conns`, or `.None` for one that just arrived.
+priv fn serve(
+    hub: std.sync.Mutex<Hub>, jobs: std.sync.Channel<Job>, dir: str, world: rgraphd.query.World, mut poll: std.sys.Poller, mut conns: Vec<Option<Conn>>, mut free: Vec<u64>, move c: Conn, slot: Option<u64>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, rgraphd.ts.C, rgraphd.ts.Mem } {
+    let raw = c.fd.borrow().raw_fd()
+    let blocked = c.sent < c.tx.len()
+    let open = true
+    if slot is .Some(_) && !blocked {
+        let n = std.sys.Net.recv_upto(c.fd, mut c.rx, 65536) catch { e => if e.kind is .WouldBlock { 1 } else { 0 } }
+        open = n > 0
+    }
+    let work: Option<Work> = .None
+    while open && work is .None {
+        if !flush(mut c, mut open) { break }
+        if c.closing {
+            stop(dir)
+            open = false
+            break
+        }
+        let end = std.bytes.find_byte(c.rx.view_of(), c.scanned, c.rx.len(), '\n')
+        if end == c.rx.len() {
+            c.scanned = end
+            if end > MAX_LINE { open = false }
+            break
+        }
+        let line = c.rx.view_of()[0..end].to_vec()
+        c.rx.consume(end + 1)
+        c.scanned = 0
+        work = answer(hub, world, line, mut c)
+    }
+    if !open || work is .Some(_) {
+        if slot is .Some(s) {
+            std.sys.Poll.deregister(mut poll, raw) catch { _ => () }
+            free.push(s)
+        }
+        if work is .Some(w) && open {
+            send(jobs, Job { work: w, from: .Some(move c) })
+        } else {
+            close_conn(move c)
+        }
+        return
+    }
+    let waiting = c.sent < c.tx.len()
+    let interest = std.sys.Interest.of(if waiting { .Writable } else { .Readable })
+    if slot is .Some(s) {
+        if waiting != blocked { std.sys.Poll.modify(mut poll, raw, std.sys.Token { raw: s }, interest) catch { _ => () } }
+        put(mut conns, s, move c)
+        return
+    }
+    let s = if (try free.pop()) is .Ok(f) { f } else {
+        conns.push_linear(.None)
+        conns.len() - 1
+    }
+    std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: s }, interest) catch { _ => () }
+    put(mut conns, s, move c)
+}
+
+/// Fills an empty place.
+priv fn put(mut conns: Vec<Option<Conn>>, s: u64, move c: Conn) needs { std.sys.Net } {
+    let old = std.mem.replace(mut conns[s], .Some(move c))
+    if move old is .Some(o) { close_conn(move o) }
+}
+
+/// Sends what the socket takes. False when some is left or the connection broke.
+priv fn flush(mut c: Conn, mut open: bool) -> bool needs { std.sys.Net } {
+    while c.sent < c.tx.len() {
+        let n = std.sys.Net.send_from(c.fd, c.tx, c.sent) catch { e => {
+            if !(e.kind is .WouldBlock) { open = false }
+            return false
+        } }
+        c.sent += n
+    }
+    if c.tx.len() > 1048576 { c.tx = std.bytes.Bytes.new() } else { c.tx.clear() }
+    c.sent = 0
+    true
+}
+
+priv fn stop(dir: str) needs { std.sys.Fs, std.sys.Process } {
+    std.sys.Fs.remove(socket_path(dir)) catch { _ => () }
+    std.sys.Fs.remove("$dir/rgraphd.pid") catch { _ => () }
+    std.sys.Process.exit(0)
+}
+
+// ---------------------------------------------------------------------------------------------
+// JSON-RPC
+// ---------------------------------------------------------------------------------------------
+
+priv fn open_reply(mut tx: std.bytes.Bytes, id: [u8]) {
+    tx.push_str("{\"id\":")
+    tx.push_bytes(id)
+    tx.push_str(",\"jsonrpc\":\"2.0\",\"result\":")
+}
+
+priv fn reply(mut tx: std.bytes.Bytes, id: [u8], result: [u8]) {
+    open_reply(mut tx, id)
+    tx.push_bytes(result)
+    tx.push_str("}\n")
+}
+
+priv fn reply_error(mut tx: std.bytes.Bytes, id: [u8], message: str) {
+    tx.push_str("{\"error\":{\"code\":-32000,\"message\":")
+    std.json.push_str(mut tx, message)
+    tx.push_str("},\"id\":")
+    tx.push_bytes(id)
+    tx.push_str(",\"jsonrpc\":\"2.0\"}\n")
+}
+
+priv fn text_of(c: std.json.Cursor, key: str) -> Option<str> {
+    let .Some(v) = c.get_field(key) catch { _ => .None } else { return .None }
+    let s = v.as_str() catch { _ => return .None }
+    .Some(s)
+}
+
+/// Answers one message into `c.tx`, or returns the work that the indexer has to do for it.
+priv fn answer(hub: std.sync.Mutex<Hub>, world: rgraphd.query.World, line: [u8], mut c: Conn) -> Option<Work> needs { std.sys.Fs, std.sys.Clock, rgraphd.ts.C, rgraphd.ts.Mem } {
+    let q = std.json.Cursor.new(line)
+    let whole = q
+    // Like the Rust build, say nothing to a line that isn't JSON.
+    whole.skip_value() catch { _ => return .None }
+    let method = if text_of(q, "method") is .Some(m) { m } else { "" }
+    let id = std.bytes.Bytes.new()
+    if (q.get_field("id") catch { _ => .None }) is .Some(v) {
+        id.push_bytes(v.raw() catch { _ => return .None })
+    } else if method.starts_with("notifications/") {
+        return .None
+    } else {
+        id.push_str("null")
+    }
+    let params = if (q.get_field("params") catch { _ => .None }) is .Some(p) { p } else { std.json.Cursor.new(b"{}") }
+    match method {
+        "initialize" => reply(mut c.tx, id, b"{\"capabilities\":{\"tools\":{\"listChanged\":false}},\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"rgraphd\",\"version\":\"0.1.0\"}}"),
+        "ping" => reply(mut c.tx, id, b"{}"),
+        "tools/list" => reply(mut c.tx, id, rgraphd.catalog.list()),
+        "tools/call" => {
+            let name = if text_of(params, "name") is .Some(n) { n } else { "" }
+            let args = if (params.get_field("arguments") catch { _ => .None }) is .Some(a) { a } else { std.json.Cursor.new(b"{}") }
+            open_reply(mut c.tx, id)
+            c.tx.push_str("{\"content\":[{\"text\":")
+            let failed = false
+            match call(hub, world, name, rgraphd.query.Args { c: args }) {
+                .Ok(b) => std.json.push_str_bytes(mut c.tx, b),
+                .Err(e) => {
+                    std.json.push_str(mut c.tx, "error: ${e.message}")
+                    failed = true
+                },
+            }
+            c.tx.push_str(",\"type\":\"text\"}],\"isError\":")
+            c.tx.push_str(if failed { "true}}\n" } else { "false}}\n" })
+        },
+        "rgraphd/status" => {
+            if call(hub, world, "graph_stats", rgraphd.query.Args { c: std.json.Cursor.new(b"{}") }) is .Ok(b) { reply(mut c.tx, id, b) }
+        },
+        "rgraphd/track" => return .Some(.Track { id: id, path: if text_of(params, "path") is .Some(p) { p } else { "" }, name: text_of(params, "name") }),
+        "rgraphd/untrack" => return .Some(.Untrack { id: id, name: if text_of(params, "name") is .Some(n) { n } else { "" } }),
+        "rgraphd/shutdown" => {
+            reply(mut c.tx, id, b"{\"stopping\":true}")
+            c.closing = true
+        },
+        _ => reply_error(mut c.tx, id, "method not found: $method"),
+    }
+    .None
+}
+
+/// Runs a tool on what is indexed now, as the request's worktree sees it.
+priv fn call(hub: std.sync.Mutex<Hub>, w: rgraphd.query.World, name: str, args: rgraphd.query.Args) -> Result<std.bytes.Bytes, rgraphd.query.Refused>
+    needs { std.sys.Fs, std.sys.Clock, rgraphd.ts.C, rgraphd.ts.Mem } {
+    if name == "graph_stats" {
+        let (n, hits, misses) = hub.with { mut h => (h.overlays.len(), h.hits, h.misses) }
+        return .Ok(w.graph_stats(n, if hits + misses == 0 { 1.0 } else { hits.to_f64() / (hits + misses).to_f64() }))
+    }
+    if args.worktree() is .Some(path) {
+        let ov = overlay(hub, w, path)
+        if move ov is .Some(o) {
+            let out = std.sync.Shared.with(o) { o => try w.call(name, args, o) }
+            std.sync.Shared.release(move o)
+            return out
+        }
+    }
+    try w.call(name, args, rgraphd.overlay.Overlay {})
+}
+
+/// The overlay for the worktree at `path`, from the cache while it is fresh.
+priv fn overlay(hub: std.sync.Mutex<Hub>, w: rgraphd.query.World, path: str) -> Option<std.sync.Shared<rgraphd.overlay.Overlay>>
+    needs { std.sys.Fs, std.sys.Clock, rgraphd.ts.C, rgraphd.ts.Mem } {
+    let root = std.sys.Fs.resolve(path) catch { _ => {
+        hub.with { mut h => forget(mut h.overlays) { c => c.root == path } }
+        return .None
+    } }
+    let now = std.sys.Clock.now()
+    let found = hub.with { mut h => find_overlay(mut h, root, now) }
+    if move found is .Some(o) {
+        if (std.sync.Shared.with(o) { o => w.has(o.repo, o.commit) }) {
+            hub.with { mut h => h.hits += 1 }
+            return .Some(move o)
+        }
+        std.sync.Shared.release(move o)
+    }
+    hub.with { mut h => h.misses += 1 }
+    let main = main_root(root)
+    for i in 0..w.repos.len() {
+        if w.repos[i].root != main { continue }
+        let built = rgraphd.overlay.build(w.repos[i], root) catch { _ => return .None }
+        let o = std.sync.Shared.new<rgraphd.overlay.Overlay>(built)
+        let mine = o.share()
+        hub.with { mut h =>
+            forget(mut h.overlays) { c => c.root == root }
+            if h.overlays.len() >= MAX_OVERLAYS {
+                let oldest = h.overlays[0].used
+                for k in 1..h.overlays.len() { oldest = std.num.min(oldest, h.overlays[k].used) }
+                forget(mut h.overlays) { c => c.used == oldest }
+            }
+            h.overlays.push_linear(Cached { root: root.clone(), built: now, used: now, overlay: move o })
+        }
+        return .Some(move mine)
+    }
+    .None
+}
+
+priv fn find_overlay(mut h: Hub, root: str, now: u64) -> Option<std.sync.Shared<rgraphd.overlay.Overlay>> {
+    for i in 0..h.overlays.len() {
+        if h.overlays[i].root == root && now - h.overlays[i].built < OVERLAY_FRESH_NS {
+            h.overlays[i].used = now
+            return .Some(h.overlays[i].overlay.share())
+        }
+    }
+    .None
+}
+
+priv fn drop_cached(move c: Cached) {
+    let Cached { overlay, .. } = move c
+    std.sync.Shared.release(move overlay)
+}
+
+/// Removes the overlays that `gone` picks.
+priv fn forget(mut v: Vec<Cached>, gone: |Cached| -> bool) {
+    let i: u64 = 0
+    while i < v.len() {
+        if !gone(v[i]) {
+            i += 1
+            continue
+        }
+        let r = try v.swap_remove(i)
+        if move r is .Ok(c) { drop_cached(move c) }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Indexing and watching
+// ---------------------------------------------------------------------------------------------
+
+priv fn index_loop(hub: std.sync.Mutex<Hub>, jobs: std.sync.Channel<Job>, move first: Indexer) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem } {
+    let x = first
+    let turn: u64 = 0
+    while true {
+        match jobs.recv_timeout(IDLE_NS) {
+            .Ok(j) => {
+                let Job { work, from } = move j
+                let tx = std.bytes.Bytes.new()
+                match work {
+                    .Track { id, path, name } => match x.tracked(hub, path, name) {
+                        .Some(s) => reply(mut tx, id, s),
+                        .None => reply_error(mut tx, id, "could not index $path: not a Git repository with a commit, or not readable"),
+                    },
+                    .Untrack { id, name } => {
+                        x.untrack(hub, name)
+                        let b = std.bytes.Bytes.new()
+                        b.push_str("{\"untracked\":")
+                        std.json.push_str(mut b, name)
+                        b.push_byte('}')
+                        reply(mut tx, id, b)
+                    },
+                    .Changed { root } => {
+                        for i in 0..x.repos.len() {
+                            if x.repos[i].root == root { let _: Option<rgraphd.index.Stats> = try x.refresh(hub, i) }
+                        }
+                    },
+                }
+                if move from is .Some(c) {
+                    c.tx.push_bytes(tx)
+                    hand_over(hub, turn % REACTORS, move c)
+                    turn += 1
+                }
+            },
+            .Err(.Timeout) => x.tidy(hub),
+            .Err(_) => return,
+        }
+    }
+}
+
+priv fn Indexer.tracked(mut x: Indexer, hub: std.sync.Mutex<Hub>, path: str, name: Option<str>) -> Option<std.bytes.Bytes>
+    needs { std.sys.Fs, std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem } {
+    try x.track(hub, path, name)
+}
+
+priv fn Indexer.track(mut x: Indexer, hub: std.sync.Mutex<Hub>, path: str, name: Option<str>) -> std.bytes.Bytes
+    needs { std.sys.Fs, std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem } fails { git.Error, std.sys.IoError } {
+    let root = main_root(path)
+    let as_name = if name is .Some(n) { n.clone() } else { base_name(root) }
+    let i: u64 = 0
+    while i < x.repos.len() && x.repos[i].name != as_name { i += 1 }
+    let new = i == x.repos.len()
+    if new {
+        // Check before saving it.
+        let _ = rgraphd.index.list(git.open(root)?)?
+        x.repos.push(Repo { name: as_name.clone(), root: root })
+        x.snapshots.push("")
+        save_repos(x.dir, x.repos)?
+    }
+    let s = x.refresh(hub, i)?
+    if new { hub.with { mut h => h.watch.push(x.repos[i].root.clone()) } }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"edges\":${s.edges},\"elapsed_ms\":${s.ms},\"files\":${s.files},\"nodes\":${s.nodes},\"repo\":")
+    std.json.push_str(mut b, as_name)
+    b.push_byte('}')
+    b
+}
+
+/// Indexes repository `i` again and shows the result to queries.
+priv fn Indexer.refresh(mut x: Indexer, hub: std.sync.Mutex<Hub>, i: u64) -> rgraphd.index.Stats
+    needs { std.sys.Fs, std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem } fails { git.Error, std.sys.IoError } {
+    let old = x.snapshots[i].clone()
+    let s = x.index(i)?
+    publish(hub, x)
+    if !old.is_empty() { std.sys.Fs.remove(old) catch { _ => () } }
+    s
+}
+
+priv fn Indexer.untrack(mut x: Indexer, hub: std.sync.Mutex<Hub>, name: str) needs { std.sys.Fs } {
+    for i in 0..x.repos.len() {
+        if x.repos[i].name != name { continue }
+        let _ = x.repos.remove(i) catch { _ => return }
+        let old = x.snapshots.remove(i) catch { _ => return }
+        save_repos(x.dir, x.repos) catch { _ => () }
+        publish(hub, x)
+        std.sys.Fs.remove(old) catch { _ => () }
+        return
+    }
+}
+
+/// Idle work: drops unused worktrees and contents, and joins small text segments.
+priv fn Indexer.tidy(mut x: Indexer, hub: std.sync.Mutex<Hub>) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    hub.with { mut h => forget(mut h.overlays) { c => now - c.used >= OVERLAY_IDLE_NS } }
+    let live: Set<git.Oid> = Set.new()
+    for i in 0..x.repos.len() {
+        if rgraphd.snap.open(x.snapshots[i], "", "") is .Some(s) {
+            for f in 0..s.files() { live.insert(rgraphd.cache.oid_at(s.oid(f.to_u32()), 0)) }
+            rgraphd.snap.Snapshot.close(move s)
+        }
+    }
+    x.cache.compact(live) catch { _ => () }
+    let dead: u64 = 0
+    for k in x.known.items_view() { if !live.contains(k) { dead += 1 } }
+    if x.segs.len() <= 8 && (dead == 0 || dead * 100 < x.known.len() * 30) { return }
+    let old = x.segs.clone()
+    let path = next_segment(x.dir)
+    if !(rgraphd.words.merge(old, live, path) catch { _ => return }) { return }
+    x.segs = if live.len() > 0 { [path] } else { [] }
+    x.known = Set.new()
+    for p in x.segs.clone() { x.learn(p) }
+    publish(hub, x)
+    for p in old { std.sys.Fs.remove(p) catch { _ => () } }
+}
+
+/// Tells the indexer about repositories whose files changed: half a second after the last change,
+/// or after five seconds of changes.
+priv fn watch_loop(hub: std.sync.Mutex<Hub>, jobs: std.sync.Channel<Job>) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let config = watch.Config.new()
+    for i in rgraphd.index.IGNORED { config.ignore.push(i.clone()) }
+    let w = watch.Watch.open(move config) catch { _ => return }
+    defer watch.Watch.close(move w)
+    let roots: Vec<str> = []
+    let batch: Vec<watch.Event> = []
+    let dirty: Set<str> = Set.new()
+    let since: u64 = 0
+    while true {
+        let new = hub.with { mut h => std.mem.take(mut h.watch) }
+        for r in new {
+            let _ = w.attach(r)
+            roots.push(r.clone())
+        }
+        batch.clear()
+        let n = w.next_batch(mut batch, if dirty.is_empty() { 1000 } else { 500 }) catch { _ => 0 }
+        for e in batch {
+            if rgraphd.grammar.lang_of(e.path) == 0 { continue }
+            for r in roots {
+                if e.path.starts_with("$r/") {
+                    if dirty.is_empty() { since = std.sys.Clock.now() }
+                    dirty.insert(r.clone())
+                }
+            }
+        }
+        if dirty.is_empty() || (n > 0 && std.sys.Clock.now() - since < 5000000000) { continue }
+        for r in dirty.items_view() { send(jobs, Job { work: .Changed { root: r.clone() }, from: .None }) }
+        dirty = Set.new()
+    }
+}
