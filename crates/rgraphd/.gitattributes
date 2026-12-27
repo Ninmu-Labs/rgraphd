@@ -1,0 +1,2 @@
+vendor/** linguist-vendored
+vendor/tree-sitter-blood/src/parser.c -diff linguist-generated

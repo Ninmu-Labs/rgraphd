@@ -271,6 +271,19 @@ pub fn build_csr_snapshot(
     let mut fwd_adj: Vec<Vec<EdgeRecord>> = vec![Vec::new(); num_nodes];
     let mut rev_adj: Vec<Vec<EdgeRecord>> = vec![Vec::new(); num_nodes];
 
+    // Blood files by the last segment of their namespace: `rgraphd.text` is called as `text.split`.
+    let mut blood_spaces: HashMap<&str, Vec<u32>> = HashMap::new();
+    for (file_idx, entry) in entries.iter().enumerate() {
+        if entry.lang == Lang::Blood
+            && let Some(f) = facts_map.get(&(entry.blob_hash, entry.lang))
+        {
+            for sym in f.symbols.iter().filter(|s| s.kind == SymKind::Module) {
+                let last = sym.name.rsplit('.').next().unwrap_or(&sym.name);
+                blood_spaces.entry(last).or_default().push(file_idx as u32);
+            }
+        }
+    }
+
     for (file_idx, entry) in entries.iter().enumerate() {
         let file_id = file_idx as u32;
         let sym_start = files[file_idx].sym_start;
@@ -323,15 +336,27 @@ pub fn build_csr_snapshot(
                 };
                 resolve_type_alias(base, &type_aliases)
             });
-            if let Some(target_id) = resolve_target(
-                &r.target_name,
-                norm_qual.as_deref(),
-                file_id,
-                &imported_names,
-                &by_file_and_name,
-                &by_qual,
-                &by_name,
-            ) && target_id != from_id
+            // A namespace in front says where to look, even if a symbol has the same name.
+            let spaces = match norm_qual.as_deref() {
+                Some(q) if entry.lang == Lang::Blood => blood_spaces.get(q),
+                _ => None,
+            };
+            let target = match spaces {
+                Some(ids) => ids
+                    .iter()
+                    .find_map(|&id| by_file_and_name.get(&(id, r.target_name.clone())).copied()),
+                None => resolve_target(
+                    &r.target_name,
+                    norm_qual.as_deref(),
+                    file_id,
+                    &imported_names,
+                    &by_file_and_name,
+                    &by_qual,
+                    &by_name,
+                ),
+            };
+            if let Some(target_id) = target
+                && target_id != from_id
             {
                 fwd_adj[from_id as usize].push(EdgeRecord::new(target_id, r.kind, r.line));
                 rev_adj[target_id as usize].push(EdgeRecord::new(from_id, r.kind, r.line));

@@ -1,5 +1,67 @@
 # Benchmark Comparisons: `rgraphd` vs `gortex`
 
+This file holds two runs. **Section A (27 December 2026, Linux)** is current and compares against `gortex v0.64.14`. **Section B (4 December 2026, macOS)** is the original run against `gortex v0.64.11`, kept for history. They used different hardware, operating systems and repository revisions, so don't compare numbers across the two.
+
+---
+
+# A. Current results: `gortex v0.64.14`, 27 December 2026
+
+## Setup
+
+- **Machine**: 4 vCPU Intel Xeon at 2.30 GHz, 16 GB RAM, Linux x86-64 (cloud VM).
+- **Versions**: `gortex v0.64.14+9c9e5c224` (official Linux release, checksum verified, default settings) and `rgraphd v0.1.0` at commit `76f4edc` (release build, `--threads 2`).
+- **Repositories**: `dthink.ai` (216 code files), `voxeltron-history` (972) and `kizuna` (1,265). `voxeltron-history` stands in for `voxeltron-v1` from section B.
+- **Cold index**: three runs per tool, each on an empty store with the page cache warmed. Both tools indexed inside their own running daemon. The clock covers the three repositories only, not daemon start-up. Gortex was timed with `track --wait` and reported `ready` and `enrichment_complete` every time.
+- **Queries**: 30 timed calls per query after one warm-up, over each tool's stdio MCP shim, launched from inside the repository being queried. Every reply was checked to be a real result, not an error.
+
+## Indexing and footprint (medians)
+
+| Metric | `gortex v0.64.14` | `rgraphd v0.1.0` | Ratio |
+|---|---:|---:|---:|
+| **Cold index, all 3 repos** | 271 s (4m 31s) | **6.92 s** | **39x faster** |
+| Fastest to slowest run | 259–288 s | 6.83–6.93 s | |
+| **Memory, 2 min after indexing (same process)** | 1,460 MB | **272 MB** | **5.4x less** |
+| **Peak daemon memory** | 5,022 MB | **282 MB** | **17.8x less** |
+| **On-disk store** | 3,082 MB | **120 MB** | **25.7x smaller** |
+| **MCP shim memory, per client** | 60–67 MB | **2.2 MB** | **~27x less** |
+
+The one-shot `rgraphd track` command, without a daemon, took 5.68 s (median of 3) for the same work.
+
+**Idle CPU**: `rgraphd` used 0.03–0.07%. `gortex` used 0.4%, 4.2% and 16.8% in the second minute after indexing, but 0.1% eight minutes after a restart. The 7.5% in section B is not its resting level.
+
+**Memory after a restart varies**: this is where the gap can nearly close.
+
+| State | `gortex` | `rgraphd` |
+|---|---:|---:|
+| First restart after indexing (2 runs) | 1,460–1,543 MB | not repeated |
+| Later restarts, before any queries | 219–804 MB | 175 MB |
+| After the query workload (1 run each) | 1,197 MB | 189 MB |
+
+## Query latency over MCP
+
+| Query | `gortex` p50 | `rgraphd` p50 | `gortex` p95 | `rgraphd` p95 | Speedup (p50) |
+|---|---:|---:|---:|---:|---:|
+| `find_files` (`mod.rs`, `voxeltron-history`) | 5.53 ms | **0.40 ms** | 7.77 ms | **0.57 ms** | **14x** |
+| `search_symbols` (`Page`, `dthink.ai`) | 34.75 ms | **0.56 ms** | 43.24 ms | **0.77 ms** | **62x** |
+| `search_symbols` (`Session`, `kizuna`) | 51.42 ms | **4.87 ms** | 59.36 ms | **5.18 ms** | **11x** |
+| `search_symbols` (`Deployment`, `voxeltron-history`) | 60.03 ms | **7.21 ms** | 71.20 ms | **7.72 ms** | **8.3x** |
+| `search_text` (`pub struct`, `voxeltron-history`) | 407.17 ms | **1.17 ms** | 471.80 ms | **1.38 ms** | **348x** |
+| `graph_stats` | 109.99 ms | **0.28 ms** | 130.64 ms | **0.43 ms** | **396x** |
+| `explore` (4-word task, `voxeltron-history`) | 158.73 ms | **13.54 ms** | 177.50 ms | **13.94 ms** | **12x** |
+| `smart_context` (4-word task, `voxeltron-history`) | 76.85 ms | **12.76 ms** | 87.74 ms | **13.39 ms** | **6.0x** |
+
+`get_repo_outline` and `tool_profile` are left out because the two tools return very different things for them.
+
+## Caveats
+
+1. **Gortex does more work.** It also indexes Markdown, YAML, JSON and other non-code files, covers far more languages, and ran language-server enrichment during these runs. Its replies are often larger too.
+2. **Latency measures speed, not answer quality.** We did not score how relevant either tool's results are.
+3. **One small machine, three repositories.** Expect different ratios elsewhere.
+
+---
+
+# B. Historical results: `gortex v0.64.11`, 4 December 2026
+
 Measured on **4 December 2026** on Apple Silicon (`darwin/arm64`) against the exact same three local repositories:
 - `voxeltron-v1` (Rust, Go, Python)
 - `kizuna` (Elixir, Rust, JavaScript)
