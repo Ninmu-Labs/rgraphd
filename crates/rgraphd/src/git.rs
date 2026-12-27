@@ -9,9 +9,13 @@ use anyhow::{Context, Result};
 use gix::bstr::ByteSlice;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
+
+/// Two writes this close together can get the same mtime (kernel timestamps advance in ticks).
+const MTIME_TICK: Duration = Duration::from_millis(20);
 
 #[derive(Debug, Clone)]
 pub struct BaseFileEntry {
@@ -159,6 +163,43 @@ pub fn read_blob_from_git(repo_root: &Path, hash: BlobHash) -> Option<Vec<u8>> {
     read_blob_from_open_repo(&repo, hash)
 }
 
+/// Cheap summary of everything `worktree_delta` depends on: HEAD, plus the staged blob, size and
+/// mtime of each tracked source file. Reads no file contents.
+///
+/// `None` means unknown: Git could not be read, or a file was written so recently that another
+/// write could leave its mtime unchanged.
+pub fn worktree_fingerprint(worktree_root: &Path) -> Option<u64> {
+    let repo = gix::open(worktree_root).ok()?;
+    let mut hasher = DefaultHasher::new();
+    repo.head_id().ok()?.detach().hash(&mut hasher);
+    let index = repo.index().ok()?;
+    for entry in index.entries() {
+        let rel = entry.path(&index).to_str_lossy();
+        if is_ignored_path(&rel) || Lang::from_path(Path::new(rel.as_ref())).is_none() {
+            continue;
+        }
+        rel.hash(&mut hasher);
+        entry.id.hash(&mut hasher);
+        // Taken before the stat, so a slow scan can't make a fresh write look settled.
+        let now = SystemTime::now();
+        let stat = match fs::metadata(worktree_root.join(rel.as_ref())) {
+            Ok(meta) => {
+                let mtime = meta.modified().ok()?;
+                let age = now
+                    .duration_since(mtime)
+                    .unwrap_or_else(|ahead| ahead.duration());
+                if age < MTIME_TICK {
+                    return None;
+                }
+                Some((meta.len(), mtime))
+            }
+            Err(_) => None,
+        };
+        stat.hash(&mut hasher);
+    }
+    Some(hasher.finish())
+}
+
 /// Compute the delta between a worktree (its HEAD + dirty working files) and a base file map.
 ///
 /// Zero `git` subprocesses: compares HEAD tree OIDs in-memory, then stats index entries
@@ -195,6 +236,8 @@ pub fn worktree_delta(
     // Check git index against working tree via fast stat (mtime + size).
     let mut deleted_set: HashSet<String> = deleted.iter().cloned().collect();
     if let Ok(index) = repo.index() {
+        let written = index.timestamp();
+        let index_time = (written.unix_seconds(), written.nanoseconds());
         for entry in index.entries() {
             let rel = entry.path(&index).to_str_lossy();
             if is_ignored_path(&rel) || Lang::from_path(Path::new(rel.as_ref())).is_none() {
@@ -203,17 +246,21 @@ pub fn worktree_delta(
             let full = worktree_root.join(rel.as_ref());
             match fs::metadata(&full) {
                 Ok(meta) => {
-                    let mtime_secs = meta
+                    let mtime = meta
                         .modified()
                         .ok()
                         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs() as u32)
-                        .unwrap_or(0);
+                        .unwrap_or_default();
                     let size = meta.len() as u32;
                     let stat = &entry.stat;
                     let idx_hash = oid_to_bytes(entry.id);
+                    // Some Git implementations leave the nanoseconds in the index at 0.
+                    let same_mtime = mtime.as_secs() as u32 == stat.mtime.secs
+                        && (stat.mtime.nsecs == 0 || mtime.subsec_nanos() == stat.mtime.nsecs);
+                    // A file as new as the index may have changed right after Git looked at it.
+                    let racy = (mtime.as_secs() as i64, mtime.subsec_nanos()) >= index_time;
                     // Staged change (index != base) or dirty working tree (mtime/size != index).
-                    if size != stat.size || mtime_secs != stat.mtime.secs {
+                    if size != stat.size || !same_mtime || racy {
                         if let Ok(bytes) = fs::read(&full) {
                             let disk_hash = git_blob_hash(&bytes);
                             if base_files.get(rel.as_ref()) != Some(&disk_hash) {

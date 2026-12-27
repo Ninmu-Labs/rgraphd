@@ -115,7 +115,7 @@ Do **not** run `rgraphd track` on individual linked worktrees — track only the
 }
 ```
 
-`rgraphd` computes the worktree delta in-process via `gix`, parses only changed blobs once into `redb`, and caches the lightweight overlay in an LRU (max 16, evicted after 10 min idle).
+`rgraphd` computes the worktree delta in-process via `gix`, parses only changed blobs once into `redb`, and caches the lightweight overlay in an LRU (max 64, evicted after 10 min idle). Edits to tracked files show up within about 2 seconds: an older overlay is checked against HEAD, the index and file sizes/mtimes, and rebuilt only if something changed. New files show up once they are `git add`ed.
 
 ## 7. Operations & Troubleshooting
 

@@ -208,6 +208,119 @@ pub fn brand_new_wt_caller() {
 }
 
 #[test]
+fn worktree_overlay_follows_later_edits() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    let data_dir = tmp.path().join("data");
+    let wt_dir = tmp.path().join("wt");
+    fs::create_dir_all(&repo_dir).unwrap();
+    create_sample_repo(&repo_dir);
+    git(
+        &repo_dir,
+        &["worktree", "add", "-b", "feat", wt_dir.to_str().unwrap()],
+    );
+
+    let store = Arc::new(BlobStore::open(&data_dir).unwrap());
+    let text = Arc::new(TextIndex::open(&data_dir).unwrap());
+    let pool = build_parse_pool(2).unwrap();
+    let snap_path = snapshot_path_for(&data_dir, "repo", 1);
+    let (snap, _) =
+        resolve::index_repository("repo", &repo_dir, &store, &snap_path, &pool).unwrap();
+    index_repo_text(&snap, &text).unwrap();
+    let engine = QueryEngine::new(data_dir.clone(), Arc::clone(&store), text);
+    engine.insert_snapshot(Arc::clone(&snap));
+
+    let changed = || {
+        engine
+            .call_tool(
+                "explore",
+                &json!({
+                    "task": "helper_util",
+                    "view": { "worktree": wt_dir.to_str().unwrap() }
+                }),
+            )
+            .unwrap()["worktree_changed_symbols"]
+            .to_string()
+    };
+    let overlay = || {
+        engine
+            .overlays
+            .get_or_build(&wt_dir, &snap, &store)
+            .unwrap()
+    };
+    let file = wt_dir.join("src/worker.rs");
+    let recheck = Duration::from_millis(2100);
+
+    fs::write(&file, "pub fn first() {}\n").unwrap();
+    // Let the mtime settle, so the first build has a known fingerprint.
+    thread::sleep(Duration::from_millis(50));
+    assert!(changed().contains("::first "));
+    let built = overlay();
+
+    // Unchanged: checked again, but not rebuilt.
+    thread::sleep(recheck);
+    assert!(Arc::ptr_eq(&built, &overlay()));
+
+    fs::write(&file, "pub fn second() {}\n").unwrap();
+    thread::sleep(recheck);
+    let now = changed();
+    assert!(
+        now.contains("::second ") && !now.contains("::first "),
+        "{now}"
+    );
+
+    // Same size as before: only the mtime tells.
+    fs::write(&file, "pub fn third_() {}\n").unwrap();
+    thread::sleep(recheck);
+    let now = changed();
+    assert!(now.contains("::third_ "), "{now}");
+
+    // Deleting a file counts as a change too.
+    fs::remove_file(&file).unwrap();
+    thread::sleep(recheck);
+    let deleted = overlay();
+    assert!(
+        deleted
+            .manifest
+            .deleted_files
+            .iter()
+            .any(|p| p == "src/worker.rs")
+    );
+}
+
+#[test]
+fn worktree_delta_sees_same_size_edit_in_the_second_of_the_checkout() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    create_sample_repo(dir);
+    let (_, files) = rgraphd::git::list_base_files(dir).unwrap();
+    let base = files
+        .into_iter()
+        .map(|f| (f.rel_path, f.blob_hash))
+        .collect();
+    let changed = || rgraphd::git::worktree_delta(dir, &base).unwrap().changed;
+    assert!(changed().is_empty());
+
+    let path = dir.join("src/traits.rs");
+    let checkout = fs::metadata(&path).unwrap().modified().unwrap();
+    let nanos = checkout
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .subsec_nanos();
+    let source = fs::read_to_string(&path).unwrap();
+    fs::write(&path, source.replace("helper_util", "helper_five")).unwrap();
+    // Earlier in the same second, so only the nanoseconds differ from Git's index.
+    let edited = checkout - Duration::from_nanos(u64::from(nanos / 2));
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(edited)
+        .unwrap();
+    assert!(changed().contains_key("src/traits.rs"));
+}
+
+#[test]
 fn daemon_unix_socket_mcp_roundtrip() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("daemon-repo");
