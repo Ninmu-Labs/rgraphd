@@ -137,26 +137,87 @@ priv struct Indexer {
 
 priv fn Indexer.open(dir: str, workers: u64) -> Indexer needs { std.sys.Fs } {
     let x = Indexer {
-        dir: dir.clone(), cache: rgraphd.cache.open(dir), repos: load_repos(dir), snapshots: [], segs: segments(dir),
+        dir: dir.clone(), cache: rgraphd.cache.open(dir), repos: load_repos(dir), snapshots: [], segs: [],
         known: Set.new(), serial: 0, workers: workers,
     }
-    for p in x.segs.clone() { x.learn(p) }
+    // A damaged segment goes: its contents are read from Git again.
+    for p in segments(dir) { if x.learn(p) { x.segs.push(p.clone()) } else { std.sys.Fs.remove(p) catch { _ => () } } }
     x
 }
 
-/// `track` without a daemon: indexes one repository and saves it for the next daemon.
-pub fn track_alone(dir: str, root: str, name: str, workers: u64) -> rgraphd.index.Stats
-    needs { std.sys.Fs, std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem } fails { git.Error, std.sys.IoError } {
+/// Makes the store. It holds source code, so a new one is for its owner only.
+priv fn make_store(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.sys.Fs.exists(dir)?) {
+        let slash = rgraphd.text.rfind_byte(dir, rgraphd.text.R { lo: 0, hi: dir.len() }, '/')
+        if slash > 0 && slash < dir.len() { std.sys.Fs.make_dir_all(dir[0..slash].clone())? }
+        std.sys.Fs.create_dir_mode(dir, 0o700) catch { e => if !(e.kind is .Exists) { fail e } }
+    }
     std.sys.Fs.make_dir_all("$dir/snapshots")?
     std.sys.Fs.make_dir_all("$dir/text")?
+}
+
+/// Waits until no other process writes to the store, then keeps others out as long as the result
+/// is open. `.None` when a daemon has it.
+priv fn claim(dir: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open("$dir/index.lock", .ReadWriteCreate)?
+    while true {
+        if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Ok(_) { return .Some(move fd) }
+        if running(dir) { break }
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+    std.sys.Fs.close(move fd) catch { _ => () }
+    .None
+}
+
+/// Why the repository at `root` can't be tracked as `name`, if so.
+priv fn refusal(repos: Vec<Repo>, root: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let odd = name.is_empty() || name.len() > 200
+    for c in std.bytes.of_str(name) { if c == '/' || c < 32 { odd = true } }
+    if odd { return .Some("not a usable name for a repository; choose another with --name") }
+    for r in repos {
+        if r.name == name && r.root != root && (std.sys.Fs.exists(r.root) catch { _ => false }) {
+            return .Some("${r.root} is already tracked as $name; choose another name with --name")
+        }
+    }
+    let repo = git.open(root) catch { _ => return .Some("could not index $root: not a Git repository") }
+    if (repo.object_format() catch { _ => return .Some("could not read the settings of $root") }) is .Sha256 {
+        return .Some("$root uses SHA-256 object names, which rgraphd can't read yet")
+    }
+    .None
+}
+
+/// What became of `track` without a daemon.
+pub enum Alone {
+    Done { stats: rgraphd.index.Stats }
+    Refused { message: str }
+    /// A daemon has started meanwhile.
+    Daemon
+}
+
+/// `track` without a daemon: indexes one repository and saves it for the next daemon.
+pub fn track_alone(dir: str, root: str, name: str, workers: u64) -> Alone
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem } fails { std.sys.IoError } {
+    make_store(dir)?
+    let held = claim(dir)?
+    if move held is .Some(fd) {
+        let r: Option<Alone> = try track_held(dir, root, name, workers)
+        std.sys.Fs.close(move fd) catch { _ => () }
+        return r ?? .Refused { message: "could not index $root: it has no commit yet, or can't be read" }
+    }
+    .Daemon
+}
+
+priv fn track_held(dir: str, root: str, name: str, workers: u64) -> Alone
+    needs { std.sys.Fs, std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem } fails { git.Error, std.sys.IoError } {
     let x = Indexer.open(dir, workers)
+    if refusal(x.repos, root, name) is .Some(m) { return .Refused { message: m } }
     let i: u64 = 0
     while i < x.repos.len() && x.repos[i].name != name { i += 1 }
     if i == x.repos.len() { x.repos.push(Repo { name: name.clone(), root: root.clone() }) } else { x.repos[i].root = root.clone() }
     for _ in 0..x.repos.len() { x.snapshots.push("") }
     let s = x.index(i)?
     save_repos(dir, x.repos)?
-    s
+    .Done { stats: s }
 }
 
 priv fn Indexer.index(mut x: Indexer, i: u64) -> rgraphd.index.Stats
@@ -165,19 +226,26 @@ priv fn Indexer.index(mut x: Indexer, i: u64) -> rgraphd.index.Stats
     let out = "${x.dir}/snapshots/${x.repos[i].name}-${x.serial}.csr"
     let d = rgraphd.index.run(x.repos[i].root, mut x.cache, x.known, out, next_segment(x.dir), x.workers)?
     if !d.segment.is_empty() {
-        x.learn(d.segment)
+        let _ = x.learn(d.segment)
         x.segs.push(d.segment)
     }
     x.snapshots[i] = d.snapshot
     d.stats
 }
 
-/// Notes which contents a segment has.
-priv fn Indexer.learn(mut x: Indexer, path: str) needs { std.sys.Fs } {
+/// Notes which contents a segment has. False when it is damaged.
+priv fn Indexer.learn(mut x: Indexer, path: str) -> bool needs { std.sys.Fs } {
+    let sound = false
     if rgraphd.words.open(path) is .Some(s) {
+        sound = s.is_sound()
+        if !sound {
+            rgraphd.words.Segment.close(move s)
+            return false
+        }
         for d in 0..s.docs { x.known.insert(rgraphd.cache.oid_at(s.oid(d), 0)) }
         rgraphd.words.Segment.close(move s)
     }
+    sound
 }
 
 priv fn files(hub: std.sync.Mutex<Hub>) -> Files {
@@ -230,8 +298,10 @@ pub fn run(dir: str, workers: u64)
         std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem,
     } fails { std.sys.IoError } {
     std.sys.Process.ignore_sigpipe()
-    std.sys.Fs.make_dir_all("$dir/snapshots")?
-    std.sys.Fs.make_dir_all("$dir/text")?
+    make_store(dir)?
+    let held = claim(dir)?
+    let .Some(alone) = move held else { fail std.sys.io(.Exists, "$dir/rgraphd.pid") }
+    defer std.sys.Fs.close(move alone) catch { _ => () }
     let lock = std.sys.Fs.open("$dir/rgraphd.pid", .ReadWriteCreate)?
     defer std.sys.Fs.close(move lock) catch { _ => () }
     std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
@@ -347,7 +417,11 @@ priv fn reactor(hub: std.sync.Mutex<Hub>, jobs: std.sync.Channel<Job>, dir: str,
             if e.token.raw == std.sys.WAKE_TOKEN.raw { continue }
             if e.token.raw == LISTENER {
                 while true {
-                    let fd = std.sys.Net.accept_nonblocking(listener) catch { _ => break }
+                    let fd = std.sys.Net.accept_nonblocking(listener) catch { e => {
+                        // Out of descriptors: the listener stays ready, so give others time to close some.
+                        if !(e.kind is .WouldBlock) { std.sys.Clock.sleep(std.time.millis(20)) }
+                        break
+                    } }
                     let c = Conn { fd: move fd, rx: std.bytes.Bytes.new(), scanned: 0, tx: std.bytes.Bytes.new(), sent: 0, closing: false }
                     hand_over(hub, next % REACTORS, move c)
                     next += 1
@@ -569,10 +643,14 @@ priv fn overlay(hub: std.sync.Mutex<Hub>, w: rgraphd.query.World, path: str) -> 
         std.sync.Shared.release(move overlay)
     }
     hub.with { mut h => h.misses += 1 }
+    // `root` may be a directory in the worktree, and the worktree may belong to a bare repository.
+    let repo = git.discover(root) catch { _ => return .None }
     let main = main_root(root)
+    let shared = std.sys.Fs.resolve(repo.common_dir) catch { _ => repo.common_dir.clone() }
+    let top = if repo.root.is_empty() { main.clone() } else { std.sys.Fs.resolve(repo.root) catch { _ => repo.root.clone() } }
     for i in 0..w.repos.len() {
-        if w.repos[i].root != main { continue }
-        let built = rgraphd.overlay.build(w.repos[i], root) catch { _ => return .None }
+        if w.repos[i].root != main && w.repos[i].root != shared { continue }
+        let built = rgraphd.overlay.build(w.repos[i], top) catch { _ => return .None }
         let o = std.sync.Shared.new<rgraphd.overlay.Overlay>(built)
         let mine = o.share()
         hub.with { mut h =>
@@ -642,9 +720,17 @@ priv fn index_loop(hub: std.sync.Mutex<Hub>, jobs: std.sync.Channel<Job>, move f
                 let Job { work, from } = move j
                 let tx = std.bytes.Bytes.new()
                 match work {
-                    .Track { id, path, name } => match x.tracked(hub, path, name) {
-                        .Some(s) => reply(mut tx, id, s),
-                        .None => reply_error(mut tx, id, "could not index $path: not a Git repository with a commit, or not readable"),
+                    .Track { id, path, name } => {
+                        let root = main_root(path)
+                        let as_name = if name is .Some(n) { n } else { base_name(root) }
+                        if refusal(x.repos, root, as_name) is .Some(m) {
+                            reply_error(mut tx, id, m)
+                        } else {
+                            match x.tracked(hub, root, as_name) {
+                                .Some(s) => reply(mut tx, id, s),
+                                .None => reply_error(mut tx, id, "could not index $path: it has no commit yet, or can't be read"),
+                            }
+                        }
                     },
                     .Untrack { id, name } => {
                         x.untrack(hub, name)
@@ -672,29 +758,34 @@ priv fn index_loop(hub: std.sync.Mutex<Hub>, jobs: std.sync.Channel<Job>, move f
     }
 }
 
-priv fn Indexer.tracked(mut x: Indexer, hub: std.sync.Mutex<Hub>, path: str, name: Option<str>) -> Option<std.bytes.Bytes>
+priv fn Indexer.tracked(mut x: Indexer, hub: std.sync.Mutex<Hub>, root: str, name: str) -> Option<std.bytes.Bytes>
     needs { std.sys.Fs, std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem } {
-    try x.track(hub, path, name)
+    try x.track(hub, root, name)
 }
 
-priv fn Indexer.track(mut x: Indexer, hub: std.sync.Mutex<Hub>, path: str, name: Option<str>) -> std.bytes.Bytes
+priv fn Indexer.track(mut x: Indexer, hub: std.sync.Mutex<Hub>, root: str, as_name: str) -> std.bytes.Bytes
     needs { std.sys.Fs, std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem } fails { git.Error, std.sys.IoError } {
-    let root = main_root(path)
-    let as_name = if name is .Some(n) { n.clone() } else { base_name(root) }
     let i: u64 = 0
     while i < x.repos.len() && x.repos[i].name != as_name { i += 1 }
-    let new = i == x.repos.len()
-    if new {
-        // Check before saving it.
-        let _ = rgraphd.index.list(git.open(root)?)?
-        x.repos.push(Repo { name: as_name.clone(), root: root })
+    let added = i == x.repos.len()
+    // Its old directory may be gone, see `refusal`.
+    let new = added || x.repos[i].root != root
+    if added {
+        x.repos.push(Repo { name: as_name.clone(), root: root.clone() })
         x.snapshots.push("")
-        save_repos(x.dir, x.repos)?
     }
-    let s = x.refresh(hub, i)?
+    x.repos[i].root = root.clone()
+    let r: Option<rgraphd.index.Stats> = try x.refresh(hub, i)
+    if added && r is .None {
+        x.repos.truncate(i)
+        x.snapshots.truncate(i)
+    }
+    let .Some(s) = r else { fail std.sys.io(.Invalid, root) }
+    // Saved only now: a repository that can't be indexed must not be in the way of the next start.
+    save_repos(x.dir, x.repos)?
     if new { hub.with { mut h => h.watch.push(x.repos[i].root.clone()) } }
     let b = std.bytes.Bytes.new()
-    b.push_str("{\"edges\":${s.edges},\"elapsed_ms\":${s.ms},\"files\":${s.files},\"nodes\":${s.nodes},\"repo\":")
+    b.push_str("{\"edges\":${s.edges},\"elapsed_ms\":${s.ms},\"files\":${s.files},\"nodes\":${s.nodes},\"unreadable\":${s.unreadable},\"repo\":")
     std.json.push_str(mut b, as_name)
     b.push_byte('}')
     b
@@ -743,7 +834,7 @@ priv fn Indexer.tidy(mut x: Indexer, hub: std.sync.Mutex<Hub>) needs { std.sys.F
     if !(rgraphd.words.merge(old, live, path) catch { _ => return }) { return }
     x.segs = if live.len() > 0 { [path] } else { [] }
     x.known = Set.new()
-    for p in x.segs.clone() { x.learn(p) }
+    for p in x.segs.clone() { let _ = x.learn(p) }
     publish(hub, x)
     for p in old { std.sys.Fs.remove(p) catch { _ => () } }
 }

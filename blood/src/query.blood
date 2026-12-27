@@ -148,7 +148,8 @@ priv fn Args.need(a: Args, key: str) -> str fails { Refused } {
 
 priv fn Args.num(a: Args, key: str, or: u64) -> u64 {
     let .Some(v) = a.at(key) else { return or }
-    v.as_u64() catch { _ => or }
+    // Far more than any answer has, and still safe to multiply.
+    std.num.min(v.as_u64() catch { _ => or }, 1 << 40)
 }
 
 priv fn Args.flag(a: Args, key: str) -> bool {
@@ -300,8 +301,33 @@ priv fn is_test(s: rgraphd.snap.Snapshot, n: rgraphd.snap.Node) -> bool {
 }
 
 /// The indexed source line `line` of a file.
-priv fn World.code(w: World, mut o: std.bytes.Bytes, repo: u64, file: u32, line: u32) {
-    let t = w.line(repo, file, line)
+priv fn World.code(w: World, mut o: std.bytes.Bytes, repo: u64, file: u32, line: u32) { code_line(mut o, w.line(repo, file, line)) }
+
+/// Line `line` of `b`, counted from 1.
+priv fn line_in(b: [u8], line: u32) -> [u8] {
+    let at: u64 = 0
+    for _ in 1..line { at = std.num.min(line_at(b, at).1, b.len) }
+    b[at..line_at(b, at).0]
+}
+
+/// A symbol of a changed file, as `brief` shows one of the snapshot.
+priv fn changed_symbol(mut o: std.bytes.Bytes, ov: rgraphd.overlay.Overlay, i: u32) {
+    let y: view rgraphd.overlay.Symbol = ov.symbols[i.to_u64()]
+    num(mut o, "end_line", y.end.to_u64())
+    flag(mut o, "exported", y.exported)
+    text(mut o, "file", ov.changed[y.file.to_u64()].path)
+    text(mut o, "id", y.id)
+    text(mut o, "kind", rgraphd.snap.kind_name(y.kind))
+    text(mut o, "name", y.name)
+    flag(mut o, "overlay", true)
+    text(mut o, "qualified_name", y.qual)
+    text(mut o, "repo", ov.repo)
+    text(mut o, "signature", y.sig)
+    num(mut o, "start_line", y.start.to_u64())
+    if y.is_test { flag(mut o, "test", true) }
+}
+
+priv fn code_line(mut o: std.bytes.Bytes, t: [u8]) {
     let r = rgraphd.text.trim(t, rgraphd.text.R { lo: 0, hi: t.len })
     if r.empty() { return }
     if r.len() > 200 {
@@ -426,16 +452,12 @@ priv fn line_at(b: [u8], at: u64) -> (u64, u64) {
 }
 
 /// Lines `start - context` to `end + context` of a file with their numbers, at most `most` bytes.
-priv fn lines_of(root: str, path: [u8], start: u32, end: u32, context: u32, most: u64) -> std.bytes.Bytes
-    needs { std.sys.Fs } fails { std.sys.IoError } {
-    let full = "$root/${std.text.from_utf8_lossy(path)}"
-    let b = std.sys.Fs.read(full)?
-    if !valid(b) { fail std.sys.io(.Invalid, full) }
+priv fn lines_of(b: [u8], start: u32, end: u32, context: u32, most: u64) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     let first = if start > 1 + context { start - 1 - context } else { 0 }
     let at: u64 = 0
     let line: u32 = 0
-    while at < b.len() && line < end + context && out.len() <= most {
+    while at < b.len && line < end + context && out.len() <= most {
         let (stop, next) = line_at(b, at)
         if line >= first {
             if line > first { out.push_byte('\n') }
@@ -553,7 +575,7 @@ priv fn World.rank(w: World, query: str, repo: Option<str>, path: Option<str>, k
             if n == i { break }
             i = n
         }
-        if i - start >= 2 { tokens.push(rgraphd.text.R { lo: start, hi: i }) }
+        if i - start >= 2 && tokens.len() < 12 { tokens.push(rgraphd.text.R { lo: start, hi: i }) }
         if i < whole.len { i += rgraphd.text.char_len(whole[i]) }
     }
     let allowed: [bool; 256] = [kinds is .None; 256]
@@ -643,12 +665,12 @@ priv fn World.rank(w: World, query: str, repo: Option<str>, path: Option<str>, k
 
 /// Runs one tool.
 pub fn World.call(w: World, name: str, a: Args, ov: rgraphd.overlay.Overlay) -> std.bytes.Bytes
-    needs { std.sys.Fs } fails { Refused } {
+    needs { std.sys.Fs, rgraphd.ts.C, rgraphd.ts.Mem } fails { Refused } {
     let o = std.bytes.Bytes.with_capacity(4096)
     o.push_byte('{')
     match name {
         "explore" => w.explore(a, ov, mut o)?,
-        "smart_context" => w.smart_context(a, mut o)?,
+        "smart_context" => w.smart_context(a, ov, mut o)?,
         "get_symbol" => w.get_symbol(a, mut o)?,
         "get_symbol_source" => w.get_symbol_source(a, ov, mut o)?,
         "get_callers" => w.traverse(a, ov, mut o, 2, true, 0b110, a.flag("exclude_tests"))?,
@@ -684,27 +706,52 @@ priv fn summary(mut o: std.bytes.Bytes, ov: rgraphd.overlay.Overlay) {
     o.push_byte(']')
 }
 
+/// The lines of a symbol in `b`, its file as it is now, or `.None` when it is gone.
+priv fn World.place(w: World, r: u64, id: u32, b: [u8]) -> Option<(u32, u32)> needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    let s: view rgraphd.snap.Snapshot = w.repos[r]
+    let n = s.node(id)
+    let old = (n.start, n.end)
+    let (g, d) = w.where[r][n.file.to_u64()]
+    if g != rgraphd.snap.NONE && std.bytes.eq(w.segs[g.to_u64()].text(d.to_u64()), b) { return .Some(old) }
+    if rgraphd.cache.oid_at(s.oid(n.file), 0) == git.Oid.hash_object(.Sha1, .Blob, b) { return .Some(old) }
+    let walker = rgraphd.parse.Walker.new()
+    let f = walker.extract(s.file(n.file).lang, b)
+    walker.close()
+    // Of several with this name, the one nearest to the old place.
+    let best: Option<(u32, u32)> = .None
+    let far = 0xFFFFFFFFu32
+    for y in f.syms {
+        let away = if y.start > n.start { y.start - n.start } else { n.start - y.start }
+        if y.kind != n.kind || away >= far || !std.bytes.eq(rgraphd.overlay.qualified(f, y), s.str(n.qual)) { continue }
+        far = away
+        best = .Some((y.start, y.end))
+    }
+    best
+}
+
 /// The start of a symbol's source: whole lines, at most about `most` bytes, and then how many
 /// lines are left out.
-priv fn World.excerpt(w: World, r: u64, id: u32, most: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+priv fn World.excerpt(w: World, r: u64, id: u32, most: u64, ov: rgraphd.overlay.Overlay) -> Option<std.bytes.Bytes>
+    needs { std.sys.Fs, rgraphd.ts.C, rgraphd.ts.Mem } {
     if most < 120 { return .None }
     let s: view rgraphd.snap.Snapshot = w.repos[r]
     let n = s.node(id)
-    let full = "${s.root}/${std.text.from_utf8_lossy(s.file_path(n.file))}"
-    let b = std.sys.Fs.read(full) catch { _ => return .None }
+    let full = "${w.root(r, ov)}/${std.text.from_utf8_lossy(s.file_path(n.file))}"
+    let b = rgraphd.files.read(full, true) catch { _ => return .None }
     if !valid(b) { return .None }
+    let .Some((start, end)) = w.place(r, id, b) else { return .None }
     let out = std.bytes.Bytes.new()
     let at: u64 = 0
     let line: u32 = 0
-    while at < b.len() && line < n.end {
+    while at < b.len() && line < end {
         let (stop, next) = line_at(b, at)
         line += 1
-        if line >= n.start {
+        if line >= start {
             if out.len() > 0 && out.len() + stop - at + 8 > most {
-                out.push_str("\n... ${n.end - line + 1} more lines")
+                out.push_str("\n... ${end - line + 1} more lines")
                 break
             }
-            if line > n.start { out.push_byte('\n') }
+            if line > start { out.push_byte('\n') }
             out.push_u64(line.to_u64())
             out.push_str(": ")
             out.push_bytes(b[at..stop])
@@ -717,7 +764,8 @@ priv fn World.excerpt(w: World, r: u64, id: u32, most: u64) -> Option<std.bytes.
 
 /// Writes ranked symbols with source, callers and callees. Each gets a fair part of `budget`, and
 /// what short ones leave goes to the next.
-priv fn World.focus(w: World, mut o: std.bytes.Bytes, picked: Vec<Hit>, budget: u64) needs { std.sys.Fs } {
+priv fn World.focus(w: World, mut o: std.bytes.Bytes, picked: Vec<Hit>, budget: u64, ov: rgraphd.overlay.Overlay)
+    needs { std.sys.Fs, rgraphd.ts.C, rgraphd.ts.Mem } {
     let left = budget
     o.push_byte('[')
     for i in 0..picked.len() {
@@ -729,7 +777,7 @@ priv fn World.focus(w: World, mut o: std.bytes.Bytes, picked: Vec<Hit>, budget: 
         w.ends_of(mut o, r, h.id, true, "called_by", 5)
         w.ends_of(mut o, r, h.id, false, "calls", 6)
         // The first ones matter most.
-        let src = w.excerpt(r, h.id, std.num.min(left, left * 2 / (picked.len() - i + 1)))
+        let src = w.excerpt(r, h.id, std.num.min(left, left * 2 / (picked.len() - i + 1)), ov)
         if src is .Some(t) { left -= std.num.min(left, t.len()) }
         brief(mut o, s, h.id, .Some(h.score), src)
         o.push_byte('}')
@@ -758,18 +806,18 @@ priv fn as_hits(found: Vec<rgraphd.task.Found>) -> Vec<Hit> {
     [Hit { repo: f.repo, id: f.id, score: (f.score * 10.0).to_u32() } for f in found]
 }
 
-priv fn World.explore(w: World, a: Args, ov: rgraphd.overlay.Overlay, mut o: std.bytes.Bytes) needs { std.sys.Fs } fails { Refused } {
+priv fn World.explore(w: World, a: Args, ov: rgraphd.overlay.Overlay, mut o: std.bytes.Bytes) needs { std.sys.Fs, rgraphd.ts.C, rgraphd.ts.Mem } fails { Refused } {
     let task = a.need("task")?
     let budget = a.num("token_budget", 1600) * 4
     let found = rgraphd.task.find(w, task, a.text("repo"), a.text("path"), a.num("max_symbols", 10), 3, 1)
     w.documents(mut o, found.documents)
     key(mut o, "symbols")
-    w.focus(mut o, as_hits(found.symbols), budget)
+    w.focus(mut o, as_hits(found.symbols), budget, ov)
     text(mut o, "task", task)
     summary(mut o, ov)
 }
 
-priv fn World.smart_context(w: World, a: Args, mut o: std.bytes.Bytes) needs { std.sys.Fs } fails { Refused } {
+priv fn World.smart_context(w: World, a: Args, ov: rgraphd.overlay.Overlay, mut o: std.bytes.Bytes) needs { std.sys.Fs, rgraphd.ts.C, rgraphd.ts.Mem } fails { Refused } {
     let task = a.need("task")?
     let most = a.num("max_symbols", 5)
     let budget = a.num("token_budget", 8000) * 4
@@ -837,7 +885,7 @@ priv fn World.smart_context(w: World, a: Args, mut o: std.bytes.Bytes) needs { s
     }
     o.push_byte(']')
     key(mut o, "focus_symbols")
-    w.focus(mut o, picked, budget)
+    w.focus(mut o, picked, budget, ov)
     // What they use.
     key(mut o, "neighbors")
     o.push_byte('[')
@@ -961,16 +1009,20 @@ priv fn World.root(w: World, r: u64, ov: rgraphd.overlay.Overlay) -> str {
     if ov.on && ov.repo == w.repos[r].repo { ov.root.clone() } else { w.repos[r].root.clone() }
 }
 
-priv fn World.get_symbol_source(w: World, a: Args, ov: rgraphd.overlay.Overlay, mut o: std.bytes.Bytes) needs { std.sys.Fs } fails { Refused } {
+priv fn World.get_symbol_source(w: World, a: Args, ov: rgraphd.overlay.Overlay, mut o: std.bytes.Bytes) needs { std.sys.Fs, rgraphd.ts.C, rgraphd.ts.Mem } fails { Refused } {
     let (r, id) = w.symbol(a.need("id")?, a.text("repo"))?
     let s: view rgraphd.snap.Snapshot = w.repos[r]
     let n = s.node(id)
     let context = std.num.min(a.num("context_lines", 3), 1000000).to_u32()
     let root = w.root(r, ov)
-    let src = lines_of(root, s.file_path(n.file), n.start, n.end, context, 1 << 40) catch {
-        _ => fail Refused { message: "failed to read source file $root/${std.text.from_utf8_lossy(s.file_path(n.file))}" }
+    let full = "$root/${std.text.from_utf8_lossy(s.file_path(n.file))}"
+    let b = rgraphd.files.read(full, true) catch { _ => fail Refused { message: "failed to read source file $full" } }
+    if !valid(b) { fail Refused { message: "not text: $full" } }
+    let .Some((start, end)) = w.place(r, id, b) else {
+        fail Refused { message: "$full has changed since it was indexed and no longer has ${std.text.from_utf8_lossy(s.str(n.qual))}" }
     }
-    num(mut o, "end_line", n.end.to_u64())
+    let src = lines_of(b, start, end, context, 1 << 40)
+    num(mut o, "end_line", end.to_u64())
     text(mut o, "file", s.file_path(n.file))
     key(mut o, "id")
     symbol_id(mut o, s, id)
@@ -978,11 +1030,21 @@ priv fn World.get_symbol_source(w: World, a: Args, ov: rgraphd.overlay.Overlay, 
     text(mut o, "language", rgraphd.grammar.lang_name(s.file(n.file).lang))
     text(mut o, "signature", s.str(n.sig))
     text(mut o, "source", src)
-    num(mut o, "start_line", n.start.to_u64())
+    num(mut o, "start_line", start.to_u64())
 }
 
 @derive(Copy)
-priv struct Step { priv id: u32, priv from: u32, priv depth: u64, priv kind: u32, priv line: u32, priv guess: bool }
+priv struct Step {
+    /// Symbols of the snapshot, or `NONE` for one that only a changed file has.
+    priv id: u32
+    priv from: u32
+    priv depth: u64
+    priv kind: u32
+    priv line: u32
+    priv guess: bool
+    /// The caller's place in `Overlay.symbols`, when a changed file has the call.
+    priv new: u32
+}
 
 /// Follows edges breadth first. Bit `k` of `kinds` lets edges of kind `k` through.
 priv fn World.traverse(
@@ -996,20 +1058,42 @@ priv fn World.traverse(
     let masks = ov.on && ov.repo == s.repo
     let seen: Set<u32> = Set.new()
     seen.insert(start)
+    // Callers that a changed file has and the snapshot doesn't.
+    let fresh: Set<u32> = Set.new()
     let steps: Vec<Step> = []
     let at: u64 = 0
-    let cur = Step { id: start, from: start, depth: 0, kind: 0, line: 0, guess: false }
+    let none = rgraphd.snap.NONE
+    let cur = Step { id: start, from: start, depth: 0, kind: 0, line: 0, guess: false, new: none }
     while true {
-        if cur.depth < depth && steps.len() < limit {
-            let (lo, hi) = s.edge_range(cur.id, incoming)
+        if cur.id != none && cur.depth < depth && steps.len() < limit {
+            // A changed file has its own list of what its symbols use.
+            let own = masks && !incoming && ov.hides(s.node(cur.id).file)
+            let now: Option<u64> = if own { ov.now(s, cur.id) } else { .None }
+            if masks && (incoming || own) {
+                for e in ov.edges {
+                    if (kinds >> e.kind) & 1 == 0 || steps.len() >= limit { continue }
+                    if incoming {
+                        if e.to != cur.id { continue }
+                        let y: view rgraphd.overlay.Symbol = ov.symbols[e.from.to_u64()]
+                        if skip_tests && y.is_test { continue }
+                        let known = rgraphd.overlay.exact(s, y.id)
+                        if if known == none { !fresh.insert(e.from) } else { !seen.insert(known) } { continue }
+                        steps.push(Step { id: known, from: cur.id, depth: cur.depth + 1, kind: e.kind, line: e.line, guess: e.guess, new: e.from })
+                    } else if now is .Some(i) {
+                        if e.from.to_u64() != i || !seen.insert(e.to) { continue }
+                        steps.push(Step { id: e.to, from: cur.id, depth: cur.depth + 1, kind: e.kind, line: e.line, guess: e.guess, new: e.from })
+                    }
+                }
+            }
+            let (lo, hi) = if own { (0u64, 0u64) } else { s.edge_range(cur.id, incoming) }
             for i in lo..hi {
                 let e = s.edge(i, incoming)
                 if (kinds >> e.kind) & 1 == 0 { continue }
                 let n = s.node(e.target)
                 if skip_tests && is_test(s, n) { continue }
-                if masks && ov.hides(n.file) { continue }
+                if masks && ov.hides(n.file) && (incoming || ov.now(s, e.target) is .None) { continue }
                 if !seen.insert(e.target) { continue }
-                steps.push(Step { id: e.target, from: cur.id, depth: cur.depth + 1, kind: e.kind, line: e.line, guess: e.guess })
+                steps.push(Step { id: e.target, from: cur.id, depth: cur.depth + 1, kind: e.kind, line: e.line, guess: e.guess, new: none })
                 if steps.len() >= limit { break }
             }
         }
@@ -1029,15 +1113,19 @@ priv fn World.traverse(
             line.push_str("d")
             line.push_u64(t.depth)
             line.push_byte(' ')
-            s.push_id(t.id, mut line)
+            if t.id == none { line.push_str(ov.symbols[t.new.to_u64()].id) } else { s.push_id(t.id, mut line) }
             line.push_str(" [${rgraphd.snap.edge_name(t.kind)}] L${t.line}")
             quoted(mut o, line)
             continue
         }
         o.push_byte('{')
         // The line is in the caller's file.
-        let caller = if incoming { t.id } else { t.from }
-        w.code(mut o, r, s.node(caller).file, t.line)
+        if t.new != none {
+            code_line(mut o, line_in(ov.changed[ov.symbols[t.new.to_u64()].file.to_u64()].text, t.line))
+        } else {
+            let caller = if incoming { t.id } else { t.from }
+            w.code(mut o, r, s.node(caller).file, t.line)
+        }
         text(mut o, "confidence", if t.guess { "inferred" } else { "exact" })
         num(mut o, "depth", t.depth)
         text(mut o, "edge_kind", rgraphd.snap.edge_name(t.kind))
@@ -1046,7 +1134,7 @@ priv fn World.traverse(
             key(mut o, "via")
             symbol_id(mut o, s, t.from)
         }
-        brief(mut o, s, t.id, .None, .None)
+        if t.new != none && incoming { changed_symbol(mut o, ov, t.new) } else { brief(mut o, s, t.id, .None, .None) }
         o.push_byte('}')
     }
     o.push_byte(']')
@@ -1099,20 +1187,25 @@ priv fn World.find_usages(w: World, a: Args, ov: rgraphd.overlay.Overlay, mut o:
         if limit > 0 && found.len() >= limit { break }
     }
     if masks {
-        let target = std.bytes.Bytes.new()
-        s.push_id(id, mut target)
         for e in ov.edges {
-            if !std.bytes.eq(e.to, target.view_of()) || (limit > 0 && found.len() >= limit) { continue }
+            if e.to != id || (limit > 0 && found.len() >= limit) { continue }
+            let y: view rgraphd.overlay.Symbol = ov.symbols[e.from.to_u64()]
+            if skip_tests && y.is_test { continue }
             if j.len() > 0 { j.push_byte(',') }
             let start = j.len()
             if compact {
-                quoted(mut j, "${e.from}:${e.line} [${rgraphd.snap.edge_name(e.kind)}]")
+                quoted(mut j, "${y.id}:${e.line} [${rgraphd.snap.edge_name(e.kind)}]")
             } else {
                 j.push_byte('{')
-                text(mut j, "id", e.from)
+                code_line(mut j, line_in(ov.changed[y.file.to_u64()].text, e.line))
+                text(mut j, "confidence", if e.guess { "inferred" } else { "exact" })
+                text(mut j, "file", ov.changed[y.file.to_u64()].path)
+                text(mut j, "id", y.id)
                 text(mut j, "kind", rgraphd.snap.edge_name(e.kind))
                 num(mut j, "line", e.line.to_u64())
                 flag(mut j, "overlay", true)
+                text(mut j, "signature", y.sig)
+                if y.is_test { flag(mut j, "test", true) }
                 j.push_byte('}')
             }
             found.push(Usage { repo_file: rgraphd.snap.NONE, lo: start, hi: j.len() })
@@ -1621,7 +1714,7 @@ priv fn World.disk_path(w: World, path: str, a: Args, ov: rgraphd.overlay.Overla
 
 priv fn World.read_file(w: World, a: Args, ov: rgraphd.overlay.Overlay, mut o: std.bytes.Bytes) needs { std.sys.Fs } fails { Refused } {
     let full = w.disk_path(a.need("path")?, a, ov)?
-    let raw = std.sys.Fs.read(full) catch { _ => fail Refused { message: "failed to read $full" } }
+    let raw = rgraphd.files.read(full, true) catch { _ => fail Refused { message: "failed to read $full" } }
     let offset = std.num.max(a.num("offset", 1), 1)
     let limit = a.num("limit", 0)
     let clean = std.bytes.Bytes.new()

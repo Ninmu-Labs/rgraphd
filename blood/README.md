@@ -33,7 +33,7 @@ scip-typescript say, on random functions of three private repositories. "Found" 
 sites that lie in a caller the tool names; "right" is the share of named callers that do call it; F1
 combines the two. The functions are the same for each tool.
 
-| | Functions | This build: found / right / F1 | Rust build | Gortex 0.64.11 |
+| | Functions | This build: found / right / F1 | Rust build | Gortex 0.64.14 |
 |---|---:|---:|---:|---:|
 | Rust | 150 | 88.9 / 97.3 / **92.9** | 46.4 / 63.5 / 53.6 | 69.0 / 75.4 / 72.0 |
 | Go | 150 | 98.4 / 100.0 / **99.2** | 45.3 / 99.8 / 62.3 | 90.3 / 92.0 / 91.1 |
@@ -45,7 +45,7 @@ is closer: 94.9 here and 91.5 for Gortex, with no mistake at all in 86% and 83% 
 **Which files a task is about**, from 120 commits of the same repositories: the subject is the task,
 the code files that it changed are the right answers.
 
-| `explore` | This build | Rust build | Gortex 0.64.11 |
+| `explore` | This build | Rust build | Gortex 0.64.14 |
 |---|---:|---:|---:|
 | Right files among the first ten | **64.9%** | 25.5% | 36.3% |
 | First file is right | **45.8%** | 26.7% | 20.0% |

@@ -1,0 +1,25 @@
+/// Reading files that other programs may have changed or replaced.
+namespace rgraphd.files
+
+/// Larger files aren't source code.
+priv const MOST: u64 = 67108864
+
+/// A regular file's content. Pipes, devices and huge files fail at once, so that no request hangs
+/// or fills the memory. With `links`, a symbolic link stands for its target; without, it fails.
+pub fn read(path: str, links: bool) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, if links { .ReadNonBlock } else { .ReadNonBlockNoFollow })?
+    let r = try {
+        let st = std.sys.Fs.stat_fd(fd)?
+        if !(st.kind is .File) || st.len > MOST { fail std.sys.io(.Invalid, path) }
+        let b = std.bytes.Bytes.with_capacity(st.len + 1)
+        while true {
+            // One byte more than expected, to see the end of the file.
+            let want = if b.len() <= st.len { st.len + 1 - b.len() } else { 65536 }
+            if std.sys.Fs.read_at(fd, b.len(), want, mut b)? == 0 { break }
+            if b.len() > MOST { fail std.sys.io(.Invalid, path) }
+        }
+        b
+    }
+    std.sys.Fs.close(move fd) catch { _ => () }
+    std.bytes.Bytes.into_vec(move r?)
+}

@@ -57,6 +57,8 @@ pub struct Stats {
     pub edges: u64
     pub parsed: u64
     pub texts: u64
+    /// Files whose content Git doesn't have here, as in a partial clone.
+    pub unreadable: u64
     pub ms: u64
 }
 
@@ -80,7 +82,7 @@ priv struct Job { priv entry: u32, priv parse: bool, priv words: bool }
 
 struct Read { of: u32, facts: rgraphd.facts.Facts, doc: u32 }
 
-struct Part { done: Vec<Read>, words: rgraphd.words.Collector, records: std.bytes.Bytes, failed: Option<std.sys.IoError> }
+struct Part { done: Vec<Read>, words: rgraphd.words.Collector, records: std.bytes.Bytes, unreadable: u64, failed: Option<std.sys.IoError> }
 
 priv enum Wrote {
     Graph { built: rgraphd.graph.Built }
@@ -161,6 +163,8 @@ pub fn run(
             oid: l.entries[jobs[j.to_u64()].entry.to_u64()].oid, worker: k, doc: parts[k.to_u64()].done[i.to_u64()].doc,
         })
     }
+    let unreadable: u64 = 0
+    for p in parts { unreadable += p.unreadable }
     for p in move parts { collectors.push(p.words) }
 
     // The graph and the text index don't need each other.
@@ -170,7 +174,7 @@ pub fn run(
         if w == 1 || workers == 1 { r.push(write_texts(collectors, sources, segment, end.load(.Relaxed))) }
         r
     }
-    let stats = Stats { files: l.entries.len(), nodes: 0, edges: 0, parsed: parsed, texts: sources.len(), ms: 0 }
+    let stats = Stats { files: l.entries.len(), nodes: 0, edges: 0, parsed: parsed, texts: sources.len(), unreadable: unreadable, ms: 0 }
     for r in move wrote {
         for x in move r {
             match x {
@@ -221,7 +225,7 @@ priv fn read_files(
     repo: git.Repo, entries: [rgraphd.graph.Entry], jobs: [Job], todo: [u32], next: std.sync.Atomic<u64>,
     segment: str, end: std.sync.Atomic<u64>,
 ) -> Part needs { std.sys.Fs, rgraphd.ts.C, rgraphd.ts.Mem } {
-    let part = Part { done: [], words: rgraphd.words.Collector.new(), records: std.bytes.Bytes.new(), failed: .None }
+    let part = Part { done: [], words: rgraphd.words.Collector.new(), records: std.bytes.Bytes.new(), unreadable: 0, failed: .None }
     let store = git.object.Store.open(repo) catch { _ => return part }
     let w = rgraphd.parse.Walker.new()
     while true {
@@ -230,7 +234,10 @@ priv fn read_files(
         let j = jobs[todo[t].to_u64()]
         let e = entries[j.entry.to_u64()]
         let oid = git.Oid.from_sha1(e.oid)
-        let src = store.read_blob(oid) catch { _ => continue }
+        let src = store.read_blob(oid) catch { _ => {
+            part.unreadable += 1
+            continue
+        } }
         let r = Read { of: todo[t], facts: rgraphd.facts.Facts {}, doc: 0 }
         if j.parse {
             if e.lang != 0 { r.facts = w.extract(e.lang, src) } else { r.facts.lines = (std.bytes.count_byte(src, '\n') + 1).to_u32() }

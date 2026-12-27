@@ -43,6 +43,8 @@ pub struct Walker {
     /// Type parameters around the current node and what they must be, as in `<S: Store>`.
     priv bounds: Vec<(rgraphd.text.R, rgraphd.text.R)>
     priv pre: Vec<Pre>
+    /// How deep the walk is.
+    priv deep: u64
     /// The variable of the type switch around, in Go.
     priv switched: rgraphd.text.R
     priv env: Vec<Var>
@@ -57,7 +59,7 @@ pub fn Walker.new() -> Walker needs { rgraphd.ts.C, rgraphd.ts.Mem } {
     for _ in 0..8 { gs.push(rgraphd.grammar.Grammar.none()) }
     Walker {
         parser: rgraphd.ts.C.parser_new(), current: 0, grammars: gs, tree: 0, dirty: false,
-        f: rgraphd.facts.Facts {}, scope: [], parents: [], owner: rgraphd.facts.NO_SPAN, fun_lo: 0, module_at: 0, bounds: [], switched: rgraphd.text.EMPTY, pre: [], env: [], env_base: 0,
+        f: rgraphd.facts.Facts {}, scope: [], parents: [], owner: rgraphd.facts.NO_SPAN, fun_lo: 0, module_at: 0, bounds: [], switched: rgraphd.text.EMPTY, pre: [], deep: 0, env: [], env_base: 0,
         env_txt: std.bytes.Bytes.new(), note: std.bytes.Bytes.new(),
     }
 }
@@ -130,12 +132,18 @@ priv fn Walker.walk(mut w: Walker, lang: u8, src: [u8], tree: u64) needs { rgrap
 // Tree walk
 // ---------------------------------------------------------------------------------------------
 
+/// Code nested deeper than this is left out: each level takes room on the stack. Only generated
+/// files get here, such as a sum of thousands of strings.
+priv const DEEPEST: u64 = 1000
+
 /// Visits the visible children of `n`. `fr` is the frame of `n` itself.
 priv fn Walker.children(mut w: Walker, src: [u8], g: rgraphd.grammar.Grammar, n: rgraphd.ts.Node, fr: Frame) needs { rgraphd.ts.C, rgraphd.ts.Mem } {
-    if !n.has_visible_children() { return }
+    if !n.has_visible_children() || w.deep >= DEEPEST { return }
+    w.deep += 1
     let inner = Frame { pre: w.pre.len(), up_pre: fr.pre, parent: g.kind(n), grand: fr.parent, in_test: fr.in_test }
     w.level(src, g, n, inner)
     w.pre.truncate(inner.pre)
+    w.deep -= 1
 }
 
 /// One level of the walk: children of a node that isn't visible itself belong to the same level.
@@ -144,7 +152,11 @@ priv fn Walker.level(mut w: Walker, src: [u8], g: rgraphd.grammar.Grammar, n: rg
     while !kids.done() {
         let c = kids.next()
         if !c.visible() {
-            if c.has_visible_children() { w.level(src, g, c, fr) }
+            if c.has_visible_children() && w.deep < DEEPEST {
+                w.deep += 1
+                w.level(src, g, c, fr)
+                w.deep -= 1
+            }
             continue
         }
         let k = g.kind(c)
@@ -2041,7 +2053,7 @@ priv fn Walker.expand_macros(mut w: Walker, src: [u8], tree: u64) -> Option<Vec<
     let swaps: Vec<Swap> = []
     let g: view rgraphd.grammar.Grammar = gs[0]
     let rules = w.macro_rules(src, g, root)
-    if rules.len() > 0 || wraps_items(src) { w.macro_calls(src, g, root, rules, mut swaps) }
+    if rules.len() > 0 || wraps_items(src) { w.macro_calls(src, g, root, rules, mut swaps, 0) }
     w.grammars = move gs
     if swaps.len() == 0 { return .None }
     let out: Vec<u8> = Vec.with_capacity_u8(src.len + 1024)
@@ -2081,14 +2093,14 @@ priv fn Walker.macro_rules(w: Walker, src: [u8], g: rgraphd.grammar.Grammar, roo
 }
 
 priv fn Walker.macro_calls(
-    w: Walker, src: [u8], g: rgraphd.grammar.Grammar, n: rgraphd.ts.Node, rules: [Rule], mut out: Vec<Swap>,
+    w: Walker, src: [u8], g: rgraphd.grammar.Grammar, n: rgraphd.ts.Node, rules: [Rule], mut out: Vec<Swap>, deep: u64,
 ) needs { rgraphd.ts.C, rgraphd.ts.Mem } {
     let kids = n.kids(g.aliases)
     while !kids.done() {
         let c = kids.next()
         if c.is_inline() { continue }
         if c.visible() && g.kind(c) is .MacroCall && w.macro_call(src, g, c, rules, mut out) { continue }
-        if c.has_visible_children() { w.macro_calls(src, g, c, rules, mut out) }
+        if c.has_visible_children() && deep < DEEPEST { w.macro_calls(src, g, c, rules, mut out, deep + 1) }
     }
 }
 

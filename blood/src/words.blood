@@ -282,7 +282,7 @@ pub fn layout(parts: [Collector], sources: [Source], body: u64) -> std.bytes.Byt
         }
     }
     let out = std.bytes.Bytes.with_capacity(HEAD + docs.len() + terms.len() + posts.len() + marks.len())
-    out.push_str("RGTEXT03")
+    out.push_str("RGTEXT04")
     out.push_u64_le(sources.len())
     out.push_u64_le(n)
     out.push_u64_le(posts.len())
@@ -294,8 +294,14 @@ pub fn layout(parts: [Collector], sources: [Source], body: u64) -> std.bytes.Byt
     out.push_bytes(terms)
     out.push_bytes(posts)
     out.push_bytes(marks)
+    let sum = checksum(out)
+    for i in 0..8 { out.set(56 + i, ((sum >> (i * 8)) & 0xFF).to_u8()) }
     out
 }
+
+/// Of the header without the checksum itself, and the tables. Damaged texts can only be wrong, but
+/// damaged tables could point anywhere.
+priv fn checksum(tables: [u8]) -> u64 { std.hash.xxh64(tables[HEAD..tables.len], std.hash.xxh64(tables[0..56], 0)) }
 
 /// Writes the tables after the texts, which are there already. The segment appears under its name
 /// only once it is whole and on disk.
@@ -343,7 +349,7 @@ pub fn open(path: str) -> Option<Segment> needs { std.sys.Fs } {
     let words: u64 = 0
     let marks: u64 = 0
     let base: u64 = 0
-    if b.len >= HEAD && std.bytes.starts_with(b, b"RGTEXT03") {
+    if b.len >= HEAD && std.bytes.starts_with(b, b"RGTEXT04") {
         docs = std.bytes.load_u64_le(b, 8)
         terms = std.bytes.load_u64_le(b, 16)
         posts = std.bytes.load_u64_le(b, 24)
@@ -359,6 +365,12 @@ pub fn open(path: str) -> Option<Segment> needs { std.sys.Fs } {
         return .None
     }
     .Some(Segment { path: path.clone(), map: move map, base: base, docs: docs, terms: terms, posts: posts, marks: marks, words: words })
+}
+
+/// Whether the tables are as they were written.
+pub fn Segment.is_sound(s: Segment) -> bool {
+    let b = s.map.view_of()
+    std.hash.xxh64(b[s.base..b.len], std.hash.xxh64(b[0..56], 0)) == std.bytes.load_u64_le(b, 56)
 }
 
 pub fn Segment.close(move s: Segment) {

@@ -2,7 +2,11 @@
 /// worktree share the big snapshot and only add one of these.
 namespace rgraphd.overlay
 
-pub struct Added { pub from: str, pub to: str, pub kind: u32, pub line: u32 }
+/// A symbol in a changed file, with its lines there.
+pub struct Symbol { pub id: str, pub file: u32, pub name: str, pub qual: str, pub sig: str, pub kind: u8, pub start: u32, pub end: u32, pub exported: bool, pub is_test: bool }
+/// A call or reference from a changed file: `from` is one of `symbols`, `to` a symbol of the snapshot.
+/// It is a guess when the snapshot has no such link and several symbols share the name.
+pub struct Added { pub from: u32, pub to: u32, pub kind: u32, pub line: u32, pub guess: bool }
 pub struct Changed { pub path: str, pub text: Vec<u8> }
 
 pub struct Overlay {
@@ -14,6 +18,7 @@ pub struct Overlay {
     /// Files of the snapshot that don't count in this worktree.
     pub gone: Vec<bool> = []
     pub changed: Vec<Changed> = []
+    pub symbols: Vec<Symbol> = []
     pub edges: Vec<Added> = []
     /// The first symbols in changed files, for summaries.
     pub summary: Vec<str> = []
@@ -64,6 +69,19 @@ priv fn scan(s: rgraphd.snap.Snapshot, root: str, repo: git.Repo) -> Option<Scan
         let hi = std.bytes.find_byte(b, lo, b.len, 0)
         let e = at
         at += (hi - at) / 8 * 8 + 8
+        let kind = std.bytes.load_u32_be(b, e + 24) >> 12
+        if kind == 4 {
+            // A directory outside a sparse checkout, as `HEAD` has it.
+            while f < n && std.slice.cmp(s.file_path(f.to_u32()), b[lo..hi]) is .Less { f += 1 }
+            while f < n && std.bytes.starts_with(s.file_path(f.to_u32()), b[lo..hi]) {
+                out.gone[f] = false
+                f += 1
+            }
+            out.seen = mix(out.seen, std.bytes.load_u64_le(b, e + 40))
+            continue
+        }
+        // Links and submodules have no text of their own.
+        if kind != 8 { continue }
         let name = std.text.from_utf8_slice(b[lo..hi]) catch { _ => continue }
         if rgraphd.index.ignored_path(name) { continue }
         // Both lists are sorted by path.
@@ -99,6 +117,12 @@ priv fn scan(s: rgraphd.snap.Snapshot, root: str, repo: git.Repo) -> Option<Scan
             out.suspects.push(Suspect { path: name.clone(), file: file, oid: if clean { .Some(oid) } else { .None } })
         }
     }
+    // Extensions in small letters change what the entries mean, such as a split index. `sdir` is for
+    // the directories above.
+    while at + 8 < b.len - 20 {
+        if b[at] >= 'a' && !std.bytes.starts_with(b[at..b.len], b"sdir") { return .None }
+        at += 8 + std.bytes.load_u32_be(b, at + 4).to_u64()
+    }
     // Another write within the clock's resolution would not show.
     if std.sys.Clock.wall().ns - newest < 20000000 { out.seen = 0 }
     .Some(out)
@@ -121,7 +145,7 @@ pub fn build(s: rgraphd.snap.Snapshot, root: str) -> Overlay
         now = c.seen
         gone = c.gone.clone()
         for x in c.suspects {
-            let text = std.sys.Fs.read("$root/${x.path}") catch { _ => continue }
+            let text = rgraphd.files.read("$root/${x.path}", false) catch { _ => continue }
             let id = if x.oid is .Some(i) { i } else { hash(text) }
             if x.file != rgraphd.snap.NONE && rgraphd.cache.oid_at(s.oid(x.file), 0) == id {
                 gone[x.file.to_u64()] = false
@@ -156,7 +180,7 @@ priv fn compare(s: rgraphd.snap.Snapshot, root: str, repo: git.Repo, mut gone: V
         let f = s.find_file(e.path)
         if f != rgraphd.snap.NONE { gone[f.to_u64()] = true }
         texts.remove(e.path)
-        let now = std.sys.Fs.read("$root/${e.path}") catch { _ => continue }
+        let now = rgraphd.files.read("$root/${e.path}", false) catch { _ => continue }
         if f != rgraphd.snap.NONE && rgraphd.cache.oid_at(s.oid(f), 0) == hash(now) {
             gone[f.to_u64()] = false
         } else {
@@ -167,15 +191,10 @@ priv fn compare(s: rgraphd.snap.Snapshot, root: str, repo: git.Repo, mut gone: V
 
 priv fn assemble(s: rgraphd.snap.Snapshot, root: str, move gone: Vec<bool>, move texts: Map<str, Vec<u8>>, seen: u64) -> Overlay
     needs { rgraphd.ts.C, rgraphd.ts.Mem } {
-    let n = s.files()
     let o = Overlay { on: true, root: root.clone(), repo: s.repo.clone(), commit: s.commit().to_vec(), gone: gone, seen: seen }
     for (path, text) in move texts.entries() { o.changed.push(Changed { path: path, text: text }) }
     o.changed.sort_by() { a, b => std.text.cmp(a.path, b.path) }
 
-    // A changed export can break the files that import it, so those leave the snapshot's view too.
-    let most = std.num.max(n / 10, 32)
-    let hidden: u64 = 0
-    for g in o.gone { if g { hidden += 1 } }
     let w = rgraphd.parse.Walker.new()
     for i in 0..o.changed.len() {
         let path = o.changed[i].path.clone()
@@ -183,50 +202,69 @@ priv fn assemble(s: rgraphd.snap.Snapshot, root: str, move gone: Vec<bool>, move
         if !rgraphd.index.searchable(lang, o.changed[i].text) { o.changed[i].text = [] }
         if lang == 0 { continue }
         let f = w.extract(lang, o.changed[i].text)
-        let old: Set<str> = Set.new()
-        let new: Set<str> = Set.new()
-        let id = s.find_file(path)
-        if id != rgraphd.snap.NONE {
-            let file = s.file(id)
-            for k in file.lo..file.hi {
-                let node = s.node(k)
-                if node.flags & rgraphd.facts.EXPORTED != 0 { old.insert(std.text.from_utf8_lossy(s.str(node.name))) }
-            }
-        }
+        let base = o.symbols.len().to_u32()
         for y in f.syms {
-            if y.flags & rgraphd.facts.EXPORTED != 0 { new.insert(std.text.from_utf8_lossy(f.str(y.name))) }
-            if o.summary.len() < 32 {
-                o.summary.push("$path::${qualified(f, y)} (${rgraphd.snap.kind_name(y.kind)})")
-            }
+            let qual = qualified(f, y)
+            if o.summary.len() < 32 { o.summary.push("$path::$qual (${rgraphd.snap.kind_name(y.kind)})") }
+            o.symbols.push(Symbol {
+                id: "$path::$qual", file: i.to_u32(), name: std.text.from_utf8_lossy(f.str(y.name)), qual: qual, sig: std.text.from_utf8_lossy(f.str(y.sig)),
+                kind: y.kind, start: y.start, end: y.end, exported: y.flags & rgraphd.facts.EXPORTED != 0,
+                is_test: y.flags & rgraphd.facts.IS_TEST != 0 || rgraphd.task.is_test_path(path),
+            })
         }
-        for name in old.items_view() { if !new.contains(name) { hide(s, name, most, mut o.gone, mut hidden) } }
-        for name in new.items_view() { if !old.contains(name) { hide(s, name, most, mut o.gone, mut hidden) } }
+        // The last symbol looked up, as references of one symbol come together.
+        let last = rgraphd.facts.NONE
+        let before = rgraphd.snap.NONE
         for r in f.refs {
             if r.from == rgraphd.facts.NONE { continue }
             let target = std.bytes.Bytes.new()
             for c in f.str(r.target) { target.push_byte(rgraphd.words.lower(c)) }
             let found = s.named(target.view_of())
             if found.len() == 0 { continue }
-            let to = std.bytes.Bytes.new()
-            s.push_id(found[0], mut to)
-            o.edges.push(Added {
-                from: "$path::${qualified(f, f.syms[r.from.to_u64()])}", to: to.into_str_lossy(), kind: r.kind, line: r.line,
-            })
+            if r.from != last {
+                last = r.from
+                before = exact(s, o.symbols[(base + r.from).to_u64()].id)
+            }
+            // What the symbol used under this name before the change.
+            let to = rgraphd.snap.NONE
+            if before != rgraphd.snap.NONE {
+                let (lo, hi) = s.edge_range(before, false)
+                for k in lo..hi {
+                    let e = s.edge(k, false)
+                    if e.kind == r.kind && !e.guess && found.contains(e.target) { to = e.target }
+                }
+            }
+            let guess = to == rgraphd.snap.NONE
+            o.edges.push(Added { from: base + r.from, to: if guess { found[0] } else { to }, kind: r.kind, line: r.line, guess: guess })
         }
     }
     w.close()
     o
 }
 
-priv fn hide(s: rgraphd.snap.Snapshot, name: str, most: u64, mut gone: Vec<bool>, mut hidden: u64) {
-    if hidden >= most { return }
-    for f in s.importers(name) {
-        if !gone[f.to_u64()] { hidden += 1 }
-        gone[f.to_u64()] = true
-    }
+/// The symbol with exactly this `path::Name`.
+pub fn exact(s: rgraphd.snap.Snapshot, id: [u8]) -> u32 {
+    let sep = rgraphd.text.find(id, rgraphd.text.R { lo: 0, hi: id.len }, b"::")
+    if sep == id.len { return rgraphd.snap.NONE }
+    let f = s.find_file(id[0..sep])
+    if f == rgraphd.snap.NONE { return f }
+    let file = s.file(f)
+    for k in file.lo..file.hi { if std.bytes.eq(s.str(s.node(k).qual), id[sep + 2..id.len]) { return k } }
+    rgraphd.snap.NONE
 }
 
-priv fn qualified(f: rgraphd.facts.Facts, y: rgraphd.facts.Sym) -> str {
+/// Where a changed file has the symbol `id` of the snapshot now, if it still does.
+pub fn Overlay.now(o: Overlay, s: rgraphd.snap.Snapshot, id: u32) -> Option<u64> {
+    let n = s.node(id)
+    let path = s.file_path(n.file)
+    for i in 0..o.symbols.len() {
+        let y: view Symbol = o.symbols[i]
+        if std.bytes.eq(y.qual, s.str(n.qual)) && std.bytes.eq(o.changed[y.file.to_u64()].path, path) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn qualified(f: rgraphd.facts.Facts, y: rgraphd.facts.Sym) -> str {
     let name = std.text.from_utf8_lossy(f.str(y.name))
     if y.parent.missing() || y.parent.hi == y.parent.lo { return name }
     "${std.text.from_utf8_lossy(f.str(y.parent))}::$name"

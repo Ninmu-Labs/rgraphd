@@ -37,7 +37,7 @@ priv fn run_git(dir: str, args: Vec<str>) needs { std.sys.Process } fails { std.
 }
 
 /// Runs a tool and gives its answer, or the error, as text.
-priv fn ask(w: rgraphd.query.World, tool: str, args: str, ov: rgraphd.overlay.Overlay) -> str needs { std.sys.Fs, std.sys.Clock } {
+priv fn ask(w: rgraphd.query.World, tool: str, args: str, ov: rgraphd.overlay.Overlay) -> str needs { std.sys.Fs, rgraphd.ts.C, rgraphd.ts.Mem } {
     match try w.call(tool, rgraphd.query.Args { c: std.json.Cursor.new(args) }, ov) {
         .Ok(b) => std.text.from_utf8_lossy(b),
         .Err(e) => "error: ${e.message}",

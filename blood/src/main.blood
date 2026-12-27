@@ -99,19 +99,31 @@ priv fn run(args: Vec<str>)
 }
 
 priv fn track(o: Options, path: str)
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Unix, std.sys.Net, std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem } fails { rgraphd.client.Failed } {
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem } fails { rgraphd.client.Failed } {
     let root = rgraphd.daemon.main_root(path)
     let name = if o.name is .Some(n) { n.clone() } else { rgraphd.daemon.base_name(root) }
     if rgraphd.daemon.running(o.dir) {
         let r = rgraphd.client.request(o.dir, "rgraphd/track", "{\"path\":${rgraphd.client.quoted(root)},\"name\":${rgraphd.client.quoted(name)}}")?
         let c = std.json.Cursor.new(r)
         print("Tracked $name ($root): ${number(c, "files")} files, ${number(c, "nodes")} nodes, ${number(c, "edges")} edges in ${number(c, "elapsed_ms")} ms\n")
+        warn(number(c, "unreadable"))
         return
     }
-    let s = rgraphd.daemon.track_alone(o.dir, root, name, o.threads) catch {
-        _ => fail rgraphd.client.Failed { message: "could not index $path: not a Git repository with a commit, or not readable" }
+    let done = rgraphd.daemon.track_alone(o.dir, root, name, o.threads) catch {
+        e => fail rgraphd.client.Failed { message: "could not write to ${o.dir}: $e" }
     }
-    print("Tracked $name ($root): ${s.files} files, ${s.nodes} nodes, ${s.edges} edges, ${s.texts} text blobs in ${s.ms} ms\n")
+    match done {
+        .Done { stats } => {
+            print("Tracked $name ($root): ${stats.files} files, ${stats.nodes} nodes, ${stats.edges} edges, ${stats.texts} text blobs in ${stats.ms} ms\n")
+            warn(stats.unreadable)
+        },
+        .Refused { message } => fail rgraphd.client.Failed { message: message },
+        .Daemon => track(o, path)?,
+    }
+}
+
+priv fn warn(unreadable: u64) needs { std.sys.Stdio } {
+    if unreadable > 0 { print("$unreadable files are missing from Git's store (a partial clone?) and were left out\n") }
 }
 
 pub fn main() {
