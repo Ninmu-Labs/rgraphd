@@ -22,7 +22,7 @@ Package {
         common: Link {
             c_sources: [
                 "c/mem.c",
-                "vendor/tree-sitter/src/lib.c",
+                "c/tree_sitter.c",
                 "vendor/tree-sitter-rust/src/parser.c", "vendor/tree-sitter-rust/src/scanner.c",
                 "vendor/tree-sitter-go/src/parser.c",
                 "vendor/tree-sitter-typescript/typescript/src/parser.c", "vendor/tree-sitter-typescript/typescript/src/scanner.c",
