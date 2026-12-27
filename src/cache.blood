@@ -1,0 +1,288 @@
+/// Keeps the facts of every file content that was ever read, so that a new commit only costs its
+/// changed files. The cache is a log of records with checksums: a write that was cut short is
+/// dropped at the next start.
+namespace rgraphd.cache
+
+priv const MAGIC: u32 = 0x31464752
+priv const HEAD: u64 = 40
+
+@derive(Copy)
+priv struct Place { priv at: u64, priv len: u32 }
+
+pub struct Cache {
+    priv path: str
+    /// Where each record's payload is.
+    priv places: Map<(git.Oid, u8), Place>
+    /// End of the last whole record.
+    priv end: u64
+}
+
+pub fn open(dir: str) -> Cache needs { std.sys.Fs } {
+    let c = Cache { path: "$dir/facts.log", places: Map.new(), end: 0 }
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(c.path)) catch { _ => return c }
+    let b = map.view_of()
+    while c.end + HEAD <= b.len {
+        let p = c.end
+        if std.bytes.load_u32_le(b, p) != MAGIC { break }
+        let len = std.bytes.load_u32_le(b, p + 4)
+        if HEAD + len.to_u64() > b.len - p { break }
+        let kind = std.bytes.load_u32_le(b, p + 28)
+        if kind >> 8 == rgraphd.facts.VERSION { c.places.insert((oid_at(b, p + 8), (kind & 0xFF).to_u8()), Place { at: p + HEAD, len: len }) }
+        c.end = p + HEAD + len.to_u64()
+    }
+    std.ReadMap.close(move map) catch { _ => () }
+    c
+}
+
+pub fn oid_at(b: [u8], at: u64) -> git.Oid {
+    let out: [u8; 20] = [0; 20]
+    for i in 0..20 { out[i] = b[at + i] }
+    git.Oid.from_sha1(out)
+}
+
+pub fn Cache.has(c: Cache, k: (git.Oid, u8)) -> bool { c.places.lookup(k) is .Some(_) }
+pub fn Cache.len(c: Cache) -> u64 { c.places.len() }
+pub fn Cache.disk_bytes(c: Cache) -> u64 { c.end }
+
+/// The cached facts for each key; `.None` where there are none or they are damaged.
+pub fn Cache.read(c: Cache, keys: [(git.Oid, u8)]) -> Vec<Option<rgraphd.facts.Facts>> needs { std.sys.Fs } {
+    let out: Vec<Option<rgraphd.facts.Facts>> = []
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(c.path)) catch { _ => {
+        for _ in 0..keys.len { out.push(.None) }
+        return out
+    } }
+    let b = map.view_of()
+    for k in keys {
+        if c.places.lookup(k) is .Some(p) && p.at + p.len.to_u64() <= b.len {
+            let data = b[p.at..p.at + p.len.to_u64()]
+            if std.hash.wyhash(data, 0) == std.bytes.load_u64_le(b, p.at - 8) {
+                out.push(decode(data))
+                continue
+            }
+        }
+        out.push(.None)
+    }
+    std.ReadMap.close(move map) catch { _ => () }
+    out
+}
+
+/// Adds a record to `out`, ready for `append`: magic, length, content id, version and language,
+/// checksum, payload.
+pub fn encode(k: (git.Oid, u8), f: rgraphd.facts.Facts, mut out: std.bytes.Bytes) {
+    let start = out.len()
+    out.push_u32_le(MAGIC)
+    out.push_u32_le(0)
+    for i in 0..20 { out.push_byte(k.0.byte(i)) }
+    out.push_u32_le((rgraphd.facts.VERSION << 8) | k.1.to_u32())
+    out.push_u64_le(0)
+    let at = out.len()
+    for n in [f.lines.to_u64(), f.txt.len(), f.syms.len(), f.imports.len(), f.names.len(), f.refs.len(), f.aliases.len(), f.fields.len()] {
+        out.push_u32_le(n.to_u32())
+    }
+    out.push_bytes(f.txt)
+    // Most numbers are close to the one before, so small steps in few bytes save most of the space.
+    let w = Packer { last: 0, line: 0 }
+    for s in f.syms {
+        w.span(mut out, s.name)
+        w.span(mut out, s.parent)
+        w.span(mut out, s.sig)
+        w.span(mut out, s.doc)
+        w.span(mut out, s.ty)
+        w.line(mut out, s.start)
+        number(mut out, s.end - s.start)
+        out.push_byte(s.kind)
+        out.push_byte(s.flags)
+    }
+    for m in f.imports {
+        w.span(mut out, m.path)
+        number(mut out, m.names_lo)
+        number(mut out, m.names_hi - m.names_lo)
+        out.push_byte(if m.reexport { 1 } else { 0 })
+        w.line(mut out, m.line)
+    }
+    for n in f.names { w.span(mut out, n) }
+    for r in f.refs {
+        number(mut out, if r.from == rgraphd.facts.NONE { 0 } else { r.from + 1 })
+        w.span(mut out, r.target)
+        w.span(mut out, r.qual)
+        out.push_byte(r.kind.to_u8())
+        w.line(mut out, r.line)
+    }
+    for p in f.aliases {
+        w.span(mut out, p.key)
+        w.span(mut out, p.value)
+    }
+    for p in f.fields {
+        w.span(mut out, p.key)
+        w.span(mut out, p.value)
+    }
+    let sum = std.hash.wyhash(out.view_of()[at..out.len()], 0)
+    out.put_u32_le(start + 4, (out.len() - at).to_u32())
+    out.put_u64_le(start + 32, sum)
+}
+
+/// A number in as many bytes as it needs, seven bits in each.
+@inline
+priv fn number(mut out: std.bytes.Bytes, v: u32) {
+    let x = v
+    while x >= 0x80 {
+        out.push_byte(((x & 0x7F) | 0x80).to_u8())
+        x = x >> 7
+    }
+    out.push_byte(x.to_u8())
+}
+
+/// A step in either direction as a number: 0, -1, 1, -2, ...
+@inline(always)
+priv fn step(from: u32, to: u32) -> u32 { if to >= from { (to - from) * 2 } else { (from - to) * 2 - 1 } }
+
+/// What the next span and the next line are written relative to.
+priv struct Packer { priv last: u32, priv line: u32 }
+
+@inline
+priv fn Packer.span(mut p: Packer, mut out: std.bytes.Bytes, s: rgraphd.facts.Span) {
+    if s.missing() {
+        out.push_byte(0)
+        return
+    }
+    number(mut out, step(p.last, s.lo) + 1)
+    number(mut out, s.hi - s.lo)
+    p.last = s.hi
+}
+
+@inline
+priv fn Packer.line(mut p: Packer, mut out: std.bytes.Bytes, v: u32) {
+    number(mut out, step(p.line, v))
+    p.line = v
+}
+
+priv struct Reader { priv at: u64, priv last: u32, priv line: u32 }
+
+@inline(always)
+priv fn Reader.byte(mut r: Reader, b: [u8]) -> u8 {
+    r.at += 1
+    b[r.at - 1]
+}
+
+@inline
+priv fn Reader.number(mut r: Reader, b: [u8]) -> u32 {
+    let v: u32 = 0
+    let shift: u32 = 0
+    while true {
+        let c = r.byte(b)
+        v = v | ((c & 0x7F).to_u32() << shift)
+        if c < 0x80 { break }
+        shift += 7
+    }
+    v
+}
+
+@inline(always)
+priv fn back(from: u32, s: u32) -> u32 { if s & 1 == 0 { from + s / 2 } else { from - (s / 2 + 1) } }
+
+@inline
+priv fn Reader.span(mut r: Reader, b: [u8]) -> rgraphd.facts.Span {
+    let s = r.number(b)
+    if s == 0 { return rgraphd.facts.NO_SPAN }
+    let lo = back(r.last, s - 1)
+    r.last = lo + r.number(b)
+    rgraphd.facts.Span { lo: lo, hi: r.last }
+}
+
+@inline
+priv fn Reader.next_line(mut r: Reader, b: [u8]) -> u32 {
+    r.line = back(r.line, r.number(b))
+    r.line
+}
+
+priv fn decode(b: [u8]) -> Option<rgraphd.facts.Facts> {
+    if b.len < 32 { return .None }
+    let n: [u64; 8] = [0; 8]
+    for i in 0..8 { n[i] = std.bytes.load_u32_le(b, i * 4).to_u64() }
+    if 32 + n[1] > b.len { return .None }
+    let f = rgraphd.facts.Facts {
+        lines: n[0].to_u32(), txt: std.bytes.Bytes.with_capacity(n[1]),
+        syms: Vec.with_capacity<rgraphd.facts.Sym>(n[2]), imports: Vec.with_capacity<rgraphd.facts.Import>(n[3]),
+        names: Vec.with_capacity<rgraphd.facts.Span>(n[4]), refs: Vec.with_capacity<rgraphd.facts.Ref>(n[5]),
+    }
+    f.txt.push_bytes(b[32..32 + n[1]])
+    let r = Reader { at: 32 + n[1], last: 0, line: 0 }
+    for _ in 0..n[2] {
+        let name = r.span(b)
+        let parent = r.span(b)
+        let sig = r.span(b)
+        let doc = r.span(b)
+        let ty = r.span(b)
+        let start = r.next_line(b)
+        let end = start + r.number(b)
+        let kind = r.byte(b)
+        f.syms.push(rgraphd.facts.Sym {
+            name: name, parent: parent, sig: sig, doc: doc, ty: ty, start: start, end: end, kind: kind, flags: r.byte(b),
+        })
+    }
+    for _ in 0..n[3] {
+        let path = r.span(b)
+        let lo = r.number(b)
+        let hi = lo + r.number(b)
+        let re = r.byte(b)
+        f.imports.push(rgraphd.facts.Import { path: path, names_lo: lo, names_hi: hi, reexport: re != 0, line: r.next_line(b) })
+    }
+    for _ in 0..n[4] { f.names.push(r.span(b)) }
+    for _ in 0..n[5] {
+        let from = r.number(b)
+        let target = r.span(b)
+        let qual = r.span(b)
+        let kind = r.byte(b).to_u32()
+        f.refs.push(rgraphd.facts.Ref {
+            from: if from == 0 { rgraphd.facts.NONE } else { from - 1 }, target: target, qual: qual, kind: kind, line: r.next_line(b),
+        })
+    }
+    for _ in 0..n[6] {
+        let key = r.span(b)
+        f.aliases.push(rgraphd.facts.Pair { key: key, value: r.span(b) })
+    }
+    for _ in 0..n[7] {
+        let key = r.span(b)
+        f.fields.push(rgraphd.facts.Pair { key: key, value: r.span(b) })
+    }
+    if r.at == b.len { .Some(f) } else { .None }
+}
+
+/// Adds encoded records to the log and waits until they are on disk.
+pub fn Cache.append(mut c: Cache, records: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if records.len == 0 { return }
+    // Not forced to disk: a record that gets lost costs reading one file again.
+    let fd = std.sys.Fs.open(c.path, .ReadWriteCreate)?
+    let r = try {
+        // Drop what an interrupted write left behind.
+        std.sys.Fs.truncate(fd, c.end)?
+        let _ = std.sys.Fs.write_at(fd, c.end, records)?
+    }
+    std.sys.Fs.close(move fd) catch { _ => () }
+    r?
+    let p: u64 = 0
+    while p < records.len {
+        let len = std.bytes.load_u32_le(records, p + 4)
+        c.places.insert((oid_at(records, p + 8), records[p + 28]), Place { at: c.end + p + HEAD, len: len })
+        p += HEAD + len.to_u64()
+    }
+    c.end += records.len
+}
+
+/// Rewrites the log with only the contents in `live` once at least 30% of it is unused.
+pub fn Cache.compact(mut c: Cache, live: Set<git.Oid>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dead: u64 = 0
+    for k in c.places.keys_view() { if !live.contains(k.0) { dead += 1 } }
+    if dead == 0 || dead * 100 < c.places.len() * 30 { return }
+    let old = std.sys.Fs.read(c.path)?
+    let kept = std.bytes.Bytes.new()
+    let places: Map<(git.Oid, u8), Place> = Map.new()
+    for (k, p) in c.places.entries() {
+        if !live.contains(k.0) { continue }
+        places.insert(k, Place { at: kept.len() + HEAD, len: p.len })
+        kept.push_bytes(old[p.at - HEAD..p.at + p.len.to_u64()])
+    }
+    std.sys.Fs.write_durable(c.path, kept, .Stable)?
+    c.places = places
+    c.end = kept.len()
+}

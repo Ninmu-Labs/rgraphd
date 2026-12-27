@@ -1,0 +1,188 @@
+/// tree-sitter: the few C calls the indexer needs, and a tree reader written in Blood.
+///
+/// The reader walks tree-sitter's nodes in memory instead of calling C once per node. Its offsets
+/// belong to the runtime version pinned in `fetch-grammars.sh`; `ts_tests.blood` compares it with the
+/// C API on every grammar, so a runtime upgrade that moves a field fails the tests.
+namespace rgraphd.ts
+
+/// `TSNode`, passed and returned by value.
+@repr(C) @derive(Copy)
+pub struct CNode { pub byte: u32, pub row: u32, pub column: u32, pub alias: u32, pub id: u64, pub tree: u64 }
+
+/// `TSTreeCursor`.
+@repr(C) @derive(Copy)
+pub struct Cursor { pub tree: u64, pub id: u64, pub c0: u32, pub c1: u32, pub c2: u32 }
+
+pub shareable extern service C {
+    fn parser_new() -> u64 = "ts_parser_new"
+    fn parser_delete(p: u64) = "ts_parser_delete"
+    fn parser_set_language(p: u64, lang: u64) -> bool = "ts_parser_set_language"
+    fn parser_reset(p: u64) = "ts_parser_reset"
+    fn parse(p: u64, old: u64, @ptr src: [u8], len: u32) -> u64 = "ts_parser_parse_string"
+    fn tree_delete(t: u64) = "ts_tree_delete"
+    fn root(t: u64) -> CNode = "ts_tree_root_node"
+    fn child_by_field(move n: CNode, field: u16) -> CNode = "ts_node_child_by_field_id"
+    fn node_child_count(move n: CNode) -> u32 = "ts_node_child_count"
+    fn node_child(move n: CNode, i: u32) -> CNode = "ts_node_child"
+    fn node_symbol(move n: CNode) -> u16 = "ts_node_symbol"
+    fn node_end_byte(move n: CNode) -> u32 = "ts_node_end_byte"
+    fn cursor_new(move n: CNode) -> Cursor = "ts_tree_cursor_new"
+    fn cursor_delete(mut c: Cursor) = "ts_tree_cursor_delete"
+    fn cursor_first(mut c: Cursor) -> bool = "ts_tree_cursor_goto_first_child"
+    fn cursor_next(mut c: Cursor) -> bool = "ts_tree_cursor_goto_next_sibling"
+    fn cursor_field(c: Cursor) -> u16 = "ts_tree_cursor_current_field_id"
+    fn cursor_node(c: Cursor) -> CNode = "ts_tree_cursor_current_node"
+    fn symbol_count(lang: u64) -> u32 = "ts_language_symbol_count"
+    fn symbol_type(lang: u64, sym: u16) -> u32 = "ts_language_symbol_type"
+    fn symbol_name(lang: u64, sym: u16) -> Option<std.ffi.CStr> = "ts_language_symbol_name"
+    fn field_id(lang: u64, @ptr name: [u8], len: u32) -> u16 = "ts_language_field_id_for_name"
+    fn lang_rust() -> u64 = "tree_sitter_rust"
+    fn lang_go() -> u64 = "tree_sitter_go"
+    fn lang_typescript() -> u64 = "tree_sitter_typescript"
+    fn lang_tsx() -> u64 = "tree_sitter_tsx"
+    fn lang_javascript() -> u64 = "tree_sitter_javascript"
+    fn lang_python() -> u64 = "tree_sitter_python"
+    fn lang_elixir() -> u64 = "tree_sitter_elixir"
+    fn lang_blood() -> u64 = "tree_sitter_blood"
+}
+
+/// Reads tree-sitter's memory (`c/mem.c`). Worker threads can't hold `std.Unsafe`, and a finished
+/// tree never changes, so these loads are C calls that link-time optimization turns back into loads.
+pub shareable extern service Mem {
+    fn u64_at(a: u64) -> u64 = "rg_u64_at"
+    fn u32_at(a: u64) -> u32 = "rg_u32_at"
+    fn u16_at(a: u64) -> u16 = "rg_u16_at"
+    fn u8_at(a: u64) -> u8 = "rg_u8_at"
+    /// Gives freed memory back to the system.
+    fn trim() = "rg_trim"
+}
+
+// `SubtreeHeapData` and `TSLanguage` field offsets.
+priv const PADDING: u64 = 4
+priv const SIZE: u64 = 16
+priv const CHILD_COUNT: u64 = 36
+priv const SYMBOL: u64 = 40
+priv const BITS: u64 = 44
+priv const VISIBLE_CHILDREN: u64 = 48
+priv const PRODUCTION: u64 = 66
+priv const LANG_MAX_ALIAS: u64 = 36
+priv const LANG_ALIASES: u64 = 128
+
+/// The alias table of a grammar.
+@derive(Copy)
+pub struct Aliases { priv table: u64, priv width: u64 }
+
+pub fn Aliases.none() -> Aliases { Aliases { table: 0, width: 0 } }
+
+pub fn Aliases.of(lang: u64) -> Aliases needs { Mem } {
+    Aliases { table: Mem.u64_at(lang + LANG_ALIASES), width: Mem.u16_at(lang + LANG_MAX_ALIAS).to_u64() }
+}
+
+/// A node: where its subtree is stored, that subtree, where it starts, and its alias (0 for none).
+@derive(Copy)
+pub struct Node { pub slot: u64, pub sub: u64, pub byte: u32, pub row: u32, pub alias: u32 }
+
+pub fn Node.from_c(c: CNode) -> Node needs { Mem } {
+    Node { slot: c.id, sub: Mem.u64_at(c.id), byte: c.byte, row: c.row, alias: c.alias }
+}
+
+@inline(always)
+pub fn Node.is_inline(n: Node) -> bool { (n.sub & 1) == 1 }
+
+/// The symbol that names this node.
+@inline(always)
+pub fn Node.symbol(n: Node) -> u64 needs { Mem } {
+    if n.alias != 0 { return n.alias.to_u64() }
+    if n.is_inline() { (n.sub >> 8) & 255 } else { Mem.u16_at(n.sub + SYMBOL).to_u64() }
+}
+
+/// Whether the node shows up in the tree, rather than only holding nodes that do.
+@inline(always)
+pub fn Node.visible(n: Node) -> bool needs { Mem } {
+    if n.alias != 0 { return true }
+    if n.is_inline() { (n.sub & 2) != 0 } else { (Mem.u8_at(n.sub + BITS) & 1) != 0 }
+}
+
+@inline(always)
+pub fn Node.named_bit(n: Node) -> bool needs { Mem } {
+    if n.is_inline() { (n.sub & 4) != 0 } else { (Mem.u8_at(n.sub + BITS) & 2) != 0 }
+}
+
+@inline(always)
+pub fn Node.has_visible_children(n: Node) -> bool needs { Mem } {
+    !n.is_inline() && Mem.u32_at(n.sub + CHILD_COUNT) > 0 && Mem.u32_at(n.sub + VISIBLE_CHILDREN) > 0
+}
+
+@inline(always)
+pub fn Node.end_byte(n: Node) -> u32 needs { Mem } {
+    n.byte + (if n.is_inline() { (n.sub >> 56).to_u32() } else { Mem.u32_at(n.sub + SIZE) })
+}
+
+@inline(always)
+pub fn Node.end_row(n: Node) -> u32 needs { Mem } {
+    n.row + (if n.is_inline() { 0 } else { Mem.u32_at(n.sub + SIZE + 4) })
+}
+
+pub fn Node.to_c(n: Node, tree: u64) -> CNode {
+    CNode { byte: n.byte, row: n.row, column: 0, alias: n.alias, id: n.slot, tree: tree }
+}
+
+/// Goes through a node's direct children, hidden ones included.
+@derive(Copy)
+pub struct Kids {
+    priv at: u64
+    priv end: u64
+    priv first: bool
+    priv byte: u32
+    priv row: u32
+    priv alias: u64
+}
+
+@inline(always)
+pub fn Node.kids(n: Node, al: Aliases) -> Kids needs { Mem } {
+    let k = Kids { at: 0, end: 0, first: true, byte: n.byte, row: n.row, alias: 0 }
+    if n.is_inline() { return k }
+    let count = Mem.u32_at(n.sub + CHILD_COUNT).to_u64()
+    if count == 0 { return k }
+    k.at = n.sub - count * 8
+    k.end = n.sub
+    let prod = Mem.u16_at(n.sub + PRODUCTION).to_u64()
+    if prod != 0 { k.alias = al.table + prod * al.width * 2 }
+    k
+}
+
+@inline(always)
+pub fn Kids.done(k: Kids) -> bool { k.at == k.end }
+
+/// The next child. Only call it while `done` is false.
+@inline(always) @overflow(wrap)
+pub fn Kids.next(mut k: Kids) -> Node needs { Mem } {
+    let s = Mem.u64_at(k.at)
+    let n = Node { slot: k.at, sub: s, byte: k.byte, row: k.row, alias: 0 }
+    k.at += 8
+    if (s & 1) == 1 {
+        if !k.first {
+            n.byte += ((s >> 48) & 255).to_u32()
+            n.row += ((s >> 40) & 15).to_u32()
+        }
+        k.byte = n.byte + (s >> 56).to_u32()
+        k.row = n.row
+        if k.alias != 0 && (s & 8) == 0 {
+            n.alias = Mem.u16_at(k.alias).to_u32()
+            k.alias += 2
+        }
+    } else {
+        if !k.first {
+            n.byte += Mem.u32_at(s + PADDING)
+            n.row += Mem.u32_at(s + PADDING + 4)
+        }
+        k.byte = n.byte + Mem.u32_at(s + SIZE)
+        k.row = n.row + Mem.u32_at(s + SIZE + 4)
+        if k.alias != 0 && (Mem.u8_at(s + BITS) & 4) == 0 {
+            n.alias = Mem.u16_at(k.alias).to_u32()
+            k.alias += 2
+        }
+    }
+    k.first = false
+    n
+}

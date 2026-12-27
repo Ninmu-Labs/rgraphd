@@ -1,0 +1,271 @@
+/// What differs in one Git worktree from the indexed commit. Agents that each work in their own
+/// worktree share the big snapshot and only add one of these.
+namespace rgraphd.overlay
+
+/// A symbol in a changed file, with its lines there.
+pub struct Symbol { pub id: str, pub file: u32, pub name: str, pub qual: str, pub sig: str, pub kind: u8, pub start: u32, pub end: u32, pub exported: bool, pub is_test: bool }
+/// A call or reference from a changed file: `from` is one of `symbols`, `to` a symbol of the snapshot.
+/// It is a guess when the snapshot has no such link and several symbols share the name.
+pub struct Added { pub from: u32, pub to: u32, pub kind: u32, pub line: u32, pub guess: bool }
+pub struct Changed { pub path: str, pub text: Vec<u8> }
+
+pub struct Overlay {
+    /// False for the empty overlay of requests that name no worktree.
+    pub on: bool = false
+    pub root: str = ""
+    pub repo: str = ""
+    pub commit: Vec<u8> = []
+    /// Files of the snapshot that don't count in this worktree.
+    pub gone: Vec<bool> = []
+    pub changed: Vec<Changed> = []
+    pub symbols: Vec<Symbol> = []
+    pub edges: Vec<Added> = []
+    /// The first symbols in changed files, for summaries.
+    pub summary: Vec<str> = []
+    /// What the worktree looked like, or 0 when a file had only just been written.
+    pub seen: u64 = 0
+}
+
+pub fn Overlay.hides(o: Overlay, file: u32) -> bool { o.on && o.gone[file.to_u64()] }
+
+priv fn hash(b: [u8]) -> git.Oid { git.Oid.hash_object(.Sha1, .Blob, b) }
+
+/// A file that isn't text by its name: not worth looking at.
+priv fn plain(path: str) -> bool { rgraphd.grammar.lang_of(path) == 0 && rgraphd.grammar.is_binary(path) }
+
+/// A file of the worktree that may differ from the snapshot. `oid` is its content by Git's index,
+/// or `.None` when the file changed since.
+struct Suspect { path: str, file: u32, oid: Option<git.Oid> }
+
+struct Scan { gone: Vec<bool>, suspects: Vec<Suspect>, seen: u64 }
+
+@overflow(wrap)
+priv fn mix(h: u64, x: u64) -> u64 {
+    let y = (h ^ x) * 0x9E3779B97F4A7C15
+    y ^ (y >> 32)
+}
+
+/// Compares every tracked source file with Git's index by size and time, without reading it, and
+/// the index with `s`. `.None` for the rare index formats that only the Git package reads.
+priv fn scan(s: rgraphd.snap.Snapshot, root: str, repo: git.Repo) -> Option<Scan> needs { std.sys.Fs, std.sys.Clock } {
+    let path = "${repo.git_dir}/index"
+    let written = (std.sys.Fs.stat(path) catch { _ => return .None }).modified.ns
+    let raw = std.sys.Fs.read(path) catch { _ => return .None }
+    let b: [u8] = raw
+    if b.len < 32 || !std.bytes.starts_with(b, b"DIRC") { return .None }
+    let version = std.bytes.load_u32_be(b, 4)
+    if version != 2 && version != 3 { return .None }
+    let n = s.files()
+    let out = Scan { gone: Vec.filled<bool>(n, true), suspects: [], seen: 1 }
+    let newest: i64 = 0
+    let at: u64 = 12
+    let f: u64 = 0
+    let full = std.bytes.Bytes.new()
+    for _ in 0..std.bytes.load_u32_be(b, 8) {
+        if at + 63 > b.len { return .None }
+        let flags = std.bytes.load_u16_be(b, at + 60)
+        let more: u16 = if flags & 0x4000 != 0 { std.bytes.load_u16_be(b, at + 62) } else { 0 }
+        let lo = at + (if flags & 0x4000 != 0 { 64 } else { 62 })
+        let hi = std.bytes.find_byte(b, lo, b.len, 0)
+        let e = at
+        at += (hi - at) / 8 * 8 + 8
+        let kind = std.bytes.load_u32_be(b, e + 24) >> 12
+        if kind == 4 {
+            // A directory outside a sparse checkout, as `HEAD` has it.
+            while f < n && std.slice.cmp(s.file_path(f.to_u32()), b[lo..hi]) is .Less { f += 1 }
+            while f < n && std.bytes.starts_with(s.file_path(f.to_u32()), b[lo..hi]) {
+                out.gone[f] = false
+                f += 1
+            }
+            out.seen = mix(out.seen, std.bytes.load_u64_le(b, e + 40))
+            continue
+        }
+        // Links and submodules have no text of their own.
+        if kind != 8 { continue }
+        let name = std.text.from_utf8_slice(b[lo..hi]) catch { _ => continue }
+        if rgraphd.index.ignored_path(name) { continue }
+        // Both lists are sorted by path.
+        while f < n && std.slice.cmp(s.file_path(f.to_u32()), b[lo..hi]) is .Less { f += 1 }
+        let file = if f < n && std.bytes.eq(s.file_path(f.to_u32()), b[lo..hi]) { f.to_u32() } else { rgraphd.snap.NONE }
+        if plain(name) {
+            if file != rgraphd.snap.NONE { out.gone[file.to_u64()] = false }
+            continue
+        }
+        let oid = rgraphd.cache.oid_at(b, e + 40)
+        let same = file != rgraphd.snap.NONE && rgraphd.cache.oid_at(s.oid(file), 0) == oid
+        // Git leaves these files alone: marked unchanged, or outside a sparse checkout.
+        let skip = flags & 0x8000 != 0 || more & 0x4000 != 0
+        let clean = skip
+        if !skip {
+            full.clear()
+            full.push_str(root)
+            full.push_byte('/')
+            full.push_bytes(b[lo..hi])
+            let st = std.sys.Fs.stat(std.text.from_utf8_slice(full) catch { _ => continue }) catch { _ => {
+                out.seen = mix(out.seen, 3)
+                continue
+            } }
+            let ns = st.modified.ns
+            newest = std.num.max(newest, ns)
+            out.seen = mix(mix(out.seen, std.num.max(ns, 0).to_u64()), st.len ^ (st.inode << 32))
+            let index_ns = std.bytes.load_u32_be(b, e + 8).to_i64() * 1000000000 + std.bytes.load_u32_be(b, e + 12).to_i64()
+            // A file as new as the index may have changed right after Git looked at it.
+            clean = st.len == std.bytes.load_u32_be(b, e + 36).to_u64() && ns == index_ns && ns < written
+        }
+        out.seen = mix(out.seen, std.bytes.load_u64_le(b, e + 40))
+        if clean && same { out.gone[file.to_u64()] = false } else {
+            out.suspects.push(Suspect { path: name.clone(), file: file, oid: if clean { .Some(oid) } else { .None } })
+        }
+    }
+    // Extensions in small letters change what the entries mean, such as a split index. `sdir` is for
+    // the directories above.
+    while at + 8 < b.len - 20 {
+        if b[at] >= 'a' && !std.bytes.starts_with(b[at..b.len], b"sdir") { return .None }
+        at += 8 + std.bytes.load_u32_be(b, at + 4).to_u64()
+    }
+    // Another write within the clock's resolution would not show.
+    if std.sys.Clock.wall().ns - newest < 20000000 { out.seen = 0 }
+    .Some(out)
+}
+
+/// Whether the worktree still is as it was when `o` was built, for the same snapshot.
+pub fn same(s: rgraphd.snap.Snapshot, o: Overlay) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let repo = git.open(o.root) catch { _ => return false }
+    if scan(s, o.root, repo) is .Some(c) { c.seen != 0 && c.seen == o.seen } else { false }
+}
+
+/// What differs in the worktree at `root` from `s`.
+pub fn build(s: rgraphd.snap.Snapshot, root: str) -> Overlay
+    needs { std.sys.Fs, std.sys.Clock, rgraphd.ts.C, rgraphd.ts.Mem } fails { git.Error, std.sys.IoError } {
+    let repo = git.open(root)?
+    let gone: Vec<bool> = []
+    let texts: Map<str, Vec<u8>> = Map.new()
+    let now: u64 = 0
+    if scan(s, root, repo) is .Some(c) {
+        now = c.seen
+        gone = c.gone.clone()
+        for x in c.suspects {
+            let text = rgraphd.files.read("$root/${x.path}", false) catch { _ => continue }
+            let id = if x.oid is .Some(i) { i } else { hash(text) }
+            if x.file != rgraphd.snap.NONE && rgraphd.cache.oid_at(s.oid(x.file), 0) == id {
+                gone[x.file.to_u64()] = false
+            } else {
+                texts.insert(x.path.clone(), move text)
+            }
+        }
+    } else {
+        compare(s, root, repo, mut gone, mut texts)?
+    }
+    assemble(s, root, gone, texts, now)
+}
+
+/// The same through the Git package: slower, but it reads every index format.
+priv fn compare(s: rgraphd.snap.Snapshot, root: str, repo: git.Repo, mut gone: Vec<bool>, mut texts: Map<str, Vec<u8>>)
+    needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let l = rgraphd.index.list(repo)?
+    let store = git.object.Store.open(repo)?
+    gone = Vec.filled<bool>(s.files(), true)
+    for e in l.entries {
+        let f = s.find_file(e.path)
+        let id = git.Oid.from_sha1(e.oid)
+        if f != rgraphd.snap.NONE && rgraphd.cache.oid_at(s.oid(f), 0) == id {
+            gone[f.to_u64()] = false
+        } else {
+            texts.insert(e.path.clone(), store.read_blob(id) catch { _ => [] })
+        }
+    }
+    let options = git.status.Options { include_untracked: false }
+    for e in git.status.status(repo, options)? {
+        if plain(e.path) || rgraphd.index.ignored_path(e.path) { continue }
+        let f = s.find_file(e.path)
+        if f != rgraphd.snap.NONE { gone[f.to_u64()] = true }
+        texts.remove(e.path)
+        let now = rgraphd.files.read("$root/${e.path}", false) catch { _ => continue }
+        if f != rgraphd.snap.NONE && rgraphd.cache.oid_at(s.oid(f), 0) == hash(now) {
+            gone[f.to_u64()] = false
+        } else {
+            texts.insert(e.path.clone(), move now)
+        }
+    }
+}
+
+priv fn assemble(s: rgraphd.snap.Snapshot, root: str, move gone: Vec<bool>, move texts: Map<str, Vec<u8>>, seen: u64) -> Overlay
+    needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    let o = Overlay { on: true, root: root.clone(), repo: s.repo.clone(), commit: s.commit().to_vec(), gone: gone, seen: seen }
+    for (path, text) in move texts.entries() { o.changed.push(Changed { path: path, text: text }) }
+    o.changed.sort_by() { a, b => std.text.cmp(a.path, b.path) }
+
+    let w = rgraphd.parse.Walker.new()
+    for i in 0..o.changed.len() {
+        let path = o.changed[i].path.clone()
+        let lang = rgraphd.grammar.lang_of(path)
+        if !rgraphd.index.searchable(lang, o.changed[i].text) { o.changed[i].text = [] }
+        if lang == 0 { continue }
+        let f = w.extract(lang, o.changed[i].text)
+        let base = o.symbols.len().to_u32()
+        for y in f.syms {
+            let qual = qualified(f, y)
+            if o.summary.len() < 32 { o.summary.push("$path::$qual (${rgraphd.snap.kind_name(y.kind)})") }
+            o.symbols.push(Symbol {
+                id: "$path::$qual", file: i.to_u32(), name: std.text.from_utf8_lossy(f.str(y.name)), qual: qual, sig: std.text.from_utf8_lossy(f.str(y.sig)),
+                kind: y.kind, start: y.start, end: y.end, exported: y.flags & rgraphd.facts.EXPORTED != 0,
+                is_test: y.flags & rgraphd.facts.IS_TEST != 0 || rgraphd.task.is_test_path(path),
+            })
+        }
+        // The last symbol looked up, as references of one symbol come together.
+        let last = rgraphd.facts.NONE
+        let before = rgraphd.snap.NONE
+        for r in f.refs {
+            if r.from == rgraphd.facts.NONE { continue }
+            let target = std.bytes.Bytes.new()
+            for c in f.str(r.target) { target.push_byte(rgraphd.words.lower(c)) }
+            let found = s.named(target.view_of())
+            if found.len() == 0 { continue }
+            if r.from != last {
+                last = r.from
+                before = exact(s, o.symbols[(base + r.from).to_u64()].id)
+            }
+            // What the symbol used under this name before the change.
+            let to = rgraphd.snap.NONE
+            if before != rgraphd.snap.NONE {
+                let (lo, hi) = s.edge_range(before, false)
+                for k in lo..hi {
+                    let e = s.edge(k, false)
+                    if e.kind == r.kind && !e.guess && found.contains(e.target) { to = e.target }
+                }
+            }
+            let guess = to == rgraphd.snap.NONE
+            o.edges.push(Added { from: base + r.from, to: if guess { found[0] } else { to }, kind: r.kind, line: r.line, guess: guess })
+        }
+    }
+    w.close()
+    o
+}
+
+/// The symbol with exactly this `path::Name`.
+pub fn exact(s: rgraphd.snap.Snapshot, id: [u8]) -> u32 {
+    let sep = rgraphd.text.find(id, rgraphd.text.R { lo: 0, hi: id.len }, b"::")
+    if sep == id.len { return rgraphd.snap.NONE }
+    let f = s.find_file(id[0..sep])
+    if f == rgraphd.snap.NONE { return f }
+    let file = s.file(f)
+    for k in file.lo..file.hi { if std.bytes.eq(s.str(s.node(k).qual), id[sep + 2..id.len]) { return k } }
+    rgraphd.snap.NONE
+}
+
+/// Where a changed file has the symbol `id` of the snapshot now, if it still does.
+pub fn Overlay.now(o: Overlay, s: rgraphd.snap.Snapshot, id: u32) -> Option<u64> {
+    let n = s.node(id)
+    let path = s.file_path(n.file)
+    for i in 0..o.symbols.len() {
+        let y: view Symbol = o.symbols[i]
+        if std.bytes.eq(y.qual, s.str(n.qual)) && std.bytes.eq(o.changed[y.file.to_u64()].path, path) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn qualified(f: rgraphd.facts.Facts, y: rgraphd.facts.Sym) -> str {
+    let name = std.text.from_utf8_lossy(f.str(y.name))
+    if y.parent.missing() || y.parent.hi == y.parent.lo { return name }
+    "${std.text.from_utf8_lossy(f.str(y.parent))}::$name"
+}

@@ -1,0 +1,563 @@
+/// The full-text index: which words are in which file contents, ranked with BM25.
+///
+/// Each indexing run writes one segment file and never changes it again. A segment holds the
+/// contents themselves too, so that searches can show the exact lines. They come first in the
+/// file, written while the files are read, so that they never pile up in memory.
+namespace rgraphd.words
+
+@inline(always) pub fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// `b` in ASCII lower case, eight bytes at a time.
+@overflow(wrap)
+pub fn lower_all(b: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let i: u64 = 0
+    while i + 8 <= b.len {
+        let x = std.bytes.load_u64_le(b, i)
+        let low = x & 0x7F7F7F7F7F7F7F7F
+        // The top bit of each byte: at least 'A', and not past 'Z', and ASCII.
+        let up = (low + 0x3F3F3F3F3F3F3F3F) & ~(low + 0x2525252525252525) & ~x & 0x8080808080808080
+        out.push_u64_le(x + (up >> 2))
+        i += 8
+    }
+    while i < b.len {
+        out.push_byte(lower(b[i]))
+        i += 1
+    }
+    out
+}
+
+/// A letter or digit.
+@inline(always)
+priv fn is_word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') }
+
+/// Longer words are left out, as in the Rust build's tokenizer.
+priv const MAX_WORD: u64 = 40
+
+/// Reads the words of `s`: call `next` until it returns false.
+struct Words { at: u64, hash: u64, len: u64 }
+
+@overflow(wrap)
+@inline(always)
+priv fn mix(h: u64, c: u8) -> u64 { (h ^ c.to_u64()) * 0x100000001b3 }
+
+@overflow(wrap)
+@inline(always)
+priv fn finish(h: u64) -> u64 { 
+    let x = (h ^ (h >> 32)) * 0x9E3779B97F4A7C15
+    x ^ (x >> 29)
+}
+
+@inline
+fn Words.next(mut w: Words, s: [u8]) -> bool {
+    let i = w.at
+    while true {
+        while i < s.len && s[i] < 0x80 && !is_word(s[i]) { i += 1 }
+        if i >= s.len {
+            w.at = i
+            return false
+        }
+        let start = i
+        let h = rgraphd.graph.FNV_START
+        while i < s.len {
+            let c = s[i]
+            if is_word(c) {
+                h = mix(h, lower(c))
+                i += 1
+            } else if c < 0x80 {
+                break
+            } else if !wide(s, mut i, mut h) {
+                break
+            }
+        }
+        if i == start {
+            // A character that isn't a letter: step over it.
+            i += rgraphd.text.char_len(s[i])
+            continue
+        }
+        if i - start >= MAX_WORD { continue }
+        w.at = i
+        w.hash = finish(h)
+        w.len = i - start
+        return true
+    }
+    false
+}
+
+/// Adds a letter or digit outside ASCII to the word; false at any other character.
+@cold
+priv fn wide(s: [u8], mut i: u64, mut h: u64) -> bool {
+    let d = std.bytes.decode_utf8_at(s, i) catch { _ => return false }
+    if !std.text.is_alphabetic(d.c) { return false }
+    let v: u32 = std.text.lower_char(d.c)
+    h = mix(mix(mix(h, (v & 0xFF).to_u8()), ((v >> 8) & 0xFF).to_u8()), ((v >> 16) & 0xFF).to_u8())
+    i += d.len
+    true
+}
+
+/// Words with their contents, collected by one worker.
+pub struct Collector {
+    /// Hash of each different word, and an open-addressed table of their numbers.
+    hashes: Vec<u64>
+    slots: Vec<u32>
+    /// Occurrences of each word in the current document.
+    counts: Vec<u32>
+    touched: Vec<u32>
+    /// Word number and count, document after document.
+    posts: Vec<(u32, u32)>
+    pub docs: Vec<Doc>
+    /// Where every 16th line starts, document after document, so that a line is found at once.
+    marks: Vec<u32>
+    /// Texts that aren't in the file yet, and the first document among them.
+    text: std.bytes.Bytes
+    waiting: u64
+}
+
+priv const STRIDE: u64 = 16
+
+@derive(Copy)
+pub struct Doc { pub job: u32, pub words: u32, pub lo: u64, pub hi: u64, pub marks: u64, pub at: u64, pub len: u32 }
+
+pub fn Collector.new() -> Collector {
+    Collector { hashes: [], slots: Vec.filled<u32>(65536, 0), counts: [], touched: [], posts: [], docs: [], marks: [], text: std.bytes.Bytes.new(), waiting: 0 }
+}
+
+/// Puts the waiting texts in the segment to be `path`. All workers share `end`, the end of the texts.
+pub fn Collector.flush(mut c: Collector, path: str, end: std.sync.Atomic<u64>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if c.text.len() == 0 { return }
+    let base = end.fetch_add(c.text.len(), .Relaxed)
+    let fd = std.sys.Fs.open(part_of(path), .ReadWriteCreate)?
+    let r = try { let _ = std.sys.Fs.write_at(fd, HEAD + base, c.text)? }
+    std.sys.Fs.close(move fd) catch { _ => () }
+    r?
+    for i in c.waiting..c.docs.len() { c.docs[i].at += base }
+    c.waiting = c.docs.len()
+    c.text.clear()
+}
+
+/// Whether enough texts wait to be worth writing.
+pub fn Collector.is_full(c: Collector) -> bool { c.text.len() >= CHUNK }
+
+pub fn Collector.add(mut c: Collector, job: u32, s: [u8]) {
+    let w = Words { at: 0, hash: 0, len: 0 }
+    let lo = c.posts.len()
+    let words: u32 = 0
+    while w.next(s) {
+        let id = c.number(w.hash)
+        if c.counts[id] == 0 { c.touched.push(id.to_u32()) }
+        c.counts[id] += 1
+        words += 1
+    }
+    for id in c.touched {
+        c.posts.push((id, c.counts[id.to_u64()]))
+        c.counts[id.to_u64()] = 0
+    }
+    c.touched.clear()
+    let marks = c.marks.len()
+    let at: u64 = 0
+    let line: u64 = 0
+    while at < s.len {
+        if line % STRIDE == 0 { c.marks.push(at.to_u32()) }
+        at = std.bytes.find_byte(s, at, s.len, '\n') + 1
+        line += 1
+    }
+    c.docs.push(Doc { job: job, words: words, lo: lo, hi: c.posts.len(), marks: marks, at: c.text.len(), len: s.len.to_u32() })
+    c.text.push_bytes(s)
+}
+
+@inline
+priv fn Collector.number(mut c: Collector, h: u64) -> u64 {
+    let mask = c.slots.len() - 1
+    let at = h & mask
+    while c.slots[at] != 0 {
+        let id = (c.slots[at] - 1).to_u64()
+        if c.hashes[id] == h { return id }
+        at = (at + 1) & mask
+    }
+    c.hashes.push(h)
+    c.counts.push(0)
+    c.slots[at] = c.hashes.len().to_u32()
+    if c.hashes.len() * 2 > mask { c.grow() }
+    c.hashes.len() - 1
+}
+
+@cold
+priv fn Collector.grow(mut c: Collector) {
+    let mask = c.slots.len() * 2 - 1
+    c.slots = Vec.filled<u32>(mask + 1, 0)
+    for i in 0..c.hashes.len() {
+        let at = c.hashes[i] & mask
+        while c.slots[at] != 0 { at = (at + 1) & mask }
+        c.slots[at] = (i + 1).to_u32()
+    }
+}
+
+/// One document to write: its content's id, and which one it is of which worker.
+pub struct Source { pub oid: [u8; 20], pub worker: u32, pub doc: u32 }
+
+priv const HEAD: u64 = 64
+priv const DOC: u64 = 40
+priv const TERM: u64 = 16
+
+priv fn varint(mut out: std.bytes.Bytes, v: u32) {
+    let x = v
+    while x >= 0x80 {
+        out.push_byte(((x & 0x7F) | 0x80).to_u8())
+        x = x >> 7
+    }
+    out.push_byte(x.to_u8())
+}
+
+/// Lays out all of a segment but the `body` bytes of texts between the header and the rest:
+/// documents, words sorted by hash, postings, line marks.
+pub fn layout(parts: [Collector], sources: [Source], body: u64) -> std.bytes.Bytes {
+    // Number the words of all workers by hash.
+    let all: Vec<u64> = []
+    for p in parts { all.append_cloned(p.hashes) }
+    std.slice.sort_u64(mut all)
+    let n: u64 = 0
+    for i in 0..all.len() {
+        if i == 0 || all[i] != all[n - 1] {
+            all[n] = all[i]
+            n += 1
+        }
+    }
+    all.truncate(n)
+    let maps: Vec<Vec<u32>> = []
+    for p in parts {
+        let order: Vec<(u64, u32)> = Vec.with_capacity<(u64, u32)>(p.hashes.len())
+        for i in 0..p.hashes.len() { order.push((p.hashes[i], i.to_u32())) }
+        std.slice.sort_unstable(mut order)
+        let map: Vec<u32> = Vec.filled<u32>(p.hashes.len(), 0)
+        let g: u64 = 0
+        for (h, i) in order {
+            while all[g] != h { g += 1 }
+            map[i.to_u64()] = g.to_u32()
+        }
+        maps.push(move map)
+    }
+    // Count, then place each posting under its word; documents come in order, so lists are sorted.
+    let starts: Vec<u32> = Vec.filled<u32>(n + 1, 0)
+    for k in 0..parts.len() {
+        for (t, _c) in parts[k].posts { starts[maps[k][t.to_u64()].to_u64() + 1] += 1 }
+    }
+    for i in 0..n { starts[i + 1] += starts[i] }
+    let next = starts.clone()
+    let lists: Vec<(u32, u32)> = Vec.filled<(u32, u32)>(starts[n].to_u64(), (0, 0))
+    let docs = std.bytes.Bytes.with_capacity(sources.len() * DOC)
+    let marks = std.bytes.Bytes.new()
+    let words: u64 = 0
+    for i in 0..sources.len() {
+        let s = sources[i]
+        let k = s.worker.to_u64()
+        let d = parts[k].docs[s.doc.to_u64()]
+        for j in d.lo..d.hi {
+            let (t, c) = parts[k].posts[j]
+            let g = maps[k][t.to_u64()].to_u64()
+            lists[next[g].to_u64()] = (i.to_u32(), c)
+            next[g] += 1
+        }
+        docs.push_u64_le(d.at)
+        docs.push_u32_le(d.len)
+        docs.push_u32_le(d.words)
+        docs.push_bytes(s.oid)
+        docs.push_u32_le((marks.len() / 4).to_u32())
+        let next_doc = s.doc.to_u64() + 1
+        let end = if next_doc < parts[k].docs.len() { parts[k].docs[next_doc].marks } else { parts[k].marks.len() }
+        for j in d.marks..end { marks.push_u32_le(parts[k].marks[j]) }
+        words += d.words.to_u64()
+    }
+    let terms = std.bytes.Bytes.with_capacity(n * TERM)
+    let posts = std.bytes.Bytes.with_capacity(lists.len() * 3)
+    for g in 0..n {
+        terms.push_u64_le(all[g])
+        terms.push_u32_le(posts.len().to_u32())
+        terms.push_u32_le(starts[g + 1] - starts[g])
+        let last: u32 = 0
+        for j in starts[g].to_u64()..starts[g + 1].to_u64() {
+            let (d, c) = lists[j]
+            varint(mut posts, d - last)
+            varint(mut posts, c)
+            last = d
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(HEAD + docs.len() + terms.len() + posts.len() + marks.len())
+    out.push_str("RGTEXT04")
+    out.push_u64_le(sources.len())
+    out.push_u64_le(n)
+    out.push_u64_le(posts.len())
+    out.push_u64_le(body)
+    out.push_u64_le(words)
+    out.push_u64_le(marks.len())
+    out.push_u64_le(0)
+    out.push_bytes(docs)
+    out.push_bytes(terms)
+    out.push_bytes(posts)
+    out.push_bytes(marks)
+    let sum = checksum(out)
+    for i in 0..8 { out.set(56 + i, ((sum >> (i * 8)) & 0xFF).to_u8()) }
+    out
+}
+
+/// Of the header without the checksum itself, and the tables. Damaged texts can only be wrong, but
+/// damaged tables could point anywhere.
+priv fn checksum(tables: [u8]) -> u64 { std.hash.xxh64(tables[HEAD..tables.len], std.hash.xxh64(tables[0..56], 0)) }
+
+/// Writes the tables after the texts, which are there already. The segment appears under its name
+/// only once it is whole and on disk.
+pub fn save(path: str, tables: [u8], body: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let part = part_of(path)
+    let fd = std.sys.Fs.open(part, .ReadWriteCreate)?
+    let r = try {
+        let _ = std.sys.Fs.write_at(fd, HEAD + body, tables[HEAD..tables.len])?
+        std.sys.Fs.truncate(fd, body + tables.len)?
+        let _ = std.sys.Fs.write_at(fd, 0, tables[0..HEAD])?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.close(move fd) catch { _ => () }
+    r?
+    std.sys.Fs.rename(part, path)?
+    let slash = rgraphd.text.rfind_byte(path, rgraphd.text.R { lo: 0, hi: path.len() }, '/')
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path[0..slash].clone()))?
+}
+
+pub fn part_of(path: str) -> str { "$path.part" }
+
+priv const CHUNK: u64 = 1048576
+
+/// An open segment.
+pub linear struct Segment {
+    pub path: str
+    priv map: std.ReadMap
+    /// Where the documents start, after the texts.
+    priv base: u64
+    pub docs: u64
+    priv terms: u64
+    priv posts: u64
+    priv marks: u64
+    pub words: u64
+}
+
+/// Opens a segment; `.None` when the file is damaged.
+pub fn open(path: str) -> Option<Segment> needs { std.sys.Fs } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { _ => return .None }
+    let b = map.view_of()
+    let ok = false
+    let docs: u64 = 0
+    let terms: u64 = 0
+    let posts: u64 = 0
+    let words: u64 = 0
+    let marks: u64 = 0
+    let base: u64 = 0
+    if b.len >= HEAD && std.bytes.starts_with(b, b"RGTEXT04") {
+        docs = std.bytes.load_u64_le(b, 8)
+        terms = std.bytes.load_u64_le(b, 16)
+        posts = std.bytes.load_u64_le(b, 24)
+        words = std.bytes.load_u64_le(b, 40)
+        marks = std.bytes.load_u64_le(b, 48)
+        let body = std.bytes.load_u64_le(b, 32)
+        base = HEAD + body
+        ok = docs < b.len && terms < b.len && posts < b.len && body < b.len && marks < b.len
+            && HEAD + docs * DOC + terms * TERM + posts + marks + body == b.len
+    }
+    if !ok {
+        std.ReadMap.close(move map) catch { _ => () }
+        return .None
+    }
+    .Some(Segment { path: path.clone(), map: move map, base: base, docs: docs, terms: terms, posts: posts, marks: marks, words: words })
+}
+
+/// Whether the tables are as they were written.
+pub fn Segment.is_sound(s: Segment) -> bool {
+    let b = s.map.view_of()
+    std.hash.xxh64(b[s.base..b.len], std.hash.xxh64(b[0..56], 0)) == std.bytes.load_u64_le(b, 56)
+}
+
+pub fn Segment.close(move s: Segment) {
+    let Segment { map, .. } = move s
+    std.ReadMap.close(move map) catch { _ => () }
+}
+
+pub fn Segment.disk_bytes(s: Segment) -> u64 { s.map.len() }
+
+pub fn Segment.oid(s: Segment, doc: u64) -> [u8] {
+    let p = s.base + doc * DOC + 16
+    s.map.view_of()[p..p + 20]
+}
+
+pub fn Segment.doc_words(s: Segment, doc: u64) -> u32 { std.bytes.load_u32_le(s.map.view_of(), s.base + doc * DOC + 12) }
+
+pub fn Segment.text(s: Segment, doc: u64) -> [u8] {
+    let b = s.map.view_of()
+    let p = s.base + doc * DOC
+    let lo = HEAD + std.bytes.load_u64_le(b, p)
+    b[lo..lo + std.bytes.load_u32_le(b, p + 8).to_u64()]
+}
+
+/// Line `line` of a document, counted from 1, without its end; empty past the last one.
+pub fn Segment.line(s: Segment, doc: u64, line: u32) -> [u8] {
+    let t = s.text(doc)
+    if line == 0 { return t[0..0] }
+    let b = s.map.view_of()
+    let base = s.base + s.docs * DOC + s.terms * TERM + s.posts
+    let i = std.bytes.load_u32_le(b, s.base + doc * DOC + 36).to_u64() + (line - 1).to_u64() / STRIDE
+    if i * 4 >= s.marks { return t[0..0] }
+    let at = std.bytes.load_u32_le(b, base + i * 4).to_u64()
+    for _ in 0..(line - 1).to_u64() % STRIDE { at = std.bytes.find_byte(t, std.num.min(at, t.len), t.len, '\n') + 1 }
+    if at >= t.len { return t[0..0] }
+    let end = std.bytes.find_byte(t, at, t.len, '\n')
+    t[at..if end > at && t[end - 1] == '\r' { end - 1 } else { end }]
+}
+
+/// The documents that have a word, with how often.
+pub fn Segment.postings(s: Segment, hash: u64) -> Vec<(u32, u32)> {
+    let b = s.map.view_of()
+    let base = s.base + s.docs * DOC
+    let lo: u64 = 0
+    let hi = s.terms
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if std.bytes.load_u64_le(b, base + mid * TERM) < hash { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == s.terms || std.bytes.load_u64_le(b, base + lo * TERM) != hash { return [] }
+    let at = base + s.terms * TERM + std.bytes.load_u32_le(b, base + lo * TERM + 8).to_u64()
+    let count = std.bytes.load_u32_le(b, base + lo * TERM + 12).to_u64()
+    let out: Vec<(u32, u32)> = Vec.with_capacity<(u32, u32)>(count)
+    let doc: u32 = 0
+    for _ in 0..count {
+        doc += read_varint(b, mut at)
+        out.push((doc, read_varint(b, mut at)))
+    }
+    out
+}
+
+@inline
+priv fn read_varint(b: [u8], mut at: u64) -> u32 {
+    let v: u32 = 0
+    let shift: u32 = 0
+    while true {
+        let c = b[at]
+        at += 1
+        v = v | ((c & 0x7F).to_u32() << shift)
+        if c < 0x80 { break }
+        shift += 7
+    }
+    v
+}
+
+/// The hashes of the words in `s`, in order.
+pub fn hashes(s: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let w = Words { at: 0, hash: 0, len: 0 }
+    while w.next(s) { out.push(w.hash) }
+    out
+}
+
+/// How often the words of `phrase` follow each other in `s`.
+priv fn phrase_count(s: [u8], phrase: [u64]) -> u32 {
+    let all = hashes(s)
+    let n: u32 = 0
+    let i: u64 = 0
+    while i + phrase.len <= all.len() {
+        let same = true
+        for k in 0..phrase.len { if all[i + k] != phrase[k] { same = false } }
+        if same { n += 1 }
+        i += 1
+    }
+    n
+}
+
+/// Scores the documents of all segments for `query`, best first, at most `limit`. A query word
+/// such as `foo_bar` has two index words, which must follow each other. `keep[s][d]` tells which
+/// documents count.
+pub fn rank(segs: [Segment], keep: [Vec<bool>], query: [u8], limit: u64) -> Vec<(f32, u32, u32)> {
+    let docs: u64 = 0
+    let words: u64 = 0
+    let scores: Vec<Vec<f32>> = []
+    for s in segs {
+        docs += s.docs
+        words += s.words
+        scores.push(Vec.filled<f32>(s.docs, 0.0))
+    }
+    let out: Vec<(f32, u32, u32)> = []
+    if docs == 0 { return out }
+    let average = words.to_f32() / docs.to_f32()
+    let i: u64 = 0
+    while i < query.len {
+        let start = i
+        while i < query.len && (query[i] == '_' || is_word(query[i]) || query[i] >= 0x80) { i += 1 }
+        if i - start >= 2 { score_word(segs, hashes(query[start..i]), docs.to_f32(), average, mut scores) }
+        i += 1
+    }
+    for s in 0..segs.len {
+        for d in 0..segs[s].docs {
+            if scores[s][d] > 0.0 && keep[s][d] { out.push((scores[s][d], s.to_u32(), d.to_u32())) }
+        }
+    }
+    std.slice.sort_by(mut out) { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
+    if out.len() > limit { out.truncate(limit) }
+    out
+}
+
+priv fn score_word(segs: [Segment], phrase: Vec<u64>, docs: f32, average: f32, mut scores: Vec<Vec<f32>>) {
+    if phrase.len() == 0 { return }
+    let idf: f32 = 0.0
+    for h in phrase {
+        let n: f32 = 0.0
+        for s in segs { n += s.postings(h).len().to_f32() }
+        idf += (1.0 + (docs - n + 0.5) / (n + 0.5)).ln()
+    }
+    for s in 0..segs.len {
+        let hits = segs[s].postings(phrase[0])
+        for k in 1..phrase.len() {
+            // Keep the documents that have every word.
+            let other = segs[s].postings(phrase[k])
+            let both: Vec<(u32, u32)> = []
+            let j: u64 = 0
+            for h in hits {
+                while j < other.len() && other[j].0 < h.0 { j += 1 }
+                if j < other.len() && other[j].0 == h.0 { both.push(h) }
+            }
+            hits = both
+        }
+        for (d, c) in hits {
+            let n = if phrase.len() == 1 { c } else { phrase_count(segs[s].text(d.to_u64()), phrase) }
+            if n == 0 { continue }
+            let f = n.to_f32()
+            let norm: f32 = 1.2 * (0.25 + 0.75 * segs[s].doc_words(d.to_u64()).to_f32() / average)
+            scores[s][d.to_u64()] += idf * f * 2.2 / (f + norm)
+        }
+    }
+}
+
+/// Writes one segment to `path` with the documents of `old` whose content is in `live`. False when
+/// a segment can't be read, so that nothing gets lost.
+pub fn merge(old: Vec<str>, live: Set<git.Oid>, path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let c = Collector.new()
+    let sources: Vec<Source> = []
+    let end = std.sync.Atomic.new(0u64)
+    std.sys.Fs.remove(part_of(path)) catch { _ => () }
+    for p in old {
+        let .Some(s) = open(p) else { return false }
+        for d in 0..s.docs {
+            let id = rgraphd.cache.oid_at(s.oid(d), 0)
+            if !live.contains(id) { continue }
+            let oid: [u8; 20] = [0; 20]
+            for i in 0..20 { oid[i] = id.byte(i) }
+            c.add(0, s.text(d))
+            sources.push(Source { oid: oid, worker: 0, doc: sources.len().to_u32() })
+            if c.is_full() {
+                c.flush(path, end) catch { e => {
+                    s.close()
+                    fail e
+                } }
+            }
+        }
+        s.close()
+    }
+    c.flush(path, end)?
+    if sources.len() == 0 { return true }
+    let body = end.load(.Relaxed)
+    save(path, layout([c], sources, body), body)?
+    true
+}

@@ -1,0 +1,215 @@
+/// What has to hold for every input, tried on thousands of random ones. A failure is made smaller
+/// and printed with a token that repeats it.
+namespace rgraphd.property_tests
+
+/// Bytes that hit the special cases more often than chance would.
+priv fn bytes(mut t: std.Tape, most: u64) -> std.bytes.Bytes {
+    let odd = b"\"\\\n\r\t\0 _-.:/aZz09\x7F\x80\xBF\xC3\xE2\xF0\xFF"
+    let b = std.bytes.Bytes.new()
+    for _ in 0..t.pick(most + 1) { b.push_byte(if t.pick(3) == 0 { t.pick(256).to_u8() } else { odd[t.pick(odd.len)] }) }
+    b
+}
+
+priv fn number(mut t: std.Tape) -> u32 { if t.pick(4) == 0 { t.draw<u32>() } else { t.pick(300).to_u32() } }
+
+priv fn span(mut t: std.Tape, len: u64) -> rgraphd.facts.Span {
+    if t.pick(5) == 0 { return rgraphd.facts.NO_SPAN }
+    let lo = t.pick(len + 1)
+    rgraphd.facts.Span { lo: lo.to_u32(), hi: (lo + t.pick(len - lo + 1)).to_u32() }
+}
+
+priv fn facts(mut t: std.Tape) -> rgraphd.facts.Facts {
+    let f = rgraphd.facts.Facts { lines: number(mut t), txt: bytes(mut t, 40) }
+    let n = f.txt.len()
+    for _ in 0..t.pick(6) {
+        let start = number(mut t) >> 1
+        f.syms.push(rgraphd.facts.Sym {
+            name: span(mut t, n), parent: span(mut t, n), sig: span(mut t, n), doc: span(mut t, n), ty: span(mut t, n),
+            start: start, end: start + t.pick(1000).to_u32(), kind: t.pick(256).to_u8(), flags: t.pick(256).to_u8(),
+        })
+    }
+    for _ in 0..t.pick(4) { f.names.push(span(mut t, n)) }
+    for _ in 0..t.pick(4) {
+        let lo = t.pick(100).to_u32()
+        f.imports.push(rgraphd.facts.Import { path: span(mut t, n), names_lo: lo, names_hi: lo + t.pick(9).to_u32(), reexport: t.pick(2) == 1, line: number(mut t) >> 1 })
+    }
+    for _ in 0..t.pick(6) {
+        let from = if t.pick(3) == 0 { rgraphd.facts.NONE } else { t.pick(1000).to_u32() }
+        f.refs.push(rgraphd.facts.Ref { from: from, target: span(mut t, n), qual: span(mut t, n), kind: t.pick(6).to_u32(), line: number(mut t) >> 1 })
+    }
+    for _ in 0..t.pick(3) { f.aliases.push(rgraphd.facts.Pair { key: span(mut t, n), value: span(mut t, n) }) }
+    for _ in 0..t.pick(3) { f.fields.push(rgraphd.facts.Pair { key: span(mut t, n), value: span(mut t, n) }) }
+    f
+}
+
+priv fn oid(n: u64) -> git.Oid { git.Oid.hash_object(.Sha1, .Blob, std.bytes.of_str("$n")) }
+
+test "property: facts come back from the cache as they went in" {
+    provide { std.sys.MemFs } {
+        verify.property(seed: 1, trials: 400) { mut t =>
+            std.sys.Fs.remove("/facts.log") catch { _ => () }
+            let c = rgraphd.cache.open("")
+            let all = std.bytes.Bytes.new()
+            let keys: Vec<(git.Oid, u8)> = []
+            for i in 0..1 + t.pick(3) {
+                keys.push((oid(i), 1u8))
+                rgraphd.cache.encode(keys[i], facts(mut t), mut all)
+            }
+            c.append(all) catch { _ => return false }
+            // Read by a new process, and written again: the same bytes.
+            let again = std.bytes.Bytes.new()
+            let c = rgraphd.cache.open("")
+            let got = c.read(keys)
+            for i in 0..keys.len() { if got[i] is .Some(f) { rgraphd.cache.encode(keys[i], f, mut again) } }
+            std.bytes.eq(all, again)
+        }
+    }
+}
+
+test "property: a damaged cache loses entries but never invents or mixes them" {
+    provide { std.sys.MemFs } {
+        verify.property(seed: 2, trials: 600) { mut t =>
+            let all = std.bytes.Bytes.new()
+            let whole: Vec<std.bytes.Bytes> = []
+            let keys: Vec<(git.Oid, u8)> = []
+            for i in 0..3u64 {
+                keys.push((oid(i), 1u8))
+                let one = std.bytes.Bytes.new()
+                rgraphd.cache.encode(keys[i], facts(mut t), mut one)
+                all.push_bytes(one)
+                whole.push(one)
+            }
+            for _ in 0..1 + t.pick(4) { all.set(t.pick(all.len()), t.pick(256).to_u8()) }
+            let cut = if t.pick(2) == 0 { all.len() } else { t.pick(all.len()) }
+            std.sys.Fs.write("/facts.log", all.view_of()[0..cut].to_vec()) catch { _ => return false }
+            let got = rgraphd.cache.open("").read(keys)
+            for i in 0..3u64 {
+                if got[i] is .Some(f) {
+                    let again = std.bytes.Bytes.new()
+                    rgraphd.cache.encode(keys[i], f, mut again)
+                    if !std.bytes.eq(again, whole[i]) { return false }
+                }
+            }
+            true
+        }
+    }
+}
+
+test "property: any damage to the tables of a text segment is noticed" {
+    provide { std.sys.MemFs } {
+        verify.property(seed: 3, trials: 300) { mut t =>
+            let (size, base) = segment("/a.seg", ["alpha beta", "beta gamma beta", "delta"]) catch { _ => return false }
+            let b = std.bytes.Bytes.from_vec(std.sys.Fs.read("/a.seg") catch { _ => return false })
+            let at = t.pick(size - base + 64)
+            let at = if at < 64 { at } else { base + at - 64 }
+            let old = b.view_of()[at]
+            b.set(at, old ^ (1u8 << t.pick(8).to_u8()))
+            std.sys.Fs.write("/a.seg", b.into_vec()) catch { _ => return false }
+            let sound = false
+            if rgraphd.words.open("/a.seg") is .Some(s) {
+                sound = s.is_sound()
+                rgraphd.words.Segment.close(move s)
+            }
+            !sound
+        }
+    }
+}
+
+/// Writes a text segment, and gives its size and where the tables start.
+priv fn segment(path: str, texts: Vec<str>) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let c = rgraphd.words.Collector.new()
+    let sources: Vec<rgraphd.words.Source> = []
+    let body: u64 = 0
+    for i in 0..texts.len() {
+        c.add(i.to_u32(), std.bytes.of_str(texts[i]))
+        sources.push(rgraphd.words.Source { oid: [i.to_u8(); 20], worker: 0, doc: i.to_u32() })
+        body += texts[i].len()
+    }
+    let end = std.sync.Atomic.new(0u64)
+    c.flush(path, end)?
+    let b = rgraphd.words.layout([c], sources, body)
+    rgraphd.words.save(path, b, body)?
+    (b.len() + body, 64 + body)
+}
+
+test "property: the text index counts words like a plain reading of the texts" {
+    provide { std.sys.MemFs } {
+        let some: [str; 8] = ["alpha", "Beta", "x", "snake_case", "éclair", "漢字", "a1", "alphabet"]
+        let gaps: [str; 6] = [" ", "\n", ", ", "::", " \u{1F642} ", "\r\n"]
+        verify.property(seed: 5, trials: 300) { mut t =>
+            let texts: Vec<str> = []
+            let counts: Vec<[u32; 8]> = []
+            for _ in 0..1 + t.pick(4) {
+                let s = ""
+                let n: [u32; 8] = [0; 8]
+                for _ in 0..t.pick(30) {
+                    let k = t.pick(8)
+                    s.push(some[k])
+                    s.push(gaps[t.pick(6)])
+                    n[k] += 1
+                }
+                texts.push(s)
+                counts.push(n)
+            }
+            let _ = segment("/a.seg", texts) catch { _ => return false }
+            let .Some(s) = rgraphd.words.open("/a.seg") else { return false }
+            let ok = s.is_sound() && s.docs == texts.len()
+            for k in 0..8u64 {
+                let got: Vec<u32> = Vec.filled<u32>(texts.len(), 0)
+                // `alpha` is a word of its own, so `alphabet` must not count.
+                for (doc, n) in s.postings(rgraphd.words.hashes(std.bytes.of_str(some[k]))[0]) { got[doc.to_u64()] = n }
+                for d in 0..texts.len() { if got[d] != counts[d][k] { ok = false } }
+            }
+            for d in 0..texts.len() { if !std.bytes.eq(s.text(d), std.bytes.of_str(texts[d])) { ok = false } }
+            rgraphd.words.Segment.close(move s)
+            ok
+        }
+    }
+}
+
+test "property: text of any kind becomes valid JSON that reads back the same" {
+    verify.property(seed: 4, trials: 3000) { mut t =>
+        let b = bytes(mut t, 70)
+        let inner = std.bytes.Bytes.new()
+        rgraphd.query.quoted(mut inner, b)
+        let outer = std.bytes.Bytes.new()
+        rgraphd.query.embed(mut outer, inner)
+        // Twice in a string, like an answer in a reply.
+        let once = std.json.Cursor.new(outer.view_of()).as_str() catch { _ => return false }
+        let got = std.json.Cursor.new(once).as_str() catch { _ => return false }
+        got == std.text.from_utf8_lossy(b)
+    }
+}
+
+test "property: spans and names stay inside their text" {
+    verify.property(seed: 6, trials: 3000) { mut t =>
+        let b = bytes(mut t, 40)
+        let r = rgraphd.text.R { lo: 0, hi: b.len() }
+        let inner = rgraphd.text.trim(b, r)
+        let name = rgraphd.text.last_ident(b, r)
+        let parts = rgraphd.text.split(b, r, ',')
+        let sum = parts.len() - 1
+        for p in parts { sum += p.hi - p.lo }
+        let _ = rgraphd.text.split_callee(b, r)
+        inner.lo <= inner.hi && inner.hi <= b.len() && name.lo <= name.hi && name.hi <= b.len() && sum == b.len()
+    }
+}
+
+test "property: no text makes a parser fail or give lines outside the file" {
+    provide { rgraphd.ts.C, rgraphd.ts.Mem } {
+        let bits: [str; 28] = ["fn ", "a", "b", "(", ")", "{", "}", "<", ">", "::", ".", ",", ";", "=", "\"", "'", "#[", "]", "\n", "use ", "impl ", "class ", "import ", "def ", "do ", "end ", "let ", "é"]
+        let w = rgraphd.parse.Walker.new()
+        verify.property(seed: 7, trials: 1500) { mut t =>
+            let s = ""
+            for _ in 0..t.pick(60) { s.push(bits[t.pick(28)]) }
+            let f = w.extract(1 + t.pick(8).to_u8(), std.bytes.of_str(s))
+            let lines = 1u32
+            for c in std.bytes.of_str(s) { if c == '\n' { lines += 1 } }
+            let ok = true
+            for y in f.syms { if y.start == 0 || y.start > y.end || y.end > lines { ok = false } }
+            for r in f.refs { if r.line == 0 || r.line > lines || (r.from != rgraphd.facts.NONE && r.from.to_u64() >= f.syms.len()) { ok = false } }
+            ok
+        }
+        w.close()
+    }
+}

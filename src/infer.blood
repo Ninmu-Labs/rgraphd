@@ -1,0 +1,239 @@
+/// Short notes about types that the linker works out later.
+///
+/// A note is a start and steps: `:Client.inner.open()` is what `open` of the field `inner` of a
+/// `Client` returns, `=make().total` starts at the result of `make`, `$api` at something called
+/// `api` outside the function: a constant, a class or an imported module. `:pb/Order` names the
+/// package too. Containers and pointers count as what they hold: `Arc<Vec<T>>` is a `T`.
+namespace rgraphd.infer
+
+/// Where the bracket at `lo` is closed, or `hi`. Knows strings, not comments.
+pub fn closing(lang: u8, s: [u8], lo: u64, hi: u64) -> u64 {
+    let depth: u64 = 0
+    let i = lo
+    while i < hi {
+        let c = s[i]
+        if c == '(' || c == '[' || c == '{' {
+            depth += 1
+        } else if c == ')' || c == ']' || c == '}' {
+            if depth <= 1 { return i }
+            depth -= 1
+        } else if c == '"' || c == '`' || (c == '\'' && lang != rgraphd.grammar.RUST) {
+            i += 1
+            while i < hi && s[i] != c { i += if s[i] == '\\' { 2 } else { 1 } }
+        }
+        i += 1
+    }
+    hi
+}
+
+/// The same for `<`.
+pub fn angle(s: [u8], lo: u64, hi: u64) -> u64 {
+    let depth: u64 = 0
+    for i in lo..hi {
+        if s[i] == '<' { depth += 1 }
+        if s[i] == '>' && i > lo && s[i - 1] != '-' && s[i - 1] != '=' {
+            if depth <= 1 { return i }
+            depth -= 1
+        }
+    }
+    hi
+}
+
+/// The part of `r` before the first `c` that isn't in brackets.
+priv fn first_part(s: [u8], r: rgraphd.text.R, c: u8) -> rgraphd.text.R {
+    let depth: u64 = 0
+    for i in r.lo..r.hi {
+        let x = s[i]
+        if x == '(' || x == '[' || x == '{' || x == '<' { depth += 1 }
+        if (x == ')' || x == ']' || x == '}' || (x == '>' && i > r.lo && s[i - 1] != '-' && s[i - 1] != '=')) && depth > 0 { depth -= 1 }
+        if x == c && depth == 0 { return rgraphd.text.R { lo: r.lo, hi: i } }
+    }
+    r
+}
+
+/// The last part between `c`s that aren't in brackets.
+priv fn last_part(s: [u8], r: rgraphd.text.R, c: u8) -> rgraphd.text.R {
+    let rest = r
+    while true {
+        let p = first_part(s, rest, c)
+        if p.hi >= rest.hi { return rest }
+        rest.lo = p.hi + 1
+    }
+    rest
+}
+
+/// Types that count as what they hold: 1 for the first argument, 2 for the last.
+priv fn holds(name: str) -> u8 {
+    match name {
+        "Option" | "Result" | "Box" | "Arc" | "Rc" | "Vec" | "RefCell" | "Cell" | "Mutex" | "RwLock" | "Cow" | "Pin" | "Weak"
+            | "VecDeque" | "HashSet" | "BTreeSet" | "OnceCell" | "OnceLock" | "LazyLock" | "Lazy" | "State" | "Extension" | "Json"
+            | "Data" | "Ref" | "RefMut" | "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "Iterator" | "IntoIterator"
+            | "Future" | "Stream" | "BoxFuture" | "ArcSwap" | "Guard" | "BoxStream"
+            | "Promise" | "Array" | "ReadonlyArray" | "Readonly" | "Partial" | "Required" | "NonNullable" | "Awaited"
+            | "RefObject" | "MutableRefObject" | "Set" | "Signal" | "PromiseLike" | "Observable"
+            | "Optional" | "List" | "list" | "Sequence" | "Iterable" | "AsyncIterator" | "set" | "Awaitable" | "Annotated"
+            | "Generator" | "AsyncGenerator" | "Type" | "type" | "Deque" | "deque" | "FrozenSet" | "frozenset" | "tuple" => 1,
+        "HashMap" | "BTreeMap" | "IndexMap" | "DashMap" | "Map" | "ReadonlyMap" | "Record" | "WeakMap" | "Dict" | "dict"
+            | "Mapping" | "MutableMapping" | "defaultdict" | "OrderedDict" => 2,
+        _ => 0,
+    }
+}
+
+/// Writes the note of a written type to `out`. `parent` is what `Self` means.
+pub fn type_note(lang: u8, s: [u8], whole: rgraphd.text.R, parent: [u8], mut out: std.bytes.Bytes) -> bool {
+    let r = whole
+    for _ in 0..12 {
+        r = rgraphd.text.trim(s, r)
+        if r.empty() { return false }
+        let c = s[r.lo]
+        if c == '&' || c == '*' || c == ':' || c == '"' || (c == '\'' && lang == rgraphd.grammar.PYTHON) {
+            r.lo += 1
+            if !r.empty() && s[r.lo] == '\'' { while r.lo < r.hi && s[r.lo] != ' ' { r.lo += 1 } }
+            continue
+        }
+        let word = false
+        for w in ["mut ", "dyn ", "impl ", "const ", "view ", "readonly ", "chan ", "<-chan ", "...", "ref ", "asserts "] {
+            if rgraphd.text.starts(s, r, w) {
+                r.lo += w.len()
+                word = true
+                break
+            }
+        }
+        if word { continue }
+        if lang >= rgraphd.grammar.TYPESCRIPT && lang <= rgraphd.grammar.PYTHON {
+            // `T | null`
+            let p = first_part(s, r, '|')
+            if p.hi < r.hi {
+                let t = rgraphd.text.trim(s, p)
+                let nothing = t.empty() || rgraphd.text.is(s, t, b"null") || rgraphd.text.is(s, t, b"undefined") || rgraphd.text.is(s, t, b"None")
+                r = if nothing { rgraphd.text.R { lo: p.hi + 1, hi: r.hi } } else { p }
+                continue
+            }
+        }
+        if lang == rgraphd.grammar.GO && rgraphd.text.starts(s, r, b"map[") {
+            r.lo = closing(lang, s, r.lo + 3, r.hi) + 1
+            if r.lo >= r.hi { return false }
+            continue
+        }
+        if c == '[' {
+            let e = closing(lang, s, r.lo, r.hi)
+            if e >= r.hi { return false }
+            r = if lang == rgraphd.grammar.GO { rgraphd.text.R { lo: e + 1, hi: r.hi } }
+                else { rgraphd.text.before(s, rgraphd.text.R { lo: r.lo + 1, hi: e }, ';') }
+            continue
+        }
+        if c == '(' {
+            let e = closing(lang, s, r.lo, r.hi)
+            let inner = rgraphd.text.R { lo: r.lo + 1, hi: std.num.max(e, r.lo + 1) }
+            if e >= r.hi || (e + 1 < r.hi && lang != rgraphd.grammar.TYPESCRIPT && lang != rgraphd.grammar.TSX) { return false }
+            let p = first_part(s, inner, ',')
+            if lang == rgraphd.grammar.GO {
+                // `(order *Order, err error)`
+                p = rgraphd.text.trim(s, p)
+                let e2 = rgraphd.text.ident_end(s, p.lo, p.hi)
+                if e2 < p.hi && s[e2] == ' ' { p.lo = e2 }
+            } else if p.hi < inner.hi {
+                return false
+            }
+            r = p
+            continue
+        }
+        let e = rgraphd.text.ident_end(s, r.lo, r.hi)
+        if e == r.lo || (c >= '0' && c <= '9') { return false }
+        let from = rgraphd.text.EMPTY
+        let name = rgraphd.text.R { lo: r.lo, hi: e }
+        while name.hi + 1 < r.hi && (s[name.hi] == '.' || (s[name.hi] == ':' && s[name.hi + 1] == ':')) {
+            let lo = name.hi + (if s[name.hi] == '.' { 1 } else { 2 })
+            let hi = rgraphd.text.ident_end(s, lo, r.hi)
+            if hi == lo { break }
+            from = name
+            name = rgraphd.text.R { lo: lo, hi: hi }
+        }
+        if rgraphd.text.is(s, name, b"func") || rgraphd.text.is(s, name, b"fn") || rgraphd.text.is(s, name, b"struct") || rgraphd.text.is(s, name, b"interface") { return false }
+        if name.hi < r.hi && (s[name.hi] == '<' || (s[name.hi] == '[' && lang == rgraphd.grammar.PYTHON)) {
+            let end = if s[name.hi] == '<' { angle(s, name.hi, r.hi) } else { closing(lang, s, name.hi, r.hi) }
+            let arg = rgraphd.text.R { lo: name.hi + 1, hi: end }
+            let how = holds(std.text.from_utf8_lossy(s[name.lo..name.hi]))
+            if how > 0 && arg.lo < arg.hi {
+                r = if how == 1 { first_part(s, arg, ',') } else { last_part(s, arg, ',') }
+                // `Iterator<Item = T>`, `Cow<'a, T>`
+                if s[r.lo] == '\'' && lang == rgraphd.grammar.RUST { r = last_part(s, arg, ',') }
+                let eq = rgraphd.text.find(s, r, b"= ")
+                if eq < r.hi { r.lo = eq + 2 }
+                continue
+            }
+        } else if lang >= rgraphd.grammar.TYPESCRIPT && lang <= rgraphd.grammar.JAVASCRIPT && rgraphd.text.has(s, r, b"=>") {
+            return false
+        }
+        out.push_byte(':')
+        if rgraphd.text.is(s, name, b"Self") {
+            if parent.len == 0 { return false }
+            out.push_bytes(parent)
+            return true
+        }
+        if lang == rgraphd.grammar.GO && !from.empty() {
+            out.push_bytes(s[from.lo..from.hi])
+            out.push_byte('/')
+        }
+        out.push_bytes(s[name.lo..name.hi])
+        return true
+    }
+    false
+}
+
+/// What a call names: the function, and what stands before the `.` or `::`.
+@derive(Copy)
+pub struct Named { pub target: rgraphd.text.R, pub before: rgraphd.text.R, pub dot: bool }
+
+pub fn named(lang: u8, s: [u8], whole: rgraphd.text.R) -> Option<Named> {
+    let r = rgraphd.text.trim(s, whole)
+    if r.empty() { return .None }
+    // `f::<T>`, `f<T>` and Go's `f[T]`.
+    if s[r.hi - 1] == '>' || (s[r.hi - 1] == ']' && lang == rgraphd.grammar.GO) {
+        let open: u8 = if s[r.hi - 1] == '>' { '<' } else { '[' }
+        let shut = s[r.hi - 1]
+        let depth: u64 = 0
+        let i = r.hi
+        while i > r.lo {
+            i -= 1
+            if s[i] == shut && !(i > r.lo && (s[i - 1] == '-' || s[i - 1] == '=')) { depth += 1 }
+            if s[i] == open {
+                if depth == 0 { break }
+                depth -= 1
+                if depth == 0 { break }
+            }
+        }
+        r.hi = i
+        if rgraphd.text.ends(s, r, b"::") { r.hi -= 2 }
+        r = rgraphd.text.trim(s, r)
+    }
+    let lo = r.hi
+    while lo > r.lo {
+        let c = s[lo - 1]
+        if c < 0x80 && rgraphd.text.ident_at(s, lo - 1, r.hi) == 0 { break }
+        lo -= 1
+    }
+    let target = rgraphd.text.R { lo: lo, hi: r.hi }
+    if target.empty() || (s[lo] >= '0' && s[lo] <= '9') { return .None }
+    if lo == r.lo { return .Some(Named { target: target, before: rgraphd.text.EMPTY, dot: false }) }
+    let head = rgraphd.text.trim_end(s, rgraphd.text.R { lo: r.lo, hi: lo })
+    if rgraphd.text.ends(s, head, b"::") {
+        head.hi -= 2
+        return .Some(Named { target: target, before: rgraphd.text.trim(s, head), dot: false })
+    }
+    if !rgraphd.text.ends(s, head, b".") { return .None }
+    head.hi -= 1
+    if rgraphd.text.ends(s, head, b"?") && lang != rgraphd.grammar.RUST { head.hi -= 1 }
+    .Some(Named { target: target, before: rgraphd.text.trim(s, head), dot: true })
+}
+
+/// The last name of a path before `::`, without type arguments. `<T as Trait>` is `Trait`.
+pub fn path_end(s: [u8], whole: rgraphd.text.R) -> rgraphd.text.R {
+    let r = whole
+    if !r.empty() && s[r.lo] == '<' {
+        r = rgraphd.text.R { lo: r.lo + 1, hi: if s[r.hi - 1] == '>' { r.hi - 1 } else { r.hi } }
+        let at = rgraphd.text.find(s, r, b" as ")
+        if at < r.hi { r.lo = at + 4 }
+    }
+    rgraphd.text.last_ident(s, r)
+}

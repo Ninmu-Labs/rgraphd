@@ -1,0 +1,93 @@
+/// What one source file declares and uses, without its path, so identical files share one entry.
+namespace rgraphd.facts
+
+/// Bump when the extractor's output changes.
+pub const VERSION: u32 = 5
+
+pub const NONE: u32 = 0xFFFFFFFF
+
+/// A byte range of `Facts.txt`. `NO_SPAN` stands for a missing string.
+@derive(Copy, Eq)
+pub struct Span { pub lo: u32, pub hi: u32 }
+
+pub const NO_SPAN: Span = Span { lo: 0xFFFFFFFF, hi: 0 }
+
+@inline(always) pub fn Span.missing(s: Span) -> bool { s.lo == NONE }
+
+// Symbol kinds, as stored in a snapshot.
+pub const FUNCTION: u8 = 1
+pub const METHOD: u8 = 2
+pub const STRUCT: u8 = 3
+pub const ENUM: u8 = 4
+pub const TRAIT: u8 = 5
+pub const INTERFACE: u8 = 6
+pub const CLASS: u8 = 7
+pub const MODULE: u8 = 8
+pub const CONST: u8 = 9
+pub const TYPE_ALIAS: u8 = 10
+pub const FIELD: u8 = 11
+pub const MACRO: u8 = 12
+pub const VARIANT: u8 = 13
+
+// Edge kinds, as stored in a snapshot.
+pub const CALLS: u32 = 1
+pub const REFERENCES: u32 = 2
+pub const IMPLEMENTS: u32 = 3
+pub const OVERRIDES: u32 = 4
+pub const IMPORTS: u32 = 5
+pub const CONTAINS: u32 = 6
+/// Only in facts: a name passed to a call. It becomes a reference if it turns out to be a function.
+pub const VALUE: u32 = 7
+/// Only in facts: a struct that another one takes its methods from, as Go does.
+pub const EMBEDS: u32 = 8
+
+pub const EXPORTED: u8 = 1
+pub const IS_TEST: u8 = 2
+/// A field, variant, constant or interface method: listed, but calls by bare name never mean it.
+pub const MEMBER: u8 = 4
+
+@derive(Copy)
+pub struct Sym {
+    pub name: Span
+    pub parent: Span
+    pub sig: Span
+    pub doc: Span
+    /// Note (see `rgraphd.infer`) of the type that a function returns or a field, constant or alias has.
+    pub ty: Span
+    pub start: u32
+    pub end: u32
+    pub kind: u8
+    pub flags: u8
+}
+
+@derive(Copy)
+pub struct Import { pub path: Span, pub names_lo: u32, pub names_hi: u32, pub reexport: bool, pub line: u32 }
+
+@derive(Copy)
+pub struct Ref { pub from: u32, pub target: Span, pub qual: Span, pub kind: u32, pub line: u32 }
+
+@derive(Copy)
+pub struct Pair { pub key: Span, pub value: Span }
+
+@derive(std.Default)
+pub struct Facts {
+    pub lines: u32 = 0
+    pub txt: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub syms: Vec<Sym> = []
+    pub imports: Vec<Import> = []
+    pub names: Vec<Span> = []
+    pub refs: Vec<Ref> = []
+    /// `use a as b`: name, then what it stands for.
+    pub aliases: Vec<Pair> = []
+    /// Fields that only an assignment tells of, as `Type::field`, and the note of their type.
+    pub fields: Vec<Pair> = []
+}
+
+pub fn Facts.str(f: Facts, s: Span) -> [u8] { f.txt.view_of()[s.lo.to_u64()..s.hi.to_u64()] }
+
+/// Appends `b` to the text and returns where it is.
+pub fn Facts.add(mut f: Facts, b: [u8]) -> Span {
+    let lo = f.txt.len().to_u32()
+    f.txt.push_bytes(b)
+    Span { lo: lo, hi: f.txt.len().to_u32() }
+}
