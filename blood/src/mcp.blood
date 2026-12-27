@@ -1,0 +1,64 @@
+/// `rgraphd mcp`: what an agent starts. It passes lines between its standard streams and the
+/// daemon, and starts the daemon when there is none.
+namespace rgraphd.mcp
+
+priv fn start_daemon(dir: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    cmd.args = ["daemon", "--dir", dir.clone()]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true,
+    })?
+    let left = std.sys.IoChild.detach(move child)
+    match move left {
+        .Ok(_) => (),
+        .Err(e) => {
+            let std.sys.IoDetachError { child, .. } = move e
+            std.sys.IoChild.abort(move child)
+        },
+    }
+}
+
+/// Copies until the client closes its input and all answers are written, or the daemon stops.
+pub fn run(dir: str) needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { rgraphd.client.Failed } {
+    std.sys.Process.ignore_sigpipe()
+    let path = std.sys.Env.var("RGRAPHD_SOCK") ?? rgraphd.daemon.socket_path(dir)
+    let first = try std.sys.Unix.connect(path)
+    if move first is .Ok(fd) {
+        copy(move fd)
+        return
+    }
+    start_daemon(dir) catch { e => fail rgraphd.client.Failed { message: "could not start the daemon: $e" } }
+    for _ in 0..500 {
+        std.sys.Clock.sleep(std.time.millis(10))
+        let next = try std.sys.Unix.connect(path)
+        if move next is .Ok(fd) {
+            copy(move fd)
+            return
+        }
+    }
+    fail rgraphd.client.Failed { message: "could not connect to the daemon at $path" }
+}
+
+priv fn copy(move fd: std.os.Fd) needs { std.sys.Net, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    let _ = std.tasks.run_workers(2) { w =>
+        let b = std.bytes.Bytes.new()
+        while true {
+            b.clear()
+            if w == 0 {
+                let n = std.sys.Stdio.read_in(mut b) catch { _ => 0 }
+                if n == 0 {
+                    std.sys.Net.shutdown_write(fd) catch { _ => () }
+                    break
+                }
+                std.sys.Net.send(fd, b.view_of()) catch { _ => break }
+            } else {
+                let n = std.sys.Net.recv_upto(fd, mut b, 65536) catch { _ => 0 }
+                // The other worker may still wait for input.
+                if n == 0 { std.sys.Process.exit(0) }
+                std.sys.Stdio.write_out(b.view_of()) catch { _ => std.sys.Process.exit(0) }
+            }
+        }
+        true
+    }
+    std.sys.Net.close_quiet(move fd)
+}

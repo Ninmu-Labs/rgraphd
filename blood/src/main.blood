@@ -6,6 +6,8 @@ priv const HELP: str = "rgraphd: a code graph that all your agents share
 Usage: rgraphd <command> [--dir DIR]
 
   daemon [--threads N]                       serve agents until `stop`; N indexing threads (2)
+  mcp                                        MCP server on stdin and stdout, for an agent's settings;
+                                             starts the daemon when there is none
   stop                                       stop the daemon
   track [PATH] [--name NAME] [--threads N]   index a Git repository and keep it up to date
   untrack NAME                               forget a repository
@@ -63,6 +65,7 @@ priv fn run(args: Vec<str>)
             if rgraphd.daemon.running(o.dir) { fail rgraphd.client.Failed { message: "a daemon is already running for ${o.dir}" } }
             rgraphd.daemon.run(o.dir, o.threads) catch { e => fail rgraphd.client.Failed { message: "the daemon could not start: $e" } }
         },
+        "mcp" => rgraphd.mcp.run(o.dir)?,
         "stop" => {
             rgraphd.client.request(o.dir, "rgraphd/shutdown", "{}")?
             print("Stopped\n")

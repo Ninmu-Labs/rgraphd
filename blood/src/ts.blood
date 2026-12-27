@@ -53,6 +53,8 @@ pub shareable extern service Mem {
     fn u32_at(a: u64) -> u32 = "rg_u32_at"
     fn u16_at(a: u64) -> u16 = "rg_u16_at"
     fn u8_at(a: u64) -> u8 = "rg_u8_at"
+    /// Gives freed memory back to the system.
+    fn trim() = "rg_trim"
 }
 
 // `SubtreeHeapData` and `TSLanguage` field offsets.

@@ -238,6 +238,10 @@ pub fn run(dir: str, workers: u64)
     std.sys.Fs.truncate(lock, 0)?
     std.sys.Fs.write_all(lock, "${std.sys.Process.pid()}\n")?
     std.sys.Fs.remove(socket_path(dir)) catch { _ => () }
+    // Clients can connect now; their requests wait until everything is indexed.
+    let listener = std.sys.Unix.listen_with_mode(socket_path(dir), 1024, 0o600)?
+    defer std.sys.Fs.close(move listener) catch { _ => () }
+    std.sys.Net.set_nonblocking(listener, true)?
     // Snapshots are rebuilt from the cache at each start.
     for e in std.sys.Fs.list("$dir/snapshots")? { std.sys.Fs.remove("$dir/snapshots/${e.name}") catch { _ => () } }
 
@@ -249,9 +253,6 @@ pub fn run(dir: str, workers: u64)
         roots.push(x.repos[i].root.clone())
     }
 
-    let listener = std.sys.Unix.listen_with_mode(socket_path(dir), 1024, 0o600)?
-    defer std.sys.Fs.close(move listener) catch { _ => () }
-    std.sys.Net.set_nonblocking(listener, true)?
     let inbox: Vec<Vec<Conn>> = Vec.new_linear<Vec<Conn>>()
     for _ in 0..REACTORS { inbox.push_linear(Vec.new_linear<Conn>()) }
     let hub = std.sync.Mutex.new<Hub>(Hub {
@@ -259,6 +260,7 @@ pub fn run(dir: str, workers: u64)
         hits: 0, misses: 0, inbox: move inbox, bells: Vec.new_linear<Bell>(), watch: roots,
     })
     publish(hub, x)
+    rgraphd.ts.Mem.trim()
     let jobs = std.sync.Channel.new<Job>(0)
     let first: Option<Indexer> = .Some(x)
     let first = std.sync.Mutex.new<Option<Indexer>>(move first)
@@ -685,6 +687,7 @@ priv fn Indexer.refresh(mut x: Indexer, hub: std.sync.Mutex<Hub>, i: u64) -> rgr
     let old = x.snapshots[i].clone()
     let s = x.index(i)?
     publish(hub, x)
+    rgraphd.ts.Mem.trim()
     if !old.is_empty() { std.sys.Fs.remove(old) catch { _ => () } }
     s
 }
