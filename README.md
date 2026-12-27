@@ -5,8 +5,8 @@ who calls what and a full-text index, keeps both up to date, and answers 21 MCP 
 this function?" to "where do I start with this task?". It reads Rust, Go, TypeScript, TSX,
 JavaScript, Python, Elixir and [Blood](https://blood-lang.org/), and searches all other text files.
 
-- **Agents share it.** 1,000 agents on one checkout get answers in 0.2 ms at the median, with 60 MB
-  of memory in total.
+- **Agents share it.** 1,000 agents on one checkout get answers in 0.2 ms at the median, with about
+  50 MB of memory in total.
 - **Worktrees are cheap.** Each agent can have its own. The daemon keeps only what a worktree changed
   and shows edits within 2 seconds, also in code that doesn't compile.
 - **Answers are right.** Checked against compilers, it finds 89% to 99% of call sites, and 97% to
@@ -122,14 +122,13 @@ The other tools take 15% to 62% less. The machine is shared and its speed varies
 few percent mean little: in another run the smallest calls, which mostly measure the socket, came out
 up to 0.01 ms slower here.
 
-Many agents at once, each making about one call a second for 12 seconds, on this repository. No
-errors on either side. This was measured before the Rust version got its last fixes, one of which is
-about worktrees:
+Many agents at once, each making about one call a second for 12 seconds, on the source of
+the Rust version. No errors on either side:
 
 | | Rust p50 / p95, peak memory | Blood p50 / p95, peak memory |
 |---|---:|---:|
-| 1,000 agents in one checkout | 0.35 / 0.95 ms, 105 MB | 0.22 / 0.36 ms, 60 MB |
-| 200 agents, each in its own worktree | 3.57 / 22.59 ms, 161 MB | 0.38 / 10.59 ms, 72 MB |
+| 1,000 agents in one checkout | 0.29 / 0.77 ms, 96 MB | 0.18 / 0.31 ms, 52 MB |
+| 200 agents, each in its own worktree | 0.77 / 14.94 ms, 527 MB | 0.28 / 7.79 ms, 48 MB |
 
 ### Where the time went
 
