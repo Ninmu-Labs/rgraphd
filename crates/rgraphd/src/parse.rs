@@ -140,15 +140,7 @@ impl<'a> ExtractCtx<'a> {
     }
 
     fn first_line_sig(&self, node: Node) -> String {
-        let s = self.text(node);
-        let line = s.lines().next().unwrap_or("").trim();
-        let trimmed = line.trim_end_matches('{').trim();
-        if trimmed.len() > 200 {
-            let cut = trimmed.floor_char_boundary(197);
-            format!("{}...", &trimmed[..cut])
-        } else {
-            trimmed.to_string()
-        }
+        first_line(self.text(node))
     }
 
     fn preceding_doc(&self, node: Node) -> String {
@@ -1082,6 +1074,8 @@ impl<'a> ExtractCtx<'a> {
                 }
             }
             "let_statement" => {
+                // The value still sees the old binding: `let b = b.total()`.
+                self.walk_blood_children(node);
                 if let Some(pat) = node.child_by_field_name("pattern") {
                     let var = self.text(pat).trim().to_string();
                     let ty = match node.child_by_field_name("type") {
@@ -1096,6 +1090,7 @@ impl<'a> ExtractCtx<'a> {
                         _ => self.local_env.remove(&var),
                     };
                 }
+                return;
             }
             "call_expr" | "generic_call_expr" => {
                 if let Some(func) = node.child_by_field_name("function") {
@@ -1239,12 +1234,29 @@ impl<'a> ExtractCtx<'a> {
         let private = node
             .children(&mut cursor)
             .any(|c| c.kind() == "visibility" && self.text(c) == "priv");
+        // Attributes, and comments between them and the item, are part of the item's node.
+        let mut start = node.start_byte();
+        let mut doc: Vec<&str> = Vec::new();
+        for child in node.children(&mut cursor) {
+            if child.kind().contains("comment") {
+                doc.push(self.text(child).trim());
+            } else if child.kind() != "attribute" {
+                start = child.start_byte();
+                break;
+            }
+        }
+        let before = self.preceding_doc(node);
+        if !before.is_empty() {
+            doc.insert(0, &before);
+        }
+        let doc = doc.join("\n");
+        let head = std::str::from_utf8(&self.src[start..node.end_byte()]).unwrap_or("");
         let sym = RawSymbol {
             name,
             parent,
             kind,
-            signature: self.first_line_sig(node),
-            doc: self.preceding_doc(node),
+            signature: first_line(head),
+            doc,
             start_line: node.start_position().row as u32 + 1,
             end_line: node.end_position().row as u32 + 1,
             exported: !private && !is_test,
@@ -1328,6 +1340,18 @@ impl<'a> ExtractCtx<'a> {
 // -----------------------------------------------------------------------------
 // Small language helpers
 // -----------------------------------------------------------------------------
+
+/// The first line of an item without its `{`, cut to 200 bytes.
+fn first_line(s: &str) -> String {
+    let line = s.lines().next().unwrap_or("").trim();
+    let trimmed = line.trim_end_matches('{').trim();
+    if trimmed.len() > 200 {
+        let cut = trimmed.floor_char_boundary(197);
+        format!("{}...", &trimmed[..cut])
+    } else {
+        trimmed.to_string()
+    }
+}
 
 /// Join an item's `name` field, which Blood splits into segments (`fn Line.total`).
 fn dotted_name(node: Node, src: &[u8]) -> String {
