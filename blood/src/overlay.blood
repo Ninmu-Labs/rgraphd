@@ -1,0 +1,116 @@
+/// What differs in one Git worktree from the indexed commit. Agents that each work in their own
+/// worktree share the big snapshot and only add one of these.
+namespace rgraphd.overlay
+
+pub struct Added { pub from: str, pub to: str, pub kind: u32, pub line: u32 }
+pub struct Changed { pub path: str, pub text: Vec<u8> }
+
+pub struct Overlay {
+    /// False for the empty overlay of requests that name no worktree.
+    pub on: bool = false
+    pub root: str = ""
+    pub repo: str = ""
+    pub commit: Vec<u8> = []
+    /// Files of the snapshot that don't count in this worktree.
+    pub gone: Vec<bool> = []
+    pub changed: Vec<Changed> = []
+    pub edges: Vec<Added> = []
+    /// The first symbols in changed files, for summaries.
+    pub summary: Vec<str> = []
+}
+
+pub fn Overlay.hides(o: Overlay, file: u32) -> bool { o.on && o.gone[file.to_u64()] }
+
+priv fn hash(b: [u8]) -> git.Oid { git.Oid.hash_object(.Sha1, .Blob, b) }
+
+/// Compares the worktree at `root` with `s`: its commit, its index and its files.
+pub fn build(s: rgraphd.snap.Snapshot, root: str) -> Overlay
+    needs { std.sys.Fs, rgraphd.ts.C, rgraphd.ts.Mem } fails { git.Error, std.sys.IoError } {
+    let repo = git.open(root)?
+    let l = rgraphd.index.list(repo)?
+    let store = git.object.Store.open(repo)?
+    let n = s.files()
+    let gone: Vec<bool> = Vec.filled<bool>(n, true)
+    let texts: Map<str, Vec<u8>> = Map.new()
+    for e in l.entries {
+        let f = s.find_file(e.path)
+        let id = git.Oid.from_sha1(e.oid)
+        if f != rgraphd.snap.NONE && rgraphd.cache.oid_at(s.oid(f), 0) == id {
+            gone[f.to_u64()] = false
+        } else {
+            texts.insert(e.path.clone(), store.read_blob(id) catch { _ => [] })
+        }
+    }
+    let options = git.status.Options { include_untracked: false }
+    for e in git.status.status(repo, options)? {
+        if rgraphd.grammar.lang_of(e.path) == 0 || rgraphd.index.ignored_path(e.path) { continue }
+        let f = s.find_file(e.path)
+        if f != rgraphd.snap.NONE { gone[f.to_u64()] = true }
+        texts.remove(e.path)
+        let now = std.sys.Fs.read("$root/${e.path}") catch { _ => continue }
+        if f != rgraphd.snap.NONE && rgraphd.cache.oid_at(s.oid(f), 0) == hash(now) {
+            gone[f.to_u64()] = false
+        } else {
+            texts.insert(e.path.clone(), move now)
+        }
+    }
+    let o = Overlay { on: true, root: root.clone(), repo: s.repo.clone(), commit: s.commit().to_vec(), gone: gone }
+    for (path, text) in move texts.entries() { o.changed.push(Changed { path: path, text: text }) }
+    o.changed.sort_by() { a, b => std.text.cmp(a.path, b.path) }
+
+    // A changed export can break the files that import it, so those leave the snapshot's view too.
+    let most = std.num.max(n / 10, 32)
+    let hidden: u64 = 0
+    for g in o.gone { if g { hidden += 1 } }
+    let w = rgraphd.parse.Walker.new()
+    for i in 0..o.changed.len() {
+        let path = o.changed[i].path.clone()
+        let f = w.extract(rgraphd.grammar.lang_of(path), o.changed[i].text)
+        let old: Set<str> = Set.new()
+        let new: Set<str> = Set.new()
+        let id = s.find_file(path)
+        if id != rgraphd.snap.NONE {
+            let file = s.file(id)
+            for k in file.lo..file.hi {
+                let node = s.node(k)
+                if node.flags & rgraphd.facts.EXPORTED != 0 { old.insert(std.text.from_utf8_lossy(s.str(node.name))) }
+            }
+        }
+        for y in f.syms {
+            if y.flags & rgraphd.facts.EXPORTED != 0 { new.insert(std.text.from_utf8_lossy(f.str(y.name))) }
+            if o.summary.len() < 32 {
+                o.summary.push("$path::${qualified(f, y)} (${rgraphd.snap.kind_name(y.kind)})")
+            }
+        }
+        for name in old.items_view() { if !new.contains(name) { hide(s, name, most, mut o.gone, mut hidden) } }
+        for name in new.items_view() { if !old.contains(name) { hide(s, name, most, mut o.gone, mut hidden) } }
+        for r in f.refs {
+            if r.from == rgraphd.facts.NONE { continue }
+            let target = std.bytes.Bytes.new()
+            for c in f.str(r.target) { target.push_byte(rgraphd.words.lower(c)) }
+            let found = s.named(target.view_of())
+            if found.len() == 0 { continue }
+            let to = std.bytes.Bytes.new()
+            s.push_id(found[0], mut to)
+            o.edges.push(Added {
+                from: "$path::${qualified(f, f.syms[r.from.to_u64()])}", to: to.into_str_lossy(), kind: r.kind, line: r.line,
+            })
+        }
+    }
+    w.close()
+    o
+}
+
+priv fn hide(s: rgraphd.snap.Snapshot, name: str, most: u64, mut gone: Vec<bool>, mut hidden: u64) {
+    if hidden >= most { return }
+    for f in s.importers(name) {
+        if !gone[f.to_u64()] { hidden += 1 }
+        gone[f.to_u64()] = true
+    }
+}
+
+priv fn qualified(f: rgraphd.facts.Facts, y: rgraphd.facts.Sym) -> str {
+    let name = std.text.from_utf8_lossy(f.str(y.name))
+    if y.parent.missing() || y.parent.hi == y.parent.lo { return name }
+    "${std.text.from_utf8_lossy(f.str(y.parent))}::$name"
+}

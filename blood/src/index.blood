@@ -45,57 +45,177 @@ pub fn list(repo: git.Repo) -> Listing needs { std.sys.Fs } fails { git.Error, s
     Listing { commit: raw(head), entries: entries }
 }
 
-struct Done { of: u32, facts: rgraphd.facts.Facts }
-
-pub fn index(root: str, workers: u64) -> rgraphd.graph.Built
-    needs { std.sys.Fs, std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem } fails { git.Error, std.sys.IoError } {
-    let repo = git.open(root)?
-    let l = list(repo)?
-    let t0 = std.perf.now_ns()
-    // Identical files are read once.
-    let jobs: Vec<u32> = []
-    let facts_of: Vec<u32> = []
-    let seen: Map<(git.Oid, u8), u32> = Map.new()
-    for i in 0..l.entries.len() {
-        let key = (git.Oid.from_sha1(l.entries[i].oid), l.entries[i].lang)
-        if seen.lookup(key) is .Some(j) {
-            facts_of.push(j)
-        } else {
-            seen.insert(key, jobs.len().to_u32())
-            facts_of.push(jobs.len().to_u32())
-            jobs.push(i.to_u32())
-        }
-    }
-    let next = std.sync.Atomic.new(0u64)
-    let parts = std.tasks.run_workers(workers) { _w =>
-        read_files(repo, l.entries, jobs, next)
-    }
-    let facts: Vec<rgraphd.facts.Facts> = []
-    for _ in 0..jobs.len() { facts.push(rgraphd.facts.Facts {}) }
-    for part in mut parts {
-        for d in mut part { facts[d.of.to_u64()] = std.mem.take(mut d.facts) }
-    }
-    let t1 = std.perf.now_ns()
-    let b = rgraphd.graph.build(l.commit, l.entries, facts, facts_of)
-    let t2 = std.perf.now_ns()
-    dbg((t1 - t0) / 1000000)
-    dbg((t2 - t1) / 1000000)
-    b
+pub struct Stats {
+    pub files: u64
+    pub nodes: u64
+    pub edges: u64
+    pub parsed: u64
+    pub texts: u64
+    pub ms: u64
 }
 
-priv fn read_files(repo: git.Repo, entries: [rgraphd.graph.Entry], jobs: [u32], next: std.sync.Atomic<u64>) -> Vec<Done>
-    needs { std.sys.Fs, rgraphd.ts.C, rgraphd.ts.Mem } {
-    let out: Vec<Done> = []
-    let store = git.object.Store.open(repo) catch { _ => return out }
+/// What one indexing run wrote. `segment` is empty when all contents were in the text index.
+pub struct Done { pub stats: Stats, pub snapshot: str, pub segment: str }
+
+/// Larger files are generated or minified: they stay out of the text index.
+priv const MAX_TEXT: u64 = 2097152
+
+/// What a file still needs.
+@derive(Copy)
+priv struct Job { priv entry: u32, priv parse: bool, priv words: bool }
+
+struct Read { of: u32, facts: rgraphd.facts.Facts, text: Vec<u8>, doc: u32 }
+
+struct Part { done: Vec<Read>, words: rgraphd.words.Collector, records: std.bytes.Bytes }
+
+priv enum Wrote {
+    Graph { built: rgraphd.graph.Built }
+    Nothing
+    Failed { error: std.sys.IoError }
+}
+
+/// Indexes `HEAD` of the repository at `root`: reads what `cache` and the text index (`known`)
+/// don't have yet, then writes a snapshot to `out` and new texts to `segment`.
+pub fn run(
+    root: str, mut cache: rgraphd.cache.Cache, known: Set<git.Oid>, out: str, segment: str, workers: u64,
+) -> Done needs { std.sys.Fs, std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem } fails { git.Error, std.sys.IoError } {
+    let began = std.perf.now_ns()
+    let repo = git.open(root)?
+    let l = list(repo)?
+    // Identical files share one job.
+    let jobs: Vec<Job> = []
+    let facts_of: Vec<u32> = []
+    let keys: Vec<(git.Oid, u8)> = []
+    let seen: Map<(git.Oid, u8), u32> = Map.new()
+    let texts: Set<git.Oid> = Set.new()
+    for i in 0..l.entries.len() {
+        let oid = git.Oid.from_sha1(l.entries[i].oid)
+        let key = (oid, l.entries[i].lang)
+        if seen.lookup(key) is .Some(j) {
+            facts_of.push(j)
+            continue
+        }
+        seen.insert(key, jobs.len().to_u32())
+        facts_of.push(jobs.len().to_u32())
+        keys.push(key)
+        jobs.push(Job { entry: i.to_u32(), parse: !cache.has(key), words: !known.contains(oid) && texts.insert(oid) })
+    }
+    let have = cache.read(keys)
+    let facts: Vec<rgraphd.facts.Facts> = []
+    for i in 0..jobs.len() {
+        if std.mem.take(mut have[i]) is .Some(f) {
+            facts.push(f)
+        } else {
+            jobs[i].parse = true
+            facts.push(rgraphd.facts.Facts {})
+        }
+    }
+    let todo: Vec<u32> = []
+    for i in 0..jobs.len() { if jobs[i].parse || jobs[i].words { todo.push(i.to_u32()) } }
+    let parts: Vec<Part> = []
+    if todo.len() > 0 {
+        let next = std.sync.Atomic.new(0u64)
+        parts = std.tasks.run_workers(workers) { _w => read_files(repo, l.entries, jobs, todo, next) }
+    }
+
+    let sources: Vec<rgraphd.words.Source> = []
+    let collectors: Vec<rgraphd.words.Collector> = []
+    let records = std.bytes.Bytes.new()
+    let parsed: u64 = 0
+    let where: Vec<(u32, u32, u32)> = []
+    for k in 0..parts.len() {
+        records.push_bytes(parts[k].records)
+        for i in 0..parts[k].done.len() {
+            let j = parts[k].done[i].of.to_u64()
+            if jobs[j].parse {
+                facts[j] = std.mem.take(mut parts[k].done[i].facts)
+                parsed += 1
+            }
+            if jobs[j].words { where.push((j.to_u32(), k.to_u32(), i.to_u32())) }
+        }
+    }
+    std.slice.sort_unstable(mut where)
+    for (j, k, i) in where {
+        let r = i.to_u64()
+        let text = std.mem.take(mut parts[k.to_u64()].done[r].text)
+        sources.push(rgraphd.words.Source {
+            oid: l.entries[jobs[j.to_u64()].entry.to_u64()].oid, worker: k, doc: parts[k.to_u64()].done[r].doc, text: text,
+        })
+    }
+    for p in move parts { collectors.push(p.words) }
+
+    // The graph and the text index don't need each other.
+    let wrote = std.tasks.run_workers(std.num.min(workers, 2)) { w =>
+        let r: Vec<Wrote> = []
+        if w == 0 { r.push(write_graph(l, facts, facts_of, out)) }
+        if w == 1 || workers == 1 { r.push(write_texts(collectors, sources, segment)) }
+        r
+    }
+    cache.append(records)?
+    let stats = Stats { files: l.entries.len(), nodes: 0, edges: 0, parsed: parsed, texts: sources.len(), ms: 0 }
+    for r in move wrote {
+        for x in move r {
+            match x {
+                .Graph { built } => {
+                    stats.nodes = built.nodes
+                    stats.edges = built.edges
+                },
+                .Nothing => (),
+                .Failed { error } => fail error,
+            }
+        }
+    }
+    stats.ms = (std.perf.now_ns() - began) / 1000000
+    Done { stats: stats, snapshot: out.clone(), segment: if stats.texts > 0 { segment.clone() } else { "" } }
+}
+
+priv fn write_graph(l: Listing, facts: [rgraphd.facts.Facts], facts_of: [u32], out: str) -> Wrote needs { std.sys.Fs } {
+    let b = rgraphd.graph.build(l.commit, l.entries, facts, facts_of)
+    std.sys.Fs.write_durable(out, b.bytes, .Stable) catch { e => return .Failed { error: e } }
+    b.bytes = std.bytes.Bytes.new()
+    .Graph { built: b }
+}
+
+priv fn write_texts(parts: [rgraphd.words.Collector], sources: [rgraphd.words.Source], path: str) -> Wrote needs { std.sys.Fs } {
+    if sources.len == 0 { return .Nothing }
+    let b = rgraphd.words.layout(parts, sources)
+    for s in sources { b.push_bytes(s.text) }
+    std.sys.Fs.write_durable(path, b, .Stable) catch { e => return .Failed { error: e } }
+    .Nothing
+}
+
+priv fn read_files(
+    repo: git.Repo, entries: [rgraphd.graph.Entry], jobs: [Job], todo: [u32], next: std.sync.Atomic<u64>,
+) -> Part needs { std.sys.Fs, rgraphd.ts.C, rgraphd.ts.Mem } {
+    let part = Part { done: [], words: rgraphd.words.Collector.new(), records: std.bytes.Bytes.new() }
+    let store = git.object.Store.open(repo) catch { _ => return part }
     let w = rgraphd.parse.Walker.new()
     while true {
-        let j = next.fetch_add(1, .Relaxed)
-        if j >= jobs.len() { break }
-        let e = entries[jobs[j].to_u64()]
+        let t = next.fetch_add(1, .Relaxed)
+        if t >= todo.len { break }
+        let j = jobs[todo[t].to_u64()]
+        let e = entries[j.entry.to_u64()]
         let oid = git.Oid.from_sha1(e.oid)
         let src = store.read_blob(oid) catch { _ => continue }
-        out.push(Done { of: j.to_u32(), facts: w.extract(e.lang, src) })
+        let r = Read { of: todo[t], facts: rgraphd.facts.Facts {}, text: [], doc: 0 }
+        if j.parse {
+            r.facts = w.extract(e.lang, src)
+            rgraphd.cache.encode((oid, e.lang), r.facts, mut part.records)
+        }
+        if j.words {
+            if src.len() > MAX_TEXT { src.clear() }
+            r.doc = part.words.docs.len().to_u32()
+            part.words.add(todo[t], src)
+            r.text = src
+        }
+        part.done.push(r)
     }
     w.close()
-    out
+    part
+}
+
+/// Whether a directory on the way to `path` is one that is never indexed.
+pub fn ignored_path(path: str) -> bool {
+    for part in std.text.split_views(path, "/") { if ignored(part.to_owned()) { return true } }
+    false
 }

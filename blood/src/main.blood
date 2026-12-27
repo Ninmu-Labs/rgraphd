@@ -3,8 +3,11 @@ namespace rgraphd.main
 pub fn main() fails { std.sys.IoError, git.Error } {
     provide { std.sys.Host, std.tasks.PoolTasks, rgraphd.ts.C, rgraphd.ts.Mem } {
         let args = std.os.args()
-        let b = rgraphd.index.index(args[0], 2)?
-        std.sys.Fs.write_durable(args[1], b.bytes, .Stable)?
-        std.sys.Stdio.write_out("${b.files} files, ${b.nodes} nodes, ${b.edges} edges\n")?
+        let dir = args[1]
+        std.sys.Fs.make_dir_all("$dir/snapshots")?
+        std.sys.Fs.make_dir_all("$dir/text")?
+        let c = rgraphd.cache.open(dir)
+        let d = rgraphd.index.run(args[0], mut c, Set.new(), "$dir/snapshots/x.csr", "$dir/text/x.seg", 2)?
+        std.sys.Stdio.write_out("${d.stats.files} files, ${d.stats.nodes} nodes, ${d.stats.edges} edges in ${d.stats.ms} ms\n")?
     }
 }

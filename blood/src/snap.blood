@@ -1,0 +1,247 @@
+/// Reads snapshots in place from a memory map.
+namespace rgraphd.snap
+
+priv const STR_DATA: u64 = 0
+priv const STR_OFFS: u64 = 1
+priv const FILES: u64 = 2
+priv const NODES: u64 = 3
+priv const FWD_OFFS: u64 = 4
+priv const FWD: u64 = 5
+priv const REV_OFFS: u64 = 6
+priv const REV: u64 = 7
+priv const NAMES: u64 = 8
+priv const PATHS: u64 = 9
+priv const IMPORTS: u64 = 10
+priv const IMPORTERS: u64 = 11
+
+pub const NONE: u32 = 0xFFFFFFFF
+
+@derive(Copy)
+pub struct Node {
+    pub file: u32
+    pub name: u32
+    pub qual: u32
+    pub sig: u32
+    pub doc: u32
+    pub start: u32
+    pub end: u32
+    pub kind: u8
+    pub flags: u8
+}
+
+@derive(Copy)
+pub struct File { pub path: u32, pub lo: u32, pub hi: u32, pub lines: u32 }
+
+@derive(Copy)
+pub struct Edge { pub target: u32, pub kind: u32, pub line: u32 }
+
+/// An open snapshot, and the repository it belongs to.
+pub linear struct Snapshot {
+    pub repo: str
+    pub root: str
+    /// Where the snapshot file is.
+    pub path: str
+    priv map: std.ReadMap
+    /// Start and length in items of each array.
+    priv at: [u64; 12]
+    priv count: [u64; 12]
+    /// All strings in ASCII lower case, at the same places as in the snapshot, for searches.
+    pub lower: std.bytes.Bytes
+}
+
+/// Opens a snapshot; `.None` when the file isn't one.
+pub fn open(path: str, repo: str, root: str) -> Option<Snapshot> needs { std.sys.Fs } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { _ => return .None }
+    let at: [u64; 12] = [0; 12]
+    let count: [u64; 12] = [0; 12]
+    if !header(map.view_of(), mut at, mut count) {
+        std.ReadMap.close(move map) catch { _ => () }
+        return .None
+    }
+    let lower = std.bytes.Bytes.with_capacity(count[0])
+    for c in map.view_of()[at[0]..at[0] + count[0]] { lower.push_byte(rgraphd.words.lower(c)) }
+    .Some(Snapshot {
+        repo: repo.clone(), root: root.clone(), path: path.clone(), map: move map, at: at, count: count, lower: lower,
+    })
+}
+
+priv fn header(b: [u8], mut at: [u64; 12], mut count: [u64; 12]) -> bool {
+    if b.len < rgraphd.graph.HEADER_LEN || !std.bytes.starts_with(b, b"RGRPHCSR") { return false }
+    if std.bytes.load_u32_le(b, 8) != rgraphd.graph.SCHEMA { return false }
+    let item: [u64; 12] = [1, 4, 40, 32, 4, 8, 4, 8, 16, 16, 16, 4]
+    for i in 0..12 {
+        at[i] = std.bytes.load_u64_le(b, 40 + i * 16)
+        count[i] = std.bytes.load_u64_le(b, 48 + i * 16)
+        if at[i] > b.len || count[i] > (b.len - at[i]) / item[i] { return false }
+    }
+    count[1] > 0
+}
+
+pub fn Snapshot.close(move s: Snapshot) {
+    let Snapshot { map, .. } = move s
+    std.ReadMap.close(move map) catch { _ => () }
+}
+
+@inline(always) priv fn Snapshot.word(s: Snapshot, part: u64, i: u64) -> u32 { std.bytes.load_u32_le(s.map.view_of(), s.at[part] + i * 4) }
+
+pub fn Snapshot.commit(s: Snapshot) -> [u8] { s.map.view_of()[16..36] }
+pub fn Snapshot.disk_bytes(s: Snapshot) -> u64 { s.map.len() }
+pub fn Snapshot.files(s: Snapshot) -> u64 { s.count[FILES] }
+pub fn Snapshot.nodes(s: Snapshot) -> u64 { s.count[NODES] }
+pub fn Snapshot.edges(s: Snapshot) -> u64 { s.count[FWD] }
+pub fn Snapshot.strings(s: Snapshot) -> u64 { s.count[STR_OFFS] - 1 }
+
+/// Where string `id` starts in the text.
+@inline(always) pub fn Snapshot.str_at(s: Snapshot, id: u32) -> u64 { s.word(STR_OFFS, id.to_u64()).to_u64() }
+
+@inline(always)
+pub fn Snapshot.str(s: Snapshot, id: u32) -> [u8] {
+    s.map.view_of()[s.at[0] + s.str_at(id)..s.at[0] + s.str_at(id + 1)]
+}
+
+@inline(always)
+pub fn Snapshot.node(s: Snapshot, id: u32) -> Node {
+    let b = s.map.view_of()
+    let p = s.at[NODES] + id.to_u64() * 32
+    let kf = std.bytes.load_u32_le(b, p + 28)
+    Node {
+        file: std.bytes.load_u32_le(b, p), name: std.bytes.load_u32_le(b, p + 4), qual: std.bytes.load_u32_le(b, p + 8),
+        sig: std.bytes.load_u32_le(b, p + 12), doc: std.bytes.load_u32_le(b, p + 16), start: std.bytes.load_u32_le(b, p + 20),
+        end: std.bytes.load_u32_le(b, p + 24), kind: (kf & 0xFF).to_u8(), flags: ((kf >> 8) & 0xFF).to_u8(),
+    }
+}
+
+@inline(always)
+pub fn Snapshot.file(s: Snapshot, id: u32) -> File {
+    let b = s.map.view_of()
+    let p = s.at[FILES] + id.to_u64() * 40
+    File {
+        path: std.bytes.load_u32_le(b, p), lo: std.bytes.load_u32_le(b, p + 4), hi: std.bytes.load_u32_le(b, p + 8),
+        lines: std.bytes.load_u32_le(b, p + 12),
+    }
+}
+
+/// The Git object id of a file's content.
+pub fn Snapshot.oid(s: Snapshot, file: u32) -> [u8] {
+    let p = s.at[FILES] + file.to_u64() * 40 + 16
+    s.map.view_of()[p..p + 20]
+}
+
+pub fn Snapshot.file_path(s: Snapshot, file: u32) -> [u8] { s.str(s.file(file).path) }
+
+/// First and last (exclusive) edge of a symbol: outgoing ones, or incoming ones for `incoming`.
+pub fn Snapshot.edge_range(s: Snapshot, id: u32, incoming: bool) -> (u64, u64) {
+    let part = if incoming { REV_OFFS } else { FWD_OFFS }
+    (s.word(part, id.to_u64()).to_u64(), s.word(part, id.to_u64() + 1).to_u64())
+}
+
+pub fn Snapshot.edge(s: Snapshot, i: u64, incoming: bool) -> Edge {
+    let p = s.at[if incoming { REV } else { FWD }] + i * 8
+    let kl = std.bytes.load_u32_le(s.map.view_of(), p + 4)
+    Edge { target: std.bytes.load_u32_le(s.map.view_of(), p), kind: kl >> 28, line: kl & 0x0FFFFFFF }
+}
+
+/// The first entry of a sorted hash index whose hash is at least `h`.
+priv fn Snapshot.lower_bound(s: Snapshot, part: u64, h: u64) -> u64 {
+    let b = s.map.view_of()
+    let lo: u64 = 0
+    let hi = s.count[part]
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if std.bytes.load_u64_le(b, s.at[part] + mid * 16) < h { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn Snapshot.entry(s: Snapshot, part: u64, i: u64) -> (u64, u32) {
+    let p = s.at[part] + i * 16
+    (std.bytes.load_u64_le(s.map.view_of(), p), std.bytes.load_u32_le(s.map.view_of(), p + 8))
+}
+
+pub fn Snapshot.find_file(s: Snapshot, path: [u8]) -> u32 {
+    let h = rgraphd.graph.fnv(rgraphd.graph.FNV_START, path)
+    let i = s.lower_bound(PATHS, h)
+    while i < s.count[PATHS] {
+        let (hash, id) = s.entry(PATHS, i)
+        if hash != h { break }
+        if std.bytes.eq(s.file_path(id), path) { return id }
+        i += 1
+    }
+    NONE
+}
+
+/// Every symbol with this name in any ASCII case; `name` is in lower case.
+pub fn Snapshot.named(s: Snapshot, name: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let h = rgraphd.graph.fnv(rgraphd.graph.FNV_START, name)
+    let i = s.lower_bound(NAMES, h)
+    while i < s.count[NAMES] {
+        let (hash, id) = s.entry(NAMES, i)
+        if hash != h { break }
+        let n = s.node(id).name
+        if std.bytes.eq(s.lower.view_of()[s.str_at(n)..s.str_at(n + 1)], name) { out.push(id) }
+        i += 1
+    }
+    out
+}
+
+/// The files that import `name`.
+pub fn Snapshot.importers(s: Snapshot, name: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let h = rgraphd.graph.fnv(rgraphd.graph.FNV_START, name)
+    let i = s.lower_bound(IMPORTS, h)
+    if i == s.count[IMPORTS] { return out }
+    let (hash, lo) = s.entry(IMPORTS, i)
+    if hash != h { return out }
+    let hi = if i + 1 < s.count[IMPORTS] { s.entry(IMPORTS, i + 1).1.to_u64() } else { s.count[IMPORTERS] }
+    for k in lo.to_u64()..hi { out.push(s.word(IMPORTERS, k)) }
+    out
+}
+
+/// Appends `<path>::<qualified name>`, the id that tools use.
+pub fn Snapshot.push_id(s: Snapshot, id: u32, mut out: std.bytes.Bytes) {
+    let n = s.node(id)
+    out.push_bytes(s.file_path(n.file))
+    out.push_str("::")
+    out.push_bytes(s.str(n.qual))
+}
+
+/// A symbol by `path::Name`, `repo/path::Name`, or just `Name`.
+pub fn Snapshot.resolve(s: Snapshot, id: [u8]) -> u32 {
+    let clean = s.strip_repo(id)
+    let sep = rgraphd.text.find(clean, rgraphd.text.R { lo: 0, hi: clean.len }, b"::")
+    if sep == clean.len {
+        let name = std.bytes.Bytes.with_capacity(clean.len)
+        for c in clean { name.push_byte(rgraphd.words.lower(c)) }
+        let found = s.named(name.view_of())
+        return if found.len() > 0 { found[0] } else { NONE }
+    }
+    let file = s.find_file(clean[0..sep])
+    if file == NONE { return NONE }
+    let qual = clean[sep + 2..clean.len]
+    let f = s.file(file)
+    for i in f.lo..f.hi {
+        let n = s.node(i)
+        if std.bytes.eq(s.str(n.qual), qual) || std.bytes.eq(s.str(n.name), qual) { return i }
+    }
+    NONE
+}
+
+/// `path` without a leading `<repo>/`.
+pub fn Snapshot.strip_repo(s: Snapshot, path: [u8]) -> [u8] {
+    let r: [u8] = s.repo
+    if path.len > r.len && path[r.len] == '/' && std.bytes.starts_with(path, r) { path[r.len + 1..path.len] } else { path }
+}
+
+pub fn kind_name(kind: u8) -> str {
+    match kind {
+        1 => "function", 2 => "method", 3 => "struct", 4 => "enum", 5 => "trait", 6 => "interface", 7 => "class",
+        8 => "module", 9 => "const", 10 => "type", 11 => "field", 12 => "macro", _ => "unknown",
+    }
+}
+
+pub fn edge_name(kind: u32) -> str {
+    match kind {
+        1 => "calls", 2 => "references", 3 => "implements", 4 => "overrides", 5 => "imports", _ => "contains",
+    }
+}

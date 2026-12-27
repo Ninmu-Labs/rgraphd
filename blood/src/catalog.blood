@@ -1,0 +1,120 @@
+/// The tools that agents see: name, what it does, and the arguments it takes (`+` marks one that
+/// is required).
+namespace rgraphd.catalog
+
+priv struct Tool { priv name: str, priv about: str, priv args: str }
+
+priv const EXPLORE_ARGS: str = "+task:string max_symbols:number token_budget:number repo:string path:string view:object"
+priv const SMART_CONTEXT_ARGS: str = "+task:string entry_point:string max_symbols:number token_budget:number repo:string path:string view:object"
+priv const FILES_ARGS: str = "+path:string offset:number limit:number max_chars:number compact:boolean physical_evidence:boolean repo:string view:object"
+priv const SYMS_ARGS: str = "+id:string depth:number limit:number detail:string direction:string context_lines:number exclude_tests:boolean compact:boolean group_by:string repo:string view:object"
+priv const SEARCH_SYMBOLS_ARGS: str = "+query:string kind:string path:string repo:string limit:number compact:boolean view:object"
+priv const SEARCH_TEXT_ARGS: str = "query:string regexp:boolean path:string repo:string limit:number view:object"
+priv const FIND_FILES_ARGS: str = "query:string glob:string fuzzy:boolean path:string repo:string limit:number view:object"
+priv const TOOL_PROFILE_ARGS: str = "tool:string"
+priv const TOOLS_SEARCH_ARGS: str = "query:string max_results:number"
+priv const OTHER_ARGS: str = "repo:string view:object"
+
+priv const TOOLS: [Tool; 21] = [
+    Tool { name: "explore", about: "Explore a task or question across the code graph and return ranked symbols with source", args: EXPLORE_ARGS },
+    Tool { name: "smart_context", about: "Assemble focused symbol source and neighbor context for a task", args: SMART_CONTEXT_ARGS },
+    Tool { name: "get_symbol", about: "Inspect a symbol node by ID (signature, location, callers/callees)", args: SYMS_ARGS },
+    Tool { name: "get_symbol_source", about: "Read source lines of a symbol node from disk", args: SYMS_ARGS },
+    Tool { name: "get_callers", about: "Traverse incoming callers of a function/method up to depth", args: SYMS_ARGS },
+    Tool { name: "get_call_chain", about: "Traverse outgoing callees of a function/method up to depth", args: SYMS_ARGS },
+    Tool { name: "find_usages", about: "Find all references and call sites of a symbol", args: SYMS_ARGS },
+    Tool { name: "find_implementations", about: "Find types implementing a trait or interface", args: SYMS_ARGS },
+    Tool { name: "find_overrides", about: "Find overridden or overriding methods", args: SYMS_ARGS },
+    Tool { name: "get_editing_context", about: "Return file symbols, external callers, and worktree diff summary", args: FILES_ARGS },
+    Tool { name: "search_symbols", about: "Search symbols by name, kind, path, or keywords", args: SEARCH_SYMBOLS_ARGS },
+    Tool { name: "search_text", about: "Full-text or regex search across active worktree blobs", args: SEARCH_TEXT_ARGS },
+    Tool { name: "find_files", about: "Find files by substring, glob, or fuzzy match", args: FIND_FILES_ARGS },
+    Tool { name: "get_file_summary", about: "List symbols and signatures in a source file", args: FILES_ARGS },
+    Tool { name: "get_repo_outline", about: "Return top-level directory and symbol counts per repository", args: OTHER_ARGS },
+    Tool { name: "get_dependencies", about: "Traverse outgoing dependencies of a symbol", args: SYMS_ARGS },
+    Tool { name: "get_dependents", about: "Traverse incoming dependents of a symbol", args: SYMS_ARGS },
+    Tool { name: "read_file", about: "Read lines of a file from disk with optional line range and digest", args: FILES_ARGS },
+    Tool { name: "graph_stats", about: "Return graph counts and daemon resource telemetry (RSS, disk, dedup, cache)", args: OTHER_ARGS },
+    Tool { name: "tool_profile", about: "Report enabled status and scope for navigation tools", args: TOOL_PROFILE_ARGS },
+    Tool { name: "tools_search", about: "Search available MCP tool schemas by keyword", args: TOOLS_SEARCH_ARGS },
+]
+
+priv fn pair(mut o: std.bytes.Bytes, key: str, value: str) {
+    std.json.push_str(mut o, key)
+    o.push_byte(':')
+    std.json.push_str(mut o, value)
+}
+
+/// The answer to `tools/list`.
+pub fn list() -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    o.push_str("{\"tools\":[")
+    for i in 0..21 {
+        let t = TOOLS[i]
+        o.push_str(if i > 0 { ",{" } else { "{" })
+        pair(mut o, "description", t.about)
+        o.push_str(",\"inputSchema\":{\"properties\":{")
+        let args: Vec<str> = []
+        for a in std.text.split_views(t.args, " ") { args.push(a.to_owned()) }
+        args.sort_by() { a, b => std.text.cmp(bare(a), bare(b)) }
+        let need = ""
+        for j in 0..args.len() {
+            let name = bare(args[j])
+            let colon = std.bytes.find_byte(name, 0, name.len(), ':')
+            if j > 0 { o.push_byte(',') }
+            std.json.push_str(mut o, name[0..colon])
+            o.push_str(":{")
+            pair(mut o, "type", name[colon + 1..name.len()])
+            o.push_byte('}')
+            if args[j].starts_with("+") { need = name[0..colon].clone() }
+        }
+        o.push_str("},\"required\":[")
+        if !need.is_empty() { std.json.push_str(mut o, need) }
+        o.push_str("],\"type\":\"object\"},")
+        pair(mut o, "name", t.name)
+        o.push_byte('}')
+    }
+    o.push_str("]}")
+    o
+}
+
+priv fn bare(a: str) -> str { if a.starts_with("+") { a[1..a.len()].clone() } else { a.clone() } }
+
+/// Writes the fields of `tool_profile`'s answer.
+pub fn profile(only: Option<str>, mut o: std.bytes.Bytes) {
+    pair(mut o, "profile", "nav")
+    o.push_str(",\"tools\":[")
+    let first = true
+    for t in TOOLS {
+        if only is .Some(n) && n != t.name { continue }
+        o.push_str(if first { "{" } else { ",{" })
+        first = false
+        pair(mut o, "description", t.about)
+        o.push_str(",\"enabled\":true,")
+        pair(mut o, "name", t.name)
+        o.push_byte(',')
+        pair(mut o, "scope", "nav")
+        o.push_byte('}')
+    }
+    o.push_byte(']')
+}
+
+/// Writes the fields of `tools_search`'s answer.
+pub fn search(query: Option<str>, most: u64, mut o: std.bytes.Bytes) {
+    let q = if query is .Some(t) { std.text.ascii_lower_str(t) } else { "" }
+    let found = std.bytes.Bytes.new()
+    let count: u64 = 0
+    for t in TOOLS {
+        if count == std.num.clamp(most, 1, 21) { break }
+        if !q.is_empty() && !t.name.contains(q) && !std.text.ascii_lower_str(t.about).contains(q) { continue }
+        found.push_str(if count > 0 { ",{" } else { "{" })
+        pair(mut found, "description", t.about)
+        found.push_byte(',')
+        pair(mut found, "name", t.name)
+        found.push_byte('}')
+        count += 1
+    }
+    o.push_str("\"count\":$count,\"tools\":[")
+    o.push_bytes(found)
+    o.push_byte(']')
+}
