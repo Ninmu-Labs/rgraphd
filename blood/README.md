@@ -1,8 +1,9 @@
 # rgraphd in Blood
 
-A version of rgraphd written in [Blood](https://blood-lang.org/). It indexes the same languages,
-writes byte-identical graph snapshots and answers the same 21 MCP tools as the Rust build in
-[`../crates`](../crates). tree-sitter and its grammars are the same C sources in both.
+A version of rgraphd written in [Blood](https://blood-lang.org/). It indexes the same languages and
+answers the same 21 MCP tools as the Rust build in [`../crates`](../crates), but finds more callers,
+finds the code for a task more often, and says more in each answer. tree-sitter and its grammars are
+the same C sources in both.
 
 ## Build and run
 
@@ -25,55 +26,109 @@ when there is none. `rgraphd --help` lists the other commands.
 Data goes to `$RGRAPHD_DIR` or `~/.cache/rgraphd`. The two builds use different files there, so give
 each its own directory.
 
+## Accuracy
+
+**Who calls a function**, checked with `tools/callers.py` against what rust-analyzer, scip-go and
+scip-typescript say, on random functions of three private repositories. "Found" is the share of call
+sites that lie in a caller the tool names; "right" is the share of named callers that do call it; F1
+combines the two. The functions are the same for each tool.
+
+| | Functions | This build: found / right / F1 | Rust build | Gortex 0.64.11 |
+|---|---:|---:|---:|---:|
+| Rust | 150 | 88.9 / 97.3 / **92.9** | 46.4 / 63.5 / 53.6 | 69.0 / 75.4 / 72.0 |
+| Go | 150 | 98.4 / 100.0 / **99.2** | 45.3 / 99.8 / 62.3 | 90.3 / 92.0 / 91.1 |
+| TypeScript | 198 | 99.0 / 100.0 / **99.5** | 38.1 / 93.1 / 54.1 | 95.4 / 98.2 / 96.8 |
+
+A few functions with many callers weigh a lot in these numbers. Averaged per function instead, Rust
+is closer: 94.9 here and 91.5 for Gortex, with no mistake at all in 86% and 83% of functions.
+
+**Which files a task is about**, from 120 commits of the same repositories: the subject is the task,
+the code files that it changed are the right answers.
+
+| `explore` | This build | Rust build | Gortex 0.64.11 |
+|---|---:|---:|---:|
+| Right files among the first ten | **64.9%** | 25.5% | 36.3% |
+| First file is right | **45.8%** | 26.7% | 20.0% |
+| Time per task | 5 ms | 18 ms | 460 ms |
+
+With room for 40 symbols and 12,000 tokens Gortex finds 38.5%.
+
+What to keep in mind:
+
+- The resolver was developed on these repositories. The Rust and Go functions above were drawn
+  afterwards, so few had been seen; the TypeScript project has only 198, all of which had. The ranking was tuned on
+  120 other commits, but one setting (how many files to read) was chosen with both halves in view.
+- Gortex may have run without its embedding model, whose download was blocked on the test machine.
+- Python, JavaScript, Elixir and Blood are not measured, only tested.
+- Rust calls on values whose type only the compiler can tell are left out rather than guessed. They
+  show up as `possible_callers` where the name fits.
+
+## What answers say
+
+Beyond the Rust build's fields, which are all still there:
+
+- each caller, callee and usage with its line of code, and whether the link is `exact` or `inferred`;
+- whole signatures, comments, members, callers and callees of symbols, and whether they are tests;
+- for a file: its imports, caller counts, and the tests that use it;
+- for a task: documents that fit, callers by file, files to edit, and tests;
+- for a repository: languages, entry points, and the symbols and files used most.
+
+All text files are searchable, not only code. Gortex knows many more languages than the eight here.
+
 ## Compared with the Rust build
 
 Measured with `tools/bench.py` on 4 virtual CPUs (Xeon, 2.3 GHz) and 16 GB, two indexing threads,
-taking turns, on three private repositories (2,443 files, 55,050 symbols, 155,753 edges). Medians of
-5 indexing runs and 140 calls per tool. No profile-guided optimization on either side.
+taking turns, on three private repositories. Medians of 5 indexing runs and 140 calls per tool. No
+profile-guided optimization on either side. This build reads 5,830 files (all text) into 87,203
+symbols and about 240,000 edges, the Rust build 2,443 files (code) into 55,050 symbols and 155,753
+edges.
 
 | | Rust | Blood | Less |
 |---|---:|---:|---:|
-| Index all three, no daemon | 7.01 s | 3.51 s | 50% |
-| Index all three, in the daemon | 7.23 s | 3.92 s | 46% |
-| Memory after indexing | 234 MB | 106 MB | 55% |
-| Peak memory while indexing | 236 MB | 249 MB | -5% |
-| Disk | 139 MB | 99 MB | 29% |
-| `explore` | 13.65 ms | 2.79 ms | 80% |
-| `smart_context` | 12.84 ms | 2.60 ms | 80% |
-| `search_symbols`, one word | 7.26 ms | 1.40 ms | 81% |
-| `search_text` | 1.04 ms | 0.29 ms | 72% |
-| `get_callers` | 0.060 ms | 0.045 ms | 25% |
+| Index all three, no daemon | 6.56 s | 3.66 s | 44% |
+| Index all three, in the daemon | 6.36 s | 4.26 s | 33% |
+| Memory after indexing | 249 MB | 138 MB | 45% |
+| Peak memory while indexing | 252 MB | 204 MB | 19% |
+| Disk | 138 MB | 131 MB | 6% |
+| `explore` | 13.67 ms | 6.13 ms | 55% |
+| `smart_context` | 13.27 ms | 5.97 ms | 55% |
+| `search_symbols`, one word | 7.09 ms | 0.19 ms | 97% |
+| `search_symbols`, three words | 7.32 ms | 6.87 ms | 6% |
+| `search_text` | 0.95 ms | 0.27 ms | 72% |
+| `get_callers` | 0.061 ms | 0.054 ms | 11% |
+| `find_usages` | 0.051 ms | 0.048 ms | 5% |
 
-The machine is shared and its speed varies: an earlier run gave 5.42 s and 2.92 s (46% less), and
-5.28 s and 3.16 s (40% less) in the daemon. The smallest calls mostly measure the socket.
+The other tools take 12% to 62% less. The machine is shared and its speed varies from run to run, so
+differences of a few percent mean little. The smallest calls mostly measure the socket.
 
 Many agents at once, each making about one call a second for 12 seconds, on this repository. No
 errors on either side:
 
-| | Rust p50 / p95 | Blood p50 / p95 |
+| | Rust p50 / p95, peak memory | Blood p50 / p95, peak memory |
 |---|---:|---:|
-| 1,000 agents in one checkout | 0.33 / 0.94 ms | 0.19 / 0.34 ms |
-| 200 agents, each in its own worktree | 3.37 / 27.36 ms | 0.35 / 9.79 ms |
+| 1,000 agents in one checkout | 0.35 / 0.95 ms, 105 MB | 0.22 / 0.36 ms, 60 MB |
+| 200 agents, each in its own worktree | 3.57 / 22.59 ms, 161 MB | 0.38 / 10.59 ms, 72 MB |
 
 ### Where the time went
 
-About 80% of indexing is tree-sitter's C code, so most of the gain comes from how `c/tree_sitter.c`
-compiles it, and the Rust build could do the same:
+Most of indexing is tree-sitter's C code, which `c/tree_sitter.c` compiles differently here:
 
 - a small allocator per thread instead of `malloc` for each tree node;
 - plain instead of atomic reference counts, as no tree leaves its thread;
 - adding positions field by field, which avoids a store-forwarding stall in the parser's hot loop.
 
-The rest: files are read from Git once for both the graph and the text index, the graph and the text
-index are written at the same time, and symbol search scans one lower-cased block of names.
+That is only part of the gain: the same changes in the Rust build saved 6% without a daemon and 16%
+in one, and took 14% more memory. The rest is in how the work is arranged. Files are read from Git
+once for both the graph and the text index, their texts go to disk while they are read, the graph
+and the text index are finished at the same time, and symbol search scans one lower-cased block of
+names.
 
 ### Different on purpose
 
 - Edits in a worktree show up within 2 seconds. The Rust build keeps its first view of a worktree
   until the indexed commit changes, nobody has asked for it for 10 minutes, or 16 others push it out.
 - `search_text` also finds text in a worktree's changed files.
-- Equal scores come in a fixed order. In the Rust build that order is arbitrary, and
-  `external_callers` in `get_editing_context` changes from one start to the next.
+- Equal scores come in a fixed order, which the Rust build leaves open.
 - `graph_stats` reports `facts_bytes` and `text_bytes` instead of `redb_bytes` and `tantivy_bytes`,
   and current instead of peak memory.
 - `find_files` uses Blood's glob rules.
@@ -84,12 +139,15 @@ index are written at the same time, and symbol search scans one lower-cased bloc
 
 ## Checking it
 
-`tools/parity.py RUST_DIR BLOOD_DIR` asks two running daemons the same questions and compares the
-answers. The last two runs made 5,375 calls: 4,642 answers were identical, 733 had the same content
-with equal scores in another order (or cut at a limit among them), and none differed otherwise.
+`blood test` compares the tree reader with tree-sitter's API on every grammar, and checks who calls
+what in small projects, task search, the cache, the text index and worktree changes.
 
-`blood test` compares the tree reader with tree-sitter's API on every grammar, and checks indexing,
-resolution, the cache, the text index and worktree changes.
+`tools/callers.py` measures callers against a compiler's index, as above. `tools/parity.py RUST_DIR
+BLOOD_DIR` asks two running daemons the same questions and reports any field that the Rust build's
+answers have and these lack; its last run made 2,649 calls and found none.
+
+The parser was also run on about 145,000 damaged pieces of source code, after an earlier round had
+found a crash.
 
 ## Layout
 
@@ -97,9 +155,11 @@ resolution, the cache, the text index and worktree changes.
 |---|---|
 | `src/ts`, `grammar`, `parse` | reading tree-sitter's trees, and what to take from each language |
 | `src/facts`, `cache` | what one file contributes, kept on disk by content |
+| `src/infer`, `link` | notes on types, and which symbol a name means |
 | `src/graph`, `snap` | building and reading the snapshot |
 | `src/words` | the full-text index |
 | `src/index`, `overlay` | indexing `HEAD`, and what a worktree changes |
+| `src/task` | finding the code for a task |
 | `src/query`, `catalog` | the tools |
 | `src/daemon`, `client`, `mcp`, `main` | the service and the command line |
 | `c/` | memory loads for `src/ts`, and tree-sitter's build |
