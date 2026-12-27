@@ -70,7 +70,7 @@ index are written at the same time, and symbol search scans one lower-cased bloc
 ### Different on purpose
 
 - Edits in a worktree show up within 2 seconds. The Rust build keeps its first view of a worktree
-  until nobody has asked for it for 10 minutes, or 16 others push it out.
+  until the indexed commit changes, nobody has asked for it for 10 minutes, or 16 others push it out.
 - `search_text` also finds text in a worktree's changed files.
 - Equal scores come in a fixed order. In the Rust build that order is arbitrary, and
   `external_callers` in `get_editing_context` changes from one start to the next.
