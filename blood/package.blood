@@ -1,0 +1,35 @@
+/// `rgraphd`, the code graph for AI agents, written in Blood.
+///
+/// tree-sitter and the grammars are the same C sources, at the same versions, that the Rust build
+/// links. `./fetch-grammars.sh` puts them in `vendor/`.
+Package {
+    name: "rgraphd"
+    src: "src"
+    entry: "rgraphd.main.main"
+    deps: [Dep { name: "git", source: .Blood, caps: [.Env, .Fs] }]
+    // The Git package uses these two for its own file access and diffs.
+    grants: [
+        Grant { via: ["git", "diff"], allow_ffi: true, allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"] }
+        Grant { via: ["git", "walk"], caps: [.Env, .Fs], allow_ffi: true }
+    ]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    ffi: Ffi {
+        symbols: ["ts_*", "tree_sitter_*", "rg_*"]
+        common: Link {
+            c_sources: [
+                "c/mem.c",
+                "vendor/tree-sitter/src/lib.c",
+                "vendor/tree-sitter-rust/src/parser.c", "vendor/tree-sitter-rust/src/scanner.c",
+                "vendor/tree-sitter-go/src/parser.c",
+                "vendor/tree-sitter-typescript/typescript/src/parser.c", "vendor/tree-sitter-typescript/typescript/src/scanner.c",
+                "vendor/tree-sitter-typescript/tsx/src/parser.c", "vendor/tree-sitter-typescript/tsx/src/scanner.c",
+                "vendor/tree-sitter-javascript/src/parser.c", "vendor/tree-sitter-javascript/src/scanner.c",
+                "vendor/tree-sitter-python/src/parser.c", "vendor/tree-sitter-python/src/scanner.c",
+                "vendor/tree-sitter-elixir/src/parser.c", "vendor/tree-sitter-elixir/src/scanner.c",
+                "vendor-blood/src/parser.c", "vendor-blood/src/scanner.c",
+            ]
+            include_dirs: ["vendor/tree-sitter-typescript/typescript/src", "vendor/tree-sitter/include", "vendor/tree-sitter/src"]
+            c_flags: ["-O3", "-std=c11", "-D_DEFAULT_SOURCE", "-D_POSIX_C_SOURCE=200112L", "-w"]
+        }
+    }
+}

@@ -1,0 +1,181 @@
+/// Byte-range helpers with the same rules as the Rust `str` methods the extractor was written with.
+namespace rgraphd.text
+
+/// A byte range of the source being read.
+@derive(Copy)
+pub struct R { pub lo: u64, pub hi: u64 }
+
+pub const EMPTY: R = R { lo: 0, hi: 0 }
+
+@inline(always) pub fn R.len(r: R) -> u64 { r.hi - r.lo }
+@inline(always) pub fn R.empty(r: R) -> bool { r.hi == r.lo }
+
+/// Length of the white space character that starts at `i`, or 0.
+priv fn ws_at(s: [u8], i: u64, hi: u64) -> u64 {
+    let c = s[i]
+    if c == ' ' || (c >= 9 && c <= 13) { return 1 }
+    if c < 0x80 { return 0 }
+    if c == 0xC2 && i + 1 < hi && (s[i + 1] == 0x85 || s[i + 1] == 0xA0) { return 2 }
+    if i + 2 < hi {
+        let b = s[i + 1]
+        let d = s[i + 2]
+        if c == 0xE1 && b == 0x9A && d == 0x80 { return 3 }
+        if c == 0xE3 && b == 0x80 && d == 0x80 { return 3 }
+        if c == 0xE2 && b == 0x80 && ((d >= 0x80 && d <= 0x8A) || d == 0xA8 || d == 0xA9 || d == 0xAF) { return 3 }
+        if c == 0xE2 && b == 0x81 && d == 0x9F { return 3 }
+    }
+    0
+}
+
+pub fn is_ws(s: [u8], i: u64, hi: u64) -> bool { ws_at(s, i, hi) > 0 }
+
+pub fn trim_start(s: [u8], r: R) -> R {
+    let lo = r.lo
+    while lo < r.hi {
+        let n = ws_at(s, lo, r.hi)
+        if n == 0 { break }
+        lo += n
+    }
+    R { lo: lo, hi: r.hi }
+}
+
+pub fn trim_end(s: [u8], r: R) -> R {
+    let hi = r.hi
+    while hi > r.lo {
+        if s[hi - 1] < 0x80 {
+            if ws_at(s, hi - 1, hi) == 0 { break }
+            hi -= 1
+        } else if hi >= r.lo + 2 && ws_at(s, hi - 2, hi) == 2 {
+            hi -= 2
+        } else if hi >= r.lo + 3 && ws_at(s, hi - 3, hi) == 3 {
+            hi -= 3
+        } else {
+            break
+        }
+    }
+    R { lo: r.lo, hi: hi }
+}
+
+pub fn trim(s: [u8], r: R) -> R { trim_end(s, trim_start(s, r)) }
+
+pub fn is(s: [u8], r: R, lit: [u8]) -> bool { r.len() == lit.len && std.bytes.eq(s[r.lo..r.hi], lit) }
+
+pub fn starts(s: [u8], r: R, lit: [u8]) -> bool { r.len() >= lit.len && std.bytes.eq(s[r.lo..r.lo + lit.len], lit) }
+
+pub fn ends(s: [u8], r: R, lit: [u8]) -> bool { r.len() >= lit.len && std.bytes.eq(s[r.hi - lit.len..r.hi], lit) }
+
+/// Where `lit` first starts in `r`, or `r.hi`.
+pub fn find(s: [u8], r: R, lit: [u8]) -> u64 {
+    if r.len() < lit.len { return r.hi }
+    std.bytes.find(s, r.lo, r.hi, lit)
+}
+
+pub fn has(s: [u8], r: R, lit: [u8]) -> bool { find(s, r, lit) < r.hi }
+
+pub fn find_byte(s: [u8], r: R, c: u8) -> u64 { std.bytes.find_byte(s, r.lo, r.hi, c) }
+
+/// Where the last `c` is in `r`, or `r.hi`.
+pub fn rfind_byte(s: [u8], r: R, c: u8) -> u64 {
+    let i = r.hi
+    while i > r.lo {
+        i -= 1
+        if s[i] == c { return i }
+    }
+    r.hi
+}
+
+/// Where the last `::` starts in `r`, or `r.hi`.
+pub fn rfind_colons(s: [u8], r: R) -> u64 {
+    let i = r.hi
+    while i > r.lo + 1 {
+        i -= 1
+        if s[i] == ':' && s[i - 1] == ':' { return i - 1 }
+    }
+    r.hi
+}
+
+/// `r` up to the first `c`.
+pub fn before(s: [u8], r: R, c: u8) -> R { R { lo: r.lo, hi: find_byte(s, r, c) } }
+
+/// Where the identifier characters that start at `lo` stop. Letters and digits of any script count.
+pub fn ident_end(s: [u8], lo: u64, hi: u64) -> u64 {
+    let i = lo
+    while i < hi {
+        let n = ident_at(s, i, hi)
+        if n == 0 { break }
+        i += n
+    }
+    i
+}
+
+/// Length of the letter, digit or `_` at `i`, or 0.
+pub fn ident_at(s: [u8], i: u64, hi: u64) -> u64 {
+    let c = s[i]
+    if c < 0x80 {
+        return if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' { 1 } else { 0 }
+    }
+    let d = std.bytes.decode_utf8_at(s[i..hi], 0) catch { _ => return 0 }
+    if std.text.is_alphanumeric(d.c) { d.len } else { 0 }
+}
+
+/// How many bytes the character that starts with `c` has.
+pub fn char_len(c: u8) -> u64 { if c < 0xC0 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 } }
+
+/// Whether `r` starts with an upper case letter.
+pub fn starts_upper(s: [u8], r: R) -> bool {
+    if r.empty() { return false }
+    let c = s[r.lo]
+    if c < 0x80 { return c >= 'A' && c <= 'Z' }
+    let d = std.bytes.decode_utf8_at(s[r.lo..r.hi], 0) catch { _ => return false }
+    std.text.is_alphabetic(d.c) && std.text.lower_char(d.c) != d.c
+}
+
+/// `a::b::&mut C<T>` -> `C`.
+pub fn last_ident(s: [u8], r: R) -> R {
+    let base = trim(s, before(s, r, '<'))
+    let at = rfind_colons(s, base)
+    if at < base.hi { base.lo = at + 2 }
+    while base.lo < base.hi && s[base.lo] == '&' { base.lo += 1 }
+    while starts(s, base, b"mut ") { base.lo += 4 }
+    trim(s, base)
+}
+
+@derive(Copy)
+pub struct Callee { pub target: R, pub qual: Option<R> }
+
+/// `a.b::f<T>` -> (`f`, `b`); `recv.f` -> (`f`, `recv`); `self.f` -> `f` alone.
+pub fn split_callee(s: [u8], r: R) -> Callee {
+    let t = trim(s, r)
+    let at = rfind_colons(s, t)
+    if at < t.hi {
+        return Callee {
+            target: trim(s, before(s, R { lo: at + 2, hi: t.hi }, '<')),
+            qual: .Some(last_ident(s, R { lo: t.lo, hi: at })),
+        }
+    }
+    let dot = rfind_byte(s, t, '.')
+    if dot < t.hi {
+        let lo = dot
+        while lo > t.lo && s[lo - 1] != '.' && s[lo - 1] != '(' && s[lo - 1] != ' ' { lo -= 1 }
+        let q = trim(s, R { lo: lo, hi: dot })
+        let known = !q.empty() && !is(s, q, b"self") && !is(s, q, b"this")
+        return Callee {
+            target: trim(s, before(s, R { lo: dot + 1, hi: t.hi }, '<')),
+            qual: if known { .Some(q) } else { .None },
+        }
+    }
+    Callee { target: trim(s, before(s, t, '<')), qual: .None }
+}
+
+/// The parts of `r` between `c`s.
+pub fn split(s: [u8], r: R, c: u8) -> Vec<R> {
+    let out: Vec<R> = []
+    let lo = r.lo
+    while true {
+        let at = std.bytes.find_byte(s, lo, r.hi, c)
+        out.push(R { lo: lo, hi: at })
+        if at >= r.hi { return out }
+        lo = at + 1
+    }
+    out
+}

@@ -1,0 +1,287 @@
+/// The languages, and which of their node kinds the extractor looks at.
+namespace rgraphd.grammar
+
+pub const RUST: u8 = 1
+pub const GO: u8 = 2
+pub const TYPESCRIPT: u8 = 3
+pub const TSX: u8 = 4
+pub const JAVASCRIPT: u8 = 5
+pub const PYTHON: u8 = 6
+pub const ELIXIR: u8 = 7
+pub const BLOOD: u8 = 8
+
+pub fn lang_name(l: u8) -> str {
+    match l {
+        1 => "rust", 2 => "go", 3 => "typescript", 4 => "tsx", 5 => "javascript",
+        6 => "python", 7 => "elixir", 8 => "blood", _ => "",
+    }
+}
+
+/// The language of a path by its extension, or 0.
+pub fn lang_of(path: str) -> u8 {
+    let p: [u8] = path
+    let dot = p.len
+    while dot > 0 && p[dot - 1] != '.' && p[dot - 1] != '/' { dot -= 1 }
+    // `.rs` alone is a hidden file without an extension.
+    if dot < 2 || p[dot - 1] != '.' || p[dot - 2] == '/' { return 0 }
+    match path[dot..p.len] {
+        "rs" => RUST,
+        "go" => GO,
+        "ts" | "mts" | "cts" => TYPESCRIPT,
+        "tsx" => TSX,
+        "js" | "mjs" | "cjs" | "jsx" => JAVASCRIPT,
+        "py" => PYTHON,
+        "ex" | "exs" => ELIXIR,
+        "blood" => BLOOD,
+        _ => 0,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Other
+    Comment
+    Attribute
+    Function
+    Method
+    Struct
+    Enum
+    Trait
+    TypeAlias
+    Const
+    Macro
+    Module
+    Impl
+    Use
+    Let
+    Call
+    MacroCall
+    TypeName
+    Visibility
+    Param
+    SelfParam
+    TypeSpec
+    StructType
+    InterfaceType
+    ImportSpec
+    Class
+    Interface
+    Declarator
+    Closure
+    Import
+    Export
+    Identifier
+    ImportSpecifier
+    ImportGroup
+    Arguments
+    Namespace
+    Test
+    Service
+    Layer
+    Bundle
+    Construct
+    Path
+    TypePath
+    Clause
+    Question
+    Derive
+}
+
+priv fn kind_of(lang: u8, name: str) -> Kind {
+    match name {
+        "line_comment" | "block_comment" | "comment" | "doc_comment" => return .Comment,
+        "attribute_item" => return .Attribute,
+        _ => {},
+    }
+    if lang == RUST {
+        match name {
+            "function_item" | "function_signature_item" => .Function,
+            "struct_item" => .Struct,
+            "enum_item" => .Enum,
+            "trait_item" => .Trait,
+            "type_item" => .TypeAlias,
+            "const_item" | "static_item" => .Const,
+            "macro_definition" => .Macro,
+            "mod_item" => .Module,
+            "impl_item" => .Impl,
+            "use_declaration" => .Use,
+            "let_declaration" => .Let,
+            "call_expression" => .Call,
+            "macro_invocation" => .MacroCall,
+            "type_identifier" => .TypeName,
+            "visibility_modifier" => .Visibility,
+            "parameter" => .Param,
+            "self_parameter" => .SelfParam,
+            _ => .Other,
+        }
+    } else if lang == GO {
+        match name {
+            "function_declaration" => .Function,
+            "method_declaration" => .Method,
+            "type_spec" => .TypeSpec,
+            "struct_type" => .StructType,
+            "interface_type" => .InterfaceType,
+            "import_spec" => .ImportSpec,
+            "call_expression" => .Call,
+            "type_identifier" => .TypeName,
+            _ => .Other,
+        }
+    } else if lang == TYPESCRIPT || lang == TSX || lang == JAVASCRIPT {
+        match name {
+            "function_declaration" | "generator_function_declaration" => .Function,
+            "method_definition" => .Method,
+            "class_declaration" | "abstract_class_declaration" => .Class,
+            "interface_declaration" => .Interface,
+            "type_alias_declaration" => .TypeAlias,
+            "enum_declaration" => .Enum,
+            "variable_declarator" => .Declarator,
+            "arrow_function" | "function_expression" => .Closure,
+            "import_statement" => .Import,
+            "export_statement" => .Export,
+            "call_expression" => .Call,
+            "identifier" => .Identifier,
+            "import_specifier" => .ImportSpecifier,
+            "import_clause" | "named_imports" | "namespace_import" => .ImportGroup,
+            _ => .Other,
+        }
+    } else if lang == PYTHON {
+        match name {
+            "function_definition" => .Function,
+            "class_definition" => .Class,
+            "import_statement" | "import_from_statement" => .Import,
+            "call" => .Call,
+            _ => .Other,
+        }
+    } else if lang == ELIXIR {
+        match name { "call" => .Call, "arguments" => .Arguments, _ => .Other }
+    } else {
+        match name {
+            "fn_item" => .Function,
+            "struct_item" => .Struct,
+            "enum_item" => .Enum,
+            "trait_item" => .Trait,
+            "service_item" => .Service,
+            "layer_item" => .Layer,
+            "bundle_item" => .Bundle,
+            "type_item" => .TypeAlias,
+            "const_item" => .Const,
+            "namespace_item" => .Namespace,
+            "test_item" => .Test,
+            "impl_item" => .Impl,
+            "let_statement" => .Let,
+            "call_expr" | "generic_call_expr" => .Call,
+            "construct_expr" => .Construct,
+            "path" => .Path,
+            "type_path" => .TypePath,
+            "needs_clause" | "fails_clause" => .Clause,
+            "question_expr" => .Question,
+            "visibility" => .Visibility,
+            "parameter" => .Param,
+            "attribute" => .Derive,
+            _ => .Other,
+        }
+    }
+}
+
+/// Field ids; 0 where the language has no such field.
+@derive(Copy)
+pub struct Fields {
+    pub name: u16
+    pub ret: u16
+    pub typ: u16
+    pub trait_: u16
+    pub pattern: u16
+    pub value: u16
+    pub function: u16
+    pub macro_: u16
+    pub type_params: u16
+    pub params: u16
+    pub receiver: u16
+    pub path: u16
+    pub source: u16
+    pub target: u16
+    pub service: u16
+}
+
+pub struct Grammar {
+    pub lang: u8
+    pub ptr: u64
+    pub aliases: rgraphd.ts.Aliases
+    pub kinds: Vec<Kind>
+    pub named: Vec<bool>
+    pub f: Fields
+}
+
+priv fn field(ptr: u64, name: [u8]) -> u16 needs { rgraphd.ts.C } { rgraphd.ts.C.field_id(ptr, name, name.len.to_u32()) }
+
+/// Loads the tables of `lang`.
+pub fn load(lang: u8) -> Grammar needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    let ptr = match lang {
+        1 => rgraphd.ts.C.lang_rust(),
+        2 => rgraphd.ts.C.lang_go(),
+        3 => rgraphd.ts.C.lang_typescript(),
+        4 => rgraphd.ts.C.lang_tsx(),
+        5 => rgraphd.ts.C.lang_javascript(),
+        6 => rgraphd.ts.C.lang_python(),
+        7 => rgraphd.ts.C.lang_elixir(),
+        _ => rgraphd.ts.C.lang_blood(),
+    }
+    let kinds: Vec<Kind> = []
+    let named: Vec<bool> = []
+    for i in 0..rgraphd.ts.C.symbol_count(ptr) {
+        let k: Kind = .Other
+        if rgraphd.ts.C.symbol_name(ptr, i.to_u16()) is .Some(c) {
+            let name = c.to_str() catch { _ => "" }
+            k = kind_of(lang, name)
+        }
+        kinds.push(k)
+        named.push(rgraphd.ts.C.symbol_type(ptr, i.to_u16()) == 0)
+    }
+    Grammar {
+        lang: lang, ptr: ptr, aliases: rgraphd.ts.Aliases.of(ptr), kinds: kinds, named: named,
+        f: Fields {
+            name: field(ptr, b"name"), ret: if lang == BLOOD { field(ptr, b"return") } else { field(ptr, b"return_type") },
+            typ: field(ptr, b"type"), trait_: field(ptr, b"trait"), pattern: field(ptr, b"pattern"),
+            value: field(ptr, b"value"), function: field(ptr, b"function"), macro_: field(ptr, b"macro"),
+            type_params: field(ptr, b"type_parameters"), params: field(ptr, b"parameters"),
+            receiver: field(ptr, b"receiver"), path: field(ptr, b"path"), source: field(ptr, b"source"),
+            target: field(ptr, b"target"), service: field(ptr, b"service"),
+        },
+    }
+}
+
+/// The kind of a node. Error nodes have symbols past the end of the table.
+@inline(always)
+pub fn Grammar.kind(g: Grammar, n: rgraphd.ts.Node) -> Kind needs { rgraphd.ts.Mem } {
+    let s = n.symbol()
+    if s < g.kinds.len() { g.kinds[s] } else { .Other }
+}
+
+pub fn Grammar.is_named(g: Grammar, n: rgraphd.ts.Node) -> bool needs { rgraphd.ts.Mem } {
+    if n.alias != 0 { g.named[n.alias.to_u64()] } else { n.named_bit() }
+}
+
+pub fn is_builtin(lang: u8, s: [u8]) -> bool {
+    if s.len > 9 { return false }
+    let name = std.text.from_utf8_slice(s) catch { _ => return false }
+    if lang == RUST {
+        match name {
+            "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize"
+                | "f32" | "f64" | "bool" | "char" | "str" | "String" | "Vec" | "Option" | "Result" | "Box" | "Arc"
+                | "Rc" | "Self" | "HashMap" | "HashSet" | "BTreeMap" | "Path" | "PathBuf" => true,
+            _ => false,
+        }
+    } else if lang == GO {
+        match name {
+            "string" | "int" | "int8" | "int16" | "int32" | "int64" | "uint" | "uint8" | "uint16" | "uint32"
+                | "uint64" | "uintptr" | "float32" | "float64" | "bool" | "byte" | "rune" | "error" | "any" => true,
+            _ => false,
+        }
+    } else {
+        match name {
+            "bool" | "str" | "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f16" | "f32" | "f64"
+                | "Vec" | "Option" | "Result" | "Box" | "Map" | "Set" | "Self" => true,
+            _ => false,
+        }
+    }
+}

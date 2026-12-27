@@ -1,0 +1,1322 @@
+/// Turns a source file into `Facts`: symbols, imports, and references with the best guess at the
+/// receiver's type. The rules match `crates/rgraphd/src/parse.rs` line for line, so both builds
+/// write the same snapshots.
+namespace rgraphd.parse
+
+priv const LONGEST_NAME: u64 = 128
+
+/// Comments and attributes right before the current sibling.
+@derive(Copy)
+priv struct Pre { priv r: rgraphd.text.R, priv kind: rgraphd.grammar.Kind }
+
+/// A local variable and its type; both are ranges of `Walker.env_txt`. An empty type is unknown.
+@derive(Copy)
+priv struct Var { priv name_hi: u32, priv lo: u32, priv hi: u32 }
+
+/// What a node needs to know about the nodes above it.
+@derive(Copy)
+priv struct Frame {
+    priv pre: u64
+    priv up_pre: u64
+    priv parent: rgraphd.grammar.Kind
+    priv grand: rgraphd.grammar.Kind
+    priv in_test: bool
+}
+
+/// Parses files one after another. Each worker thread owns one.
+pub struct Walker {
+    priv parser: u64
+    priv current: u8
+    priv grammars: Vec<rgraphd.grammar.Grammar>
+    priv tree: u64
+    /// The file being read isn't valid UTF-8, so every piece of text needs its own check.
+    priv dirty: bool
+    priv f: rgraphd.facts.Facts
+    priv scope: Vec<u32>
+    priv parents: Vec<rgraphd.facts.Span>
+    priv pre: Vec<Pre>
+    priv env: Vec<Var>
+    priv env_base: u64
+    priv env_txt: std.bytes.Bytes
+}
+
+pub fn Walker.new() -> Walker needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    let gs: Vec<rgraphd.grammar.Grammar> = []
+    for l in 1..=8 { gs.push(rgraphd.grammar.load(l.to_u8())) }
+    Walker {
+        parser: rgraphd.ts.C.parser_new(), current: 0, grammars: gs, tree: 0, dirty: false,
+        f: rgraphd.facts.Facts {}, scope: [], parents: [], pre: [], env: [], env_base: 0,
+        env_txt: std.bytes.Bytes.new(),
+    }
+}
+
+pub fn Walker.close(mut w: Walker) needs { rgraphd.ts.C } {
+    if w.parser != 0 { rgraphd.ts.C.parser_delete(w.parser) }
+    w.parser = 0
+}
+
+priv fn Walker.parse(mut w: Walker, lang: u8, src: [u8]) -> u64 needs { rgraphd.ts.C } {
+    if w.current != lang {
+        if !rgraphd.ts.C.parser_set_language(w.parser, w.grammars[(lang - 1).to_u64()].ptr) { return 0 }
+        w.current = lang
+    }
+    rgraphd.ts.C.parse(w.parser, 0, src, src.len.to_u32())
+}
+
+/// Reads one file.
+pub fn Walker.extract(mut w: Walker, lang: u8, src: [u8]) -> rgraphd.facts.Facts needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    let lines = (std.bytes.count_byte(src, '\n') + 1).to_u32()
+    w.dirty = !is_utf8(src)
+    let tree = w.parse(lang, src)
+    let expanded: Option<Vec<u8>> = .None
+    if tree != 0 && lang == rgraphd.grammar.RUST && !w.dirty
+        && std.bytes.find(src, 0, src.len, b"macro_rules!") < src.len {
+        expanded = w.expand_macros(src, tree)
+        if expanded is .Some(_) { rgraphd.ts.C.tree_delete(tree) }
+    }
+    if expanded is .Some(text) {
+        tree = w.parse(lang, text)
+        w.walk(lang, text, tree)
+    } else {
+        w.walk(lang, src, tree)
+    }
+    w.f.lines = lines
+    std.mem.take(mut w.f)
+}
+
+priv fn is_utf8(s: [u8]) -> bool {
+    if std.bytes.find_non_ascii(s, 0, s.len) == s.len { return true }
+    let _ = std.bytes.validate_utf8(s) catch { _ => return false }
+    true
+}
+
+priv fn Walker.walk(mut w: Walker, lang: u8, src: [u8], tree: u64) needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    if tree == 0 { return }
+    w.tree = tree
+    w.scope.clear()
+    w.parents.clear()
+    w.pre.clear()
+    w.env.clear()
+    w.env_base = 0
+    w.env_txt.clear()
+    let root = rgraphd.ts.Node.from_c(rgraphd.ts.C.root(tree))
+    // Lend the tables out so that the walk can change `w` while it reads them.
+    let gs = std.mem.take(mut w.grammars)
+    let g: view rgraphd.grammar.Grammar = gs[(lang - 1).to_u64()]
+    let fr = Frame { pre: 0, up_pre: 0, parent: .Other, grand: .Other, in_test: false }
+    w.children(src, g, root, fr)
+    w.grammars = move gs
+    rgraphd.ts.C.tree_delete(tree)
+    w.tree = 0
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tree walk
+// ---------------------------------------------------------------------------------------------
+
+/// Visits the visible children of `n`. `fr` is the frame of `n` itself.
+priv fn Walker.children(mut w: Walker, src: [u8], g: rgraphd.grammar.Grammar, n: rgraphd.ts.Node, fr: Frame) needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    if !n.has_visible_children() { return }
+    let inner = Frame { pre: w.pre.len(), up_pre: fr.pre, parent: g.kind(n), grand: fr.parent, in_test: fr.in_test }
+    w.level(src, g, n, inner)
+    w.pre.truncate(inner.pre)
+}
+
+/// One level of the walk: children of a node that isn't visible itself belong to the same level.
+priv fn Walker.level(mut w: Walker, src: [u8], g: rgraphd.grammar.Grammar, n: rgraphd.ts.Node, fr: Frame) needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    let kids = n.kids(g.aliases)
+    while !kids.done() {
+        let c = kids.next()
+        if !c.visible() {
+            if c.has_visible_children() { w.level(src, g, c, fr) }
+            continue
+        }
+        let k = g.kind(c)
+        if k is .Other {
+            if !c.is_inline() { w.children(src, g, c, fr) }
+            w.pre.truncate(fr.pre)
+        } else {
+            w.visit(src, g, c, k, fr)
+            if k is .Comment || k is .Attribute {
+                w.pre.push(Pre { r: w.range(src, c), kind: k })
+            } else {
+                w.pre.truncate(fr.pre)
+            }
+        }
+    }
+}
+
+priv fn Walker.visit(mut w: Walker, src: [u8], g: rgraphd.grammar.Grammar, n: rgraphd.ts.Node, k: rgraphd.grammar.Kind, fr: Frame) needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    let done = match g.lang {
+        1 => w.rust(src, g, n, k, fr),
+        2 => w.go(src, g, n, k, fr),
+        3 | 4 | 5 => w.js(src, g, n, k, fr),
+        6 => w.python(src, g, n, k, fr),
+        7 => w.elixir(src, g, n, k, fr),
+        _ => w.blood(src, g, n, k, fr),
+    }
+    if !done { w.children(src, g, n, fr) }
+}
+
+/// The source text of a node; empty when it isn't valid UTF-8.
+@inline
+priv fn Walker.range(w: Walker, src: [u8], n: rgraphd.ts.Node) -> rgraphd.text.R needs { rgraphd.ts.Mem } {
+    let r = rgraphd.text.R { lo: n.byte.to_u64(), hi: n.end_byte().to_u64() }
+    if w.dirty && !is_utf8(src[r.lo..r.hi]) { return rgraphd.text.R { lo: r.lo, hi: r.lo } }
+    r
+}
+
+priv fn Walker.field(w: Walker, n: rgraphd.ts.Node, id: u16) -> Option<rgraphd.ts.Node> needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    if id == 0 { return .None }
+    let c = rgraphd.ts.C.child_by_field(n.to_c(w.tree), id)
+    if c.id == 0 { .None } else { .Some(rgraphd.ts.Node.from_c(c)) }
+}
+
+/// The text of a field, or `.None` when the node lacks it.
+priv fn Walker.field_text(w: Walker, src: [u8], n: rgraphd.ts.Node, id: u16) -> Option<rgraphd.text.R> needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    if w.field(n, id) is .Some(c) { .Some(w.range(src, c)) } else { .None }
+}
+
+/// The first visible child of kind `k`.
+priv fn child_of(g: rgraphd.grammar.Grammar, n: rgraphd.ts.Node, k: rgraphd.grammar.Kind) -> Option<rgraphd.ts.Node> needs { rgraphd.ts.Mem } {
+    let kids = n.kids(g.aliases)
+    while !kids.done() {
+        let c = kids.next()
+        if c.visible() {
+            if g.kind(c) == k { return .Some(c) }
+        } else if c.has_visible_children() {
+            let found = child_of(g, c, k)
+            if found is .Some(_) { return found }
+        }
+    }
+    .None
+}
+
+/// The first visible child that isn't punctuation.
+priv fn first_named(g: rgraphd.grammar.Grammar, n: rgraphd.ts.Node) -> Option<rgraphd.ts.Node> needs { rgraphd.ts.Mem } {
+    let kids = n.kids(g.aliases)
+    while !kids.done() {
+        let c = kids.next()
+        if c.visible() {
+            if g.is_named(c) { return .Some(c) }
+        } else if c.has_visible_children() {
+            let found = first_named(g, c)
+            if found is .Some(_) { return found }
+        }
+    }
+    .None
+}
+
+/// All visible children, in order.
+priv fn visible_children(g: rgraphd.grammar.Grammar, n: rgraphd.ts.Node, mut out: Vec<rgraphd.ts.Node>) needs { rgraphd.ts.Mem } {
+    let kids = n.kids(g.aliases)
+    while !kids.done() {
+        let c = kids.next()
+        if c.visible() { out.push(c) } else if c.has_visible_children() { visible_children(g, c, mut out) }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Building facts
+// ---------------------------------------------------------------------------------------------
+
+@inline(always) priv fn line_of(n: rgraphd.ts.Node) -> u32 { n.row + 1 }
+
+@inline(always)
+priv fn Walker.add(mut w: Walker, src: [u8], r: rgraphd.text.R) -> rgraphd.facts.Span { w.f.add(src[r.lo..r.hi]) }
+
+priv fn Walker.parent(w: Walker) -> rgraphd.facts.Span {
+    let n = w.parents.len()
+    if n == 0 { rgraphd.facts.NO_SPAN } else { w.parents[n - 1] }
+}
+
+/// The node's first line, without the `{` that opens its body, cut at 200 bytes.
+priv fn Walker.signature(mut w: Walker, src: [u8], n: rgraphd.ts.Node) -> rgraphd.facts.Span needs { rgraphd.ts.Mem } {
+    let r = rgraphd.text.before(src, w.range(src, n), '\n')
+    r = rgraphd.text.trim(src, r)
+    while !r.empty() && src[r.hi - 1] == '{' { r.hi -= 1 }
+    r = rgraphd.text.trim(src, r)
+    if r.len() <= 200 { return w.add(src, r) }
+    let hi = r.lo + 197
+    while (src[hi] & 0xC0) == 0x80 { hi -= 1 }
+    let s = w.add(src, rgraphd.text.R { lo: r.lo, hi: hi })
+    w.f.txt.push_str("...")
+    rgraphd.facts.Span { lo: s.lo, hi: s.hi + 3 }
+}
+
+/// Up to six comment lines right above, joined. Attributes in between don't count.
+priv fn Walker.doc(mut w: Walker, src: [u8], lo: u64, hi: u64) -> rgraphd.facts.Span {
+    let first = hi
+    let count: u64 = 0
+    let i = hi
+    while i > lo && count < 6 {
+        i -= 1
+        if w.pre[i].kind is .Attribute { continue }
+        let t = rgraphd.text.trim(src, w.pre[i].r)
+        if !(rgraphd.text.starts(src, t, b"//") || rgraphd.text.starts(src, t, b"/**") || rgraphd.text.starts(src, t, b"#")) { break }
+        first = i
+        count += 1
+    }
+    let at = w.f.txt.len().to_u32()
+    for j in first..hi {
+        if w.pre[j].kind is .Attribute { continue }
+        let t = rgraphd.text.trim(src, w.pre[j].r)
+        if w.f.txt.len().to_u32() > at || j > first { w.f.txt.push_byte('\n') }
+        w.f.txt.push_bytes(src[t.lo..t.hi])
+    }
+    rgraphd.facts.Span { lo: at, hi: w.f.txt.len().to_u32() }
+}
+
+/// Adds a symbol for `n` and returns its index.
+priv fn Walker.sym(
+    mut w: Walker, src: [u8], n: rgraphd.ts.Node, fr: Frame,
+    name: rgraphd.facts.Span, parent: rgraphd.facts.Span, kind: u8, exported: bool, is_test: bool,
+) -> u32 needs { rgraphd.ts.Mem } {
+    let sig = w.signature(src, n)
+    let doc = w.doc(src, fr.pre, w.pre.len())
+    let idx = w.f.syms.len().to_u32()
+    w.f.syms.push(rgraphd.facts.Sym {
+        name: name, parent: parent, sig: sig, doc: doc, start: line_of(n), end: n.end_row() + 1, kind: kind,
+        flags: (if exported { rgraphd.facts.EXPORTED } else { 0 }) | (if is_test { rgraphd.facts.IS_TEST } else { 0 }),
+    })
+    idx
+}
+
+priv fn Walker.push_ref(mut w: Walker, src: [u8], target: rgraphd.text.R, qual: rgraphd.facts.Span, kind: u32, line: u32) {
+    if target.empty() || target.len() > LONGEST_NAME { return }
+    let from = if w.scope.len() == 0 { rgraphd.facts.NONE } else { w.scope[w.scope.len() - 1] }
+    let t = w.add(src, target)
+    w.f.refs.push(rgraphd.facts.Ref { from: from, target: t, qual: qual, kind: kind, line: line })
+}
+
+/// Adds a reference whose qualifier, if any, is source text.
+priv fn Walker.push_callee(mut w: Walker, src: [u8], c: rgraphd.text.Callee, kind: u32, line: u32) {
+    if c.target.empty() || c.target.len() > LONGEST_NAME { return }
+    let q = if c.qual is .Some(r) { w.add(src, r) } else { rgraphd.facts.NO_SPAN }
+    w.push_ref(src, c.target, q, kind, line)
+}
+
+priv fn Walker.scoped(mut w: Walker, src: [u8], g: rgraphd.grammar.Grammar, n: rgraphd.ts.Node, fr: Frame, idx: u32) needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    w.scope.push(idx)
+    w.children(src, g, n, fr)
+    w.scope.truncate(w.scope.len() - 1)
+}
+
+priv fn Walker.owning(mut w: Walker, src: [u8], g: rgraphd.grammar.Grammar, n: rgraphd.ts.Node, fr: Frame, name: rgraphd.facts.Span) needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    w.parents.push(name)
+    w.children(src, g, n, fr)
+    w.parents.truncate(w.parents.len() - 1)
+}
+
+// Local variables. A function starts with none and gives the old ones back when it ends.
+
+priv fn Walker.set_var(mut w: Walker, name: [u8], prefix: [u8], ty: [u8]) {
+    let at = w.env_txt.len().to_u32()
+    w.env_txt.push_bytes(name)
+    let lo = w.env_txt.len().to_u32()
+    w.env_txt.push_bytes(prefix)
+    w.env_txt.push_bytes(ty)
+    let _ = at
+    w.env.push(Var { name_hi: lo - at, lo: lo, hi: w.env_txt.len().to_u32() })
+}
+
+/// The type of a variable, added to the facts' text.
+priv fn Walker.var_type(mut w: Walker, name: [u8]) -> Option<rgraphd.facts.Span> {
+    let i = w.env.len()
+    while i > w.env_base {
+        i -= 1
+        let v = w.env[i]
+        if v.name_hi.to_u64() != name.len { continue }
+        if !std.bytes.eq(w.env_txt.view_of()[(v.lo - v.name_hi).to_u64()..v.lo.to_u64()], name) { continue }
+        if v.lo == v.hi { return .None }
+        let lo = w.f.txt.len().to_u32()
+        w.f.txt.push_bytes(w.env_txt.view_of()[v.lo.to_u64()..v.hi.to_u64()])
+        return .Some(rgraphd.facts.Span { lo: lo, hi: w.f.txt.len().to_u32() })
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rust
+// ---------------------------------------------------------------------------------------------
+
+/// Whether an attribute right above contains `lit`.
+priv fn Walker.attr_has(w: Walker, src: [u8], fr: Frame, lit: [u8]) -> bool {
+    let i = w.pre.len()
+    while i > fr.pre {
+        i -= 1
+        if !(w.pre[i].kind is .Attribute) { return false }
+        if rgraphd.text.has(src, w.pre[i].r, lit) { return true }
+    }
+    false
+}
+
+/// References to the traits of `#[derive(..)]` attributes right above.
+priv fn Walker.rust_derives(mut w: Walker, src: [u8], fr: Frame, idx: u32, line: u32) {
+    let i = w.pre.len()
+    while i > fr.pre {
+        i -= 1
+        if !(w.pre[i].kind is .Attribute) { return }
+        let r = w.pre[i].r
+        let at = rgraphd.text.find(src, r, b"derive(")
+        if at >= r.hi { continue }
+        let list = rgraphd.text.R { lo: at + 7, hi: r.hi }
+        list.hi = rgraphd.text.find(src, list, b"derive(")
+        for part in rgraphd.text.split(src, rgraphd.text.before(src, list, ')'), ',') {
+            let t = rgraphd.text.last_ident(src, part)
+            if t.empty() { continue }
+            let s = w.add(src, t)
+            w.f.refs.push(rgraphd.facts.Ref {
+                from: idx, target: s, qual: rgraphd.facts.NO_SPAN, kind: rgraphd.facts.IMPLEMENTS, line: line,
+            })
+        }
+    }
+}
+
+priv fn Walker.rust(mut w: Walker, src: [u8], g: rgraphd.grammar.Grammar, n: rgraphd.ts.Node, k: rgraphd.grammar.Kind, fr: Frame) -> bool needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    match k {
+        .TypeName => {
+            let r = w.range(src, n)
+            if r.len() > 1 && !rgraphd.grammar.is_builtin(g.lang, src[r.lo..r.hi]) {
+                w.push_ref(src, r, rgraphd.facts.NO_SPAN, rgraphd.facts.REFERENCES, line_of(n))
+            }
+            false
+        },
+        .Call => {
+            if w.field_text(src, n, g.f.function) is .Some(text) {
+                let raw = rgraphd.text.trim(src, text)
+                let c = rgraphd.text.split_callee(src, raw)
+                let q = rgraphd.facts.NO_SPAN
+                if !c.target.empty() && c.target.len() <= LONGEST_NAME {
+                    let typed: Option<rgraphd.facts.Span> = .None
+                    let dot = rgraphd.text.rfind_byte(src, raw, '.')
+                    if dot < raw.hi {
+                        let recv = rgraphd.text.trim(src, rgraphd.text.R { lo: raw.lo, hi: dot })
+                        typed = w.var_type(src[recv.lo..recv.hi])
+                    } else if c.qual is .Some(s) && rgraphd.text.is(src, s, b"Self") && w.parents.len() > 0 {
+                        typed = .Some(w.parent())
+                    }
+                    if typed is .Some(t) { q = t } else if c.qual is .Some(r) { q = w.add(src, r) }
+                    w.push_ref(src, c.target, q, rgraphd.facts.CALLS, line_of(n))
+                }
+            }
+            false
+        },
+        .MacroCall => {
+            if w.field_text(src, n, g.f.macro_) is .Some(m) {
+                w.push_callee(src, rgraphd.text.split_callee(src, m), rgraphd.facts.CALLS, line_of(n))
+            }
+            false
+        },
+        .Let => {
+            w.rust_let(src, g, n)
+            false
+        },
+        .Function => {
+            let .Some(nr) = w.field_text(src, n, g.f.name) else { return false }
+            let is_test = fr.in_test || w.attr_has(src, fr, b"test")
+            let name = w.add(src, nr)
+            if w.field_text(src, n, g.f.ret) is .Some(ret) {
+                let t = rgraphd.text.last_ident(src, ret)
+                if !t.empty() && !rgraphd.grammar.is_builtin(g.lang, src[t.lo..t.hi]) {
+                    let v = w.add(src, t)
+                    w.f.returns.push(rgraphd.facts.Pair { key: name, value: v })
+                }
+            }
+            let kind = if w.parents.len() == 0 { rgraphd.facts.FUNCTION } else { rgraphd.facts.METHOD }
+            let public = child_of(g, n, .Visibility) is .Some(_)
+            let idx = w.sym(src, n, fr, name, w.parent(), kind, public, is_test)
+            let base = w.env_base
+            let count = w.env.len()
+            w.env_base = count
+            w.rust_params(src, g, n)
+            w.scoped(src, g, n, Frame { in_test: is_test, ..fr }, idx)
+            w.env.truncate(count)
+            w.env_base = base
+            true
+        },
+        .Struct | .Enum | .Trait | .TypeAlias | .Const => {
+            let .Some(nr) = w.field_text(src, n, g.f.name) else { return false }
+            let name = w.add(src, nr)
+            if k is .TypeAlias {
+                if w.field_text(src, n, g.f.typ) is .Some(ty) {
+                    let t = rgraphd.text.last_ident(src, ty)
+                    if !t.empty() {
+                        let v = w.add(src, t)
+                        w.f.aliases.push(rgraphd.facts.Pair { key: name, value: v })
+                    }
+                }
+            }
+            let kind = match k {
+                .Struct => rgraphd.facts.STRUCT,
+                .Enum => rgraphd.facts.ENUM,
+                .Trait => rgraphd.facts.TRAIT,
+                .TypeAlias => rgraphd.facts.TYPE_ALIAS,
+                _ => rgraphd.facts.CONST,
+            }
+            let public = child_of(g, n, .Visibility) is .Some(_)
+            let idx = w.sym(src, n, fr, name, w.parent(), kind, public, fr.in_test)
+            if k is .Struct || k is .Enum { w.rust_derives(src, fr, idx, line_of(n)) }
+            w.scope.push(idx)
+            if k is .Trait { w.owning(src, g, n, fr, name) } else { w.children(src, g, n, fr) }
+            w.scope.truncate(w.scope.len() - 1)
+            true
+        },
+        .Macro => {
+            if w.field_text(src, n, g.f.name) is .Some(nr) {
+                let name = w.add(src, nr)
+                let _ = w.sym(src, n, fr, name, w.parent(), rgraphd.facts.MACRO, true, fr.in_test)
+            }
+            false
+        },
+        .Module => {
+            let .Some(nr) = w.field_text(src, n, g.f.name) else { return false }
+            let is_test = fr.in_test || rgraphd.text.is(src, nr, b"tests") || w.attr_has(src, fr, b"cfg(test)")
+            let name = w.add(src, nr)
+            let public = child_of(g, n, .Visibility) is .Some(_)
+            let idx = w.sym(src, n, fr, name, w.parent(), rgraphd.facts.MODULE, public, is_test)
+            w.scope.push(idx)
+            w.owning(src, g, n, Frame { in_test: is_test, ..fr }, name)
+            w.scope.truncate(w.scope.len() - 1)
+            true
+        },
+        .Impl => {
+            let ty = if w.field_text(src, n, g.f.typ) is .Some(t) { rgraphd.text.last_ident(src, t) } else { rgraphd.text.EMPTY }
+            if ty.empty() { return false }
+            let name = w.add(src, ty)
+            if w.field_text(src, n, g.f.trait_) is .Some(tr) {
+                w.push_ref(src, rgraphd.text.last_ident(src, tr), name, rgraphd.facts.IMPLEMENTS, line_of(n))
+            }
+            w.owning(src, g, n, fr, name)
+            true
+        },
+        .Use => {
+            w.rust_use(src, g, n)
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Remembers the type in `let x: T = ..`, or which function's result `let x = f(..)` holds.
+priv fn Walker.rust_let(mut w: Walker, src: [u8], g: rgraphd.grammar.Grammar, n: rgraphd.ts.Node) needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    let .Some(pat) = w.field_text(src, n, g.f.pattern) else { return }
+    let v = rgraphd.text.trim(src, pat)
+    if w.field_text(src, n, g.f.typ) is .Some(ty) {
+        let t = rgraphd.text.last_ident(src, ty)
+        if !t.empty() { w.set_var(src[v.lo..v.hi], b"", src[t.lo..t.hi]) }
+    } else if w.field(n, g.f.value) is .Some(val) {
+        if !(g.kind(val) is .Call) { return }
+        if w.field_text(src, val, g.f.function) is .Some(f) {
+            let c = rgraphd.text.split_callee(src, f).target
+            if !c.empty() { w.set_var(src[v.lo..v.hi], b"@ret:", src[c.lo..c.hi]) }
+        }
+    }
+}
+
+/// Parameters are variables too. A generic parameter counts as its first bound.
+priv fn Walker.rust_params(mut w: Walker, src: [u8], g: rgraphd.grammar.Grammar, n: rgraphd.ts.Node) needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    let bounds: Vec<(rgraphd.text.R, rgraphd.text.R)> = []
+    if w.field_text(src, n, g.f.type_params) is .Some(raw) {
+        let t = raw
+        while !t.empty() && (src[t.lo] == '<' || src[t.lo] == '>') { t.lo += 1 }
+        while !t.empty() && (src[t.hi - 1] == '<' || src[t.hi - 1] == '>') { t.hi -= 1 }
+        for part in rgraphd.text.split(src, t, ',') {
+            let at = rgraphd.text.find_byte(src, part, ':')
+            if at >= part.hi { continue }
+            let b = rgraphd.text.last_ident(src, rgraphd.text.before(src, rgraphd.text.R { lo: at + 1, hi: part.hi }, '+'))
+            if !b.empty() { bounds.push((rgraphd.text.trim(src, rgraphd.text.R { lo: part.lo, hi: at }), b)) }
+        }
+    }
+    let .Some(params) = w.field(n, g.f.params) else { return }
+    let list: Vec<rgraphd.ts.Node> = []
+    visible_children(g, params, mut list)
+    for p in list {
+        let k = g.kind(p)
+        if k is .Param {
+            let .Some(pat) = w.field_text(src, p, g.f.pattern) else { continue }
+            let .Some(ty) = w.field_text(src, p, g.f.typ) else { continue }
+            let v = rgraphd.text.trim(src, pat)
+            let t = rgraphd.text.last_ident(src, ty)
+            let i = bounds.len()
+            while i > 0 {
+                i -= 1
+                let b = bounds[i]
+                if rgraphd.text.is(src, b.0, src[t.lo..t.hi]) {
+                    t = b.1
+                    break
+                }
+            }
+            if !v.empty() && !t.empty() { w.set_var(src[v.lo..v.hi], b"", src[t.lo..t.hi]) }
+        } else if k is .SelfParam && w.parents.len() > 0 {
+            let s = w.parent()
+            let ty: Vec<u8> = std.bytes.Bytes.into_vec(std.bytes.Bytes.new())
+            ty.push_bytes(w.f.str(s))
+            w.set_var(b"self", b"", ty)
+        }
+    }
+}
+
+priv fn Walker.rust_use(mut w: Walker, src: [u8], g: rgraphd.grammar.Grammar, n: rgraphd.ts.Node) needs { rgraphd.ts.Mem } {
+    let r = w.range(src, n)
+    let reexport = child_of(g, n, .Visibility) is .Some(_)
+    while rgraphd.text.starts(src, r, b"pub") { r.lo += 3 }
+    r = rgraphd.text.trim(src, r)
+    while rgraphd.text.starts(src, r, b"use") { r.lo += 3 }
+    r = rgraphd.text.trim(src, r)
+    while !r.empty() && src[r.hi - 1] == ';' { r.hi -= 1 }
+    r = rgraphd.text.trim(src, r)
+    let as_at = rgraphd.text.find(src, r, b" as ")
+    if as_at < r.hi {
+        let orig = rgraphd.text.last_ident(src, rgraphd.text.R { lo: r.lo, hi: as_at })
+        let alias = rgraphd.text.trim(src, rgraphd.text.R { lo: as_at + 4, hi: r.hi })
+        if !orig.empty() && !alias.empty() && !rgraphd.text.is(src, alias, b"_") {
+            let key = w.add(src, alias)
+            let value = w.add(src, orig)
+            w.f.aliases.push(rgraphd.facts.Pair { key: key, value: value })
+        }
+    }
+    let lo = w.f.names.len().to_u32()
+    let open = rgraphd.text.find_byte(src, r, '{')
+    let close = rgraphd.text.rfind_byte(src, r, '}')
+    if open < r.hi && close < r.hi {
+        for part in rgraphd.text.split(src, rgraphd.text.R { lo: open + 1, hi: close }, ',') {
+            let name = use_name(src, rgraphd.text.trim(src, after_as(src, part)))
+            if !name.empty() && !rgraphd.text.is(src, name, b"*") && !rgraphd.text.is(src, name, b"self") {
+                let s = w.add(src, name)
+                w.f.names.push(s)
+            }
+        }
+    } else {
+        let name = use_name(src, after_as(src, r))
+        if !name.empty() && !rgraphd.text.is(src, name, b"*") {
+            let s = w.add(src, name)
+            w.f.names.push(s)
+        }
+    }
+    let path = w.add(src, r)
+    w.f.imports.push(rgraphd.facts.Import {
+        path: path, names_lo: lo, names_hi: w.f.names.len().to_u32(), reexport: reexport, line: line_of(n),
+    })
+}
+
+/// What follows the last ` as `, or all of `r`.
+priv fn after_as(src: [u8], r: rgraphd.text.R) -> rgraphd.text.R {
+    let out = r
+    while true {
+        let at = rgraphd.text.find(src, out, b" as ")
+        if at >= out.hi { return out }
+        out.lo = at + 4
+    }
+    out
+}
+
+priv fn use_name(src: [u8], r: rgraphd.text.R) -> rgraphd.text.R {
+    let at = rgraphd.text.rfind_colons(src, r)
+    rgraphd.text.trim(src, rgraphd.text.R { lo: if at < r.hi { at + 2 } else { r.lo }, hi: r.hi })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Go
+// ---------------------------------------------------------------------------------------------
+
+priv fn Walker.go(mut w: Walker, src: [u8], g: rgraphd.grammar.Grammar, n: rgraphd.ts.Node, k: rgraphd.grammar.Kind, fr: Frame) -> bool needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    match k {
+        .TypeName => {
+            let r = w.range(src, n)
+            if r.len() > 1 && !rgraphd.grammar.is_builtin(g.lang, src[r.lo..r.hi]) {
+                w.push_ref(src, r, rgraphd.facts.NO_SPAN, rgraphd.facts.REFERENCES, line_of(n))
+            }
+            false
+        },
+        .Call => {
+            w.plain_call(src, g, n)
+            false
+        },
+        .Function | .Method | .TypeSpec => {
+            let .Some(nr) = w.field_text(src, n, g.f.name) else { return false }
+            let parent = rgraphd.facts.NO_SPAN
+            let is_test = false
+            let kind = rgraphd.facts.FUNCTION
+            if k is .Function {
+                is_test = rgraphd.text.starts(src, nr, b"Test") || rgraphd.text.starts(src, nr, b"Benchmark")
+            } else if k is .Method {
+                kind = rgraphd.facts.METHOD
+                if w.field_text(src, n, g.f.receiver) is .Some(r) { parent = w.add(src, go_receiver(src, r)) }
+            } else {
+                kind = rgraphd.facts.TYPE_ALIAS
+                if w.field(n, g.f.typ) is .Some(t) {
+                    let tk = g.kind(t)
+                    if tk is .StructType { kind = rgraphd.facts.STRUCT }
+                    if tk is .InterfaceType { kind = rgraphd.facts.INTERFACE }
+                }
+            }
+            let name = w.add(src, nr)
+            let idx = w.sym(src, n, fr, name, parent, kind, rgraphd.text.starts_upper(src, nr), is_test)
+            w.scoped(src, g, n, fr, idx)
+            true
+        },
+        .ImportSpec => {
+            if w.field_text(src, n, g.f.path) is .Some(raw) {
+                let p = raw
+                while !p.empty() && src[p.lo] == '"' { p.lo += 1 }
+                while !p.empty() && src[p.hi - 1] == '"' { p.hi -= 1 }
+                let slash = rgraphd.text.rfind_byte(src, p, '/')
+                let lo = w.f.names.len().to_u32()
+                let path = w.add(src, p)
+                let name = w.add(src, rgraphd.text.R { lo: if slash < p.hi { slash + 1 } else { p.lo }, hi: p.hi })
+                w.f.names.push(name)
+                w.f.imports.push(rgraphd.facts.Import { path: path, names_lo: lo, names_hi: lo + 1, reexport: false, line: line_of(n) })
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// `(s *Server[T])` -> `Server`.
+priv fn go_receiver(src: [u8], recv: rgraphd.text.R) -> rgraphd.text.R {
+    let r = rgraphd.text.trim(src, recv)
+    while !r.empty() && src[r.lo] == '(' { r.lo += 1 }
+    while !r.empty() && src[r.hi - 1] == ')' { r.hi -= 1 }
+    let t = rgraphd.text.trim_end(src, r)
+    if !t.empty() {
+        let lo = t.hi
+        while lo > t.lo && !rgraphd.text.is_ws(src, lo - 1, t.hi) { lo -= 1 }
+        r = rgraphd.text.R { lo: lo, hi: t.hi }
+    }
+    while !r.empty() && src[r.lo] == '*' { r.lo += 1 }
+    rgraphd.text.before(src, r, '[')
+}
+
+priv fn Walker.plain_call(mut w: Walker, src: [u8], g: rgraphd.grammar.Grammar, n: rgraphd.ts.Node) needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    if w.field_text(src, n, g.f.function) is .Some(f) {
+        w.push_callee(src, rgraphd.text.split_callee(src, f), rgraphd.facts.CALLS, line_of(n))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// TypeScript, TSX and JavaScript
+// ---------------------------------------------------------------------------------------------
+
+priv fn Walker.js(mut w: Walker, src: [u8], g: rgraphd.grammar.Grammar, n: rgraphd.ts.Node, k: rgraphd.grammar.Kind, fr: Frame) -> bool needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    match k {
+        .Call => {
+            w.plain_call(src, g, n)
+            false
+        },
+        .Function | .Method => {
+            let .Some(nr) = w.field_text(src, n, g.f.name) else { return false }
+            let name = w.add(src, nr)
+            let idx = if k is .Method {
+                w.sym(src, n, fr, name, w.parent(), rgraphd.facts.METHOD, true, false)
+            } else {
+                w.sym(src, n, fr, name, w.parent(), rgraphd.facts.FUNCTION, fr.parent is .Export, false)
+            }
+            w.scoped(src, g, n, fr, idx)
+            true
+        },
+        .Class => {
+            let .Some(nr) = w.field_text(src, n, g.f.name) else { return false }
+            let name = w.add(src, nr)
+            let idx = w.sym(src, n, fr, name, w.parent(), rgraphd.facts.CLASS, fr.parent is .Export, false)
+            w.scope.push(idx)
+            w.owning(src, g, n, fr, name)
+            w.scope.truncate(w.scope.len() - 1)
+            true
+        },
+        .Interface | .TypeAlias | .Enum => {
+            if w.field_text(src, n, g.f.name) is .Some(nr) {
+                let kind = match k {
+                    .Interface => rgraphd.facts.INTERFACE,
+                    .Enum => rgraphd.facts.ENUM,
+                    _ => rgraphd.facts.TYPE_ALIAS,
+                }
+                let name = w.add(src, nr)
+                let _ = w.sym(src, n, fr, name, w.parent(), kind, fr.parent is .Export, false)
+            }
+            false
+        },
+        .Declarator => {
+            // `const f = () => ..`: the comment above and `export` belong to the declaration around it.
+            let .Some(nr) = w.field_text(src, n, g.f.name) else { return false }
+            let .Some(val) = w.field(n, g.f.value) else { return false }
+            if !(g.kind(val) is .Closure) { return false }
+            let name = w.add(src, nr)
+            let sig = w.signature(src, n)
+            let doc = w.doc(src, fr.up_pre, fr.pre)
+            let idx = w.f.syms.len().to_u32()
+            w.f.syms.push(rgraphd.facts.Sym {
+                name: name, parent: w.parent(), sig: sig, doc: doc, start: line_of(n), end: n.end_row() + 1,
+                kind: rgraphd.facts.FUNCTION, flags: if fr.grand is .Export { rgraphd.facts.EXPORTED } else { 0 },
+            })
+            w.scoped(src, g, val, Frame { parent: k, grand: fr.parent, ..fr }, idx)
+            true
+        },
+        .Import | .Export => {
+            if w.field_text(src, n, g.f.source) is .Some(raw) {
+                let s = raw
+                while !s.empty() && (src[s.lo] == '"' || src[s.lo] == '\'') { s.lo += 1 }
+                while !s.empty() && (src[s.hi - 1] == '"' || src[s.hi - 1] == '\'') { s.hi -= 1 }
+                let lo = w.f.names.len().to_u32()
+                w.js_import_names(src, g, n)
+                let path = w.add(src, s)
+                w.f.imports.push(rgraphd.facts.Import {
+                    path: path, names_lo: lo, names_hi: w.f.names.len().to_u32(), reexport: k is .Export, line: line_of(n),
+                })
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn Walker.js_import_names(mut w: Walker, src: [u8], g: rgraphd.grammar.Grammar, n: rgraphd.ts.Node) needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    let kids = n.kids(g.aliases)
+    while !kids.done() {
+        let c = kids.next()
+        if !c.visible() {
+            if c.has_visible_children() { w.js_import_names(src, g, c) }
+            continue
+        }
+        let r = rgraphd.text.EMPTY
+        match g.kind(c) {
+            .Identifier => { r = w.range(src, c) },
+            .ImportSpecifier => { r = w.field_text(src, c, g.f.name) ?? rgraphd.text.EMPTY },
+            .ImportGroup => w.js_import_names(src, g, c),
+            _ => {},
+        }
+        if !r.empty() {
+            let s = w.add(src, r)
+            w.f.names.push(s)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Python
+// ---------------------------------------------------------------------------------------------
+
+priv fn Walker.python(mut w: Walker, src: [u8], g: rgraphd.grammar.Grammar, n: rgraphd.ts.Node, k: rgraphd.grammar.Kind, fr: Frame) -> bool needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    match k {
+        .Call => {
+            w.plain_call(src, g, n)
+            false
+        },
+        .Function => {
+            let .Some(nr) = w.field_text(src, n, g.f.name) else { return false }
+            let name = w.add(src, nr)
+            let kind = if w.parents.len() == 0 { rgraphd.facts.FUNCTION } else { rgraphd.facts.METHOD }
+            let idx = w.sym(src, n, fr, name, w.parent(), kind, !rgraphd.text.starts(src, nr, b"_"), rgraphd.text.starts(src, nr, b"test_"))
+            w.scoped(src, g, n, fr, idx)
+            true
+        },
+        .Class => {
+            let .Some(nr) = w.field_text(src, n, g.f.name) else { return false }
+            let name = w.add(src, nr)
+            let idx = w.sym(src, n, fr, name, w.parent(), rgraphd.facts.CLASS, !rgraphd.text.starts(src, nr, b"_"), rgraphd.text.starts(src, nr, b"Test"))
+            w.scope.push(idx)
+            w.owning(src, g, n, fr, name)
+            w.scope.truncate(w.scope.len() - 1)
+            true
+        },
+        .Import => {
+            let r = w.range(src, n)
+            let lo = w.f.names.len().to_u32()
+            let i = r.lo
+            while i < r.hi {
+                let e = rgraphd.text.ident_end(src, i, r.hi)
+                if e == i {
+                    i += rgraphd.text.char_len(src[i])
+                    continue
+                }
+                let t = rgraphd.text.R { lo: i, hi: e }
+                if !rgraphd.text.is(src, t, b"from") && !rgraphd.text.is(src, t, b"import") && !rgraphd.text.is(src, t, b"as") {
+                    let s = w.add(src, t)
+                    w.f.names.push(s)
+                }
+                i = e
+            }
+            let path = w.add(src, r)
+            w.f.imports.push(rgraphd.facts.Import {
+                path: path, names_lo: lo, names_hi: w.f.names.len().to_u32(), reexport: false, line: line_of(n),
+            })
+            false
+        },
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Elixir
+// ---------------------------------------------------------------------------------------------
+
+/// The first argument of a call, up to a comma.
+priv fn Walker.elixir_arg(w: Walker, src: [u8], g: rgraphd.grammar.Grammar, n: rgraphd.ts.Node) -> rgraphd.text.R needs { rgraphd.ts.Mem } {
+    let list: Vec<rgraphd.ts.Node> = []
+    visible_children(g, n, mut list)
+    for c in list {
+        if !(g.kind(c) is .Arguments) { continue }
+        if first_named(g, c) is .Some(a) { return rgraphd.text.trim(src, rgraphd.text.before(src, w.range(src, a), ',')) }
+    }
+    rgraphd.text.EMPTY
+}
+
+priv fn Walker.elixir(mut w: Walker, src: [u8], g: rgraphd.grammar.Grammar, n: rgraphd.ts.Node, k: rgraphd.grammar.Kind, fr: Frame) -> bool needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    if !(k is .Call) { return false }
+    let .Some(t) = w.field_text(src, n, g.f.target) else { return false }
+    let word = std.text.from_utf8_slice(src[t.lo..t.hi]) catch { _ => "" }
+    match word {
+        "defmodule" | "defprotocol" | "defimpl" => {
+            let a = w.elixir_arg(src, g, n)
+            if a.empty() { return false }
+            let name = w.add(src, a)
+            let kind = if word == "defprotocol" { rgraphd.facts.TRAIT } else { rgraphd.facts.MODULE }
+            let idx = w.sym(src, n, fr, name, w.parent(), kind, true, rgraphd.text.ends(src, a, b"Test"))
+            w.scope.push(idx)
+            w.owning(src, g, n, fr, name)
+            w.scope.truncate(w.scope.len() - 1)
+            true
+        },
+        "def" | "defp" | "defmacro" | "defmacrop" => {
+            let a = w.elixir_arg(src, g, n)
+            let hi = a.lo
+            while hi < a.hi && src[hi] != '(' && src[hi] != ' ' && src[hi] != ',' { hi += 1 }
+            a = rgraphd.text.trim(src, rgraphd.text.R { lo: a.lo, hi: hi })
+            if a.empty() { return false }
+            let name = w.add(src, a)
+            let kind = if word.starts_with("defmacro") { rgraphd.facts.MACRO }
+                else if w.parents.len() == 0 { rgraphd.facts.FUNCTION }
+                else { rgraphd.facts.METHOD }
+            let idx = w.sym(src, n, fr, name, w.parent(), kind, word == "def" || word == "defmacro", false)
+            w.scoped(src, g, n, fr, idx)
+            true
+        },
+        "alias" | "import" | "use" | "require" => {
+            let a = w.elixir_arg(src, g, n)
+            if !a.empty() {
+                let dot = rgraphd.text.rfind_byte(src, a, '.')
+                let lo = w.f.names.len().to_u32()
+                let path = w.add(src, a)
+                let name = w.add(src, rgraphd.text.R { lo: if dot < a.hi { dot + 1 } else { a.lo }, hi: a.hi })
+                w.f.names.push(name)
+                w.f.imports.push(rgraphd.facts.Import { path: path, names_lo: lo, names_hi: lo + 1, reexport: false, line: line_of(n) })
+            }
+            false
+        },
+        _ => {
+            let c = rgraphd.text.split_callee(src, t)
+            let target = std.text.from_utf8_slice(src[c.target.lo..c.target.hi]) catch { _ => "" }
+            match target {
+                "if" | "unless" | "case" | "cond" | "with" | "for" | "fn" | "raise" | "test" => {},
+                _ => w.push_callee(src, c, rgraphd.facts.CALLS, line_of(n)),
+            }
+            false
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Blood. Names can be put together from several nodes, so this part works on owned bytes.
+// ---------------------------------------------------------------------------------------------
+
+priv fn whole(b: [u8]) -> rgraphd.text.R { rgraphd.text.R { lo: 0, hi: b.len } }
+
+priv fn bytes_of(b: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity_u8(b.len)
+    v.push_bytes(b)
+    v
+}
+
+priv fn strip_type_args(s: [u8], r: rgraphd.text.R) -> rgraphd.text.R { rgraphd.text.trim(s, rgraphd.text.before(s, r, '<')) }
+
+/// Last part of a Blood type or path: `view shop.Line<T>` -> `Line`. Empty for tuples and the like.
+priv fn blood_last(s: [u8], r: rgraphd.text.R) -> rgraphd.text.R {
+    let b = strip_type_args(s, r)
+    if rgraphd.text.starts(s, b, b"view ") { b = rgraphd.text.trim_start(s, rgraphd.text.R { lo: b.lo + 5, hi: b.hi }) }
+    if rgraphd.text.starts(s, b, b"dyn ") { b = rgraphd.text.trim_start(s, rgraphd.text.R { lo: b.lo + 4, hi: b.hi }) }
+    if rgraphd.text.starts(s, b, b"mut ") { b = rgraphd.text.trim_start(s, rgraphd.text.R { lo: b.lo + 4, hi: b.hi }) }
+    if rgraphd.text.starts(s, b, b"move ") { b = rgraphd.text.trim_start(s, rgraphd.text.R { lo: b.lo + 5, hi: b.hi }) }
+    let dot = rgraphd.text.rfind_byte(s, b, '.')
+    if dot < b.hi { b.lo = dot + 1 }
+    b = rgraphd.text.trim(s, b)
+    if rgraphd.text.ident_end(s, b.lo, b.hi) < b.hi { rgraphd.text.EMPTY } else { b }
+}
+
+/// Children of `n` in field `id`.
+priv fn Walker.in_field(w: Walker, n: rgraphd.ts.Node, id: u16) -> Vec<rgraphd.ts.Node> needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    let out: Vec<rgraphd.ts.Node> = []
+    if id == 0 { return out }
+    let c = rgraphd.ts.C.cursor_new(n.to_c(w.tree))
+    let more = rgraphd.ts.C.cursor_first(mut c)
+    while more {
+        if rgraphd.ts.C.cursor_field(c) == id { out.push(rgraphd.ts.Node.from_c(rgraphd.ts.C.cursor_node(c))) }
+        more = rgraphd.ts.C.cursor_next(mut c)
+    }
+    rgraphd.ts.C.cursor_delete(mut c)
+    out
+}
+
+/// An item's name. `fn Line.total` stores it in pieces; `namespace a.b` has no name field.
+priv fn Walker.dotted(w: Walker, src: [u8], g: rgraphd.grammar.Grammar, n: rgraphd.ts.Node) -> Vec<u8> needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    let out: Vec<u8> = []
+    for c in w.in_field(n, g.f.name) {
+        let r = w.range(src, c)
+        out.push_bytes(src[r.lo..r.hi])
+    }
+    if out.len() > 0 {
+        if std.bytes.find(out, 0, out.len(), b"r#") == out.len() { return out }
+        let clean: Vec<u8> = []
+        let i: u64 = 0
+        while i < out.len() {
+            if out[i] == 'r' && i + 1 < out.len() && out[i + 1] == '#' {
+                i += 2
+                continue
+            }
+            clean.push(out[i])
+            i += 1
+        }
+        return clean
+    }
+    let r = after_space(src, w.range(src, n))
+    r = rgraphd.text.trim(src, r)
+    while !r.empty() && src[r.hi - 1] == ';' { r.hi -= 1 }
+    r = rgraphd.text.trim(src, r)
+    bytes_of(src[r.lo..r.hi])
+}
+
+/// What follows the first white space; empty without any.
+priv fn after_space(src: [u8], r: rgraphd.text.R) -> rgraphd.text.R {
+    let i = r.lo
+    while i < r.hi && !rgraphd.text.is_ws(src, i, r.hi) { i += 1 }
+    if i == r.hi { return rgraphd.text.EMPTY }
+    rgraphd.text.R { lo: i + rgraphd.text.char_len(src[i]), hi: r.hi }
+}
+
+priv fn Walker.blood_sym(
+    mut w: Walker, src: [u8], g: rgraphd.grammar.Grammar, n: rgraphd.ts.Node, fr: Frame,
+    name: rgraphd.facts.Span, parent: rgraphd.facts.Span, kind: u8, is_test: bool,
+) -> u32 needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    let list: Vec<rgraphd.ts.Node> = []
+    visible_children(g, n, mut list)
+    let private = false
+    for c in list {
+        if g.kind(c) is .Visibility && rgraphd.text.is(src, w.range(src, c), b"priv") { private = true }
+    }
+    w.sym(src, n, fr, name, parent, kind, !private && !is_test, is_test)
+}
+
+priv fn Walker.type_ref(mut w: Walker, src: [u8], g: rgraphd.grammar.Grammar, c: rgraphd.text.Callee, line: u32) {
+    if c.target.len() > 1 && !rgraphd.grammar.is_builtin(g.lang, src[c.target.lo..c.target.hi]) {
+        w.push_callee(src, c, rgraphd.facts.REFERENCES, line)
+    }
+}
+
+/// Walks a definition with it as the enclosing symbol and only its parameters in scope.
+priv fn Walker.blood_body(
+    mut w: Walker, src: [u8], g: rgraphd.grammar.Grammar, n: rgraphd.ts.Node, fr: Frame, idx: u32, parent: rgraphd.facts.Span,
+) needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    let base = w.env_base
+    let count = w.env.len()
+    w.env_base = count
+    if w.field(n, g.f.params) is .Some(params) {
+        let list: Vec<rgraphd.ts.Node> = []
+        visible_children(g, params, mut list)
+        for p in list {
+            if !(g.kind(p) is .Param) { continue }
+            let .Some(name) = w.field_text(src, p, g.f.name) else { continue }
+            let .Some(ty) = w.field_text(src, p, g.f.typ) else { continue }
+            let t = blood_last(src, ty)
+            let v = bytes_of(src[t.lo..t.hi])
+            if !parent.missing() && std.bytes.eq(v, b"Self") { v = bytes_of(w.f.str(parent)) }
+            if v.len() > 0 { w.set_var(src[name.lo..name.hi], b"", v) }
+        }
+    }
+    w.scoped(src, g, n, fr, idx)
+    w.env.truncate(count)
+    w.env_base = base
+}
+
+priv fn Walker.blood_item(mut w: Walker, src: [u8], g: rgraphd.grammar.Grammar, n: rgraphd.ts.Node, k: rgraphd.grammar.Kind, fr: Frame) needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    let full = w.dotted(src, g, n)
+    // `fn Line.total` is a method of `Line`; members of traits and services use the type around them.
+    let parent = w.parent()
+    let nr = whole(full)
+    let dot = rgraphd.text.rfind_byte(full, nr, '.')
+    if dot < nr.hi {
+        let owner = blood_last(full, rgraphd.text.R { lo: 0, hi: dot })
+        parent = w.add(full, owner)
+        nr.lo = dot + 1
+    }
+    if nr.empty() {
+        w.children(src, g, n, fr)
+        return
+    }
+    let name = w.add(full, nr)
+    let kind = match k {
+        .Function => if parent.missing() { rgraphd.facts.FUNCTION } else { rgraphd.facts.METHOD },
+        .Struct => rgraphd.facts.STRUCT,
+        .Enum => rgraphd.facts.ENUM,
+        .Trait => rgraphd.facts.TRAIT,
+        .Service => rgraphd.facts.INTERFACE,
+        .Layer => rgraphd.facts.CLASS,
+        .TypeAlias => rgraphd.facts.TYPE_ALIAS,
+        _ => rgraphd.facts.CONST,
+    }
+    let other: Option<rgraphd.text.R> = if k is .Function { w.field_text(src, n, g.f.ret) }
+        else if k is .TypeAlias { w.field_text(src, n, g.f.value) }
+        else { .None }
+    if other is .Some(r) {
+        let t = blood_last(src, r)
+        if !t.empty() && !rgraphd.grammar.is_builtin(g.lang, src[t.lo..t.hi]) {
+            let v = w.add(src, t)
+            let p = rgraphd.facts.Pair { key: name, value: v }
+            if k is .Function { w.f.returns.push(p) } else { w.f.aliases.push(p) }
+        }
+    }
+    let line = line_of(n)
+    let idx = w.blood_sym(src, g, n, fr, name, parent, kind, false)
+    w.scope.push(idx)
+    let list: Vec<rgraphd.ts.Node> = []
+    visible_children(g, n, mut list)
+    for c in list {
+        if !(g.kind(c) is .Derive) { continue }
+        let r = w.range(src, c)
+        if !rgraphd.text.starts(src, r, b"@derive(") || r.len() < 9 || src[r.hi - 1] != ')' { continue }
+        for part in rgraphd.text.split(src, rgraphd.text.R { lo: r.lo + 8, hi: r.hi - 1 }, ',') {
+            w.push_ref(src, blood_last(src, part), rgraphd.facts.NO_SPAN, rgraphd.facts.IMPLEMENTS, line)
+        }
+    }
+    if k is .Layer {
+        for c in w.in_field(n, g.f.service) {
+            w.push_ref(src, blood_last(src, w.range(src, c)), rgraphd.facts.NO_SPAN, rgraphd.facts.IMPLEMENTS, line)
+        }
+    }
+    w.scope.truncate(w.scope.len() - 1)
+    let container = k is .Trait || k is .Service || k is .Layer
+    if container { w.parents.push(name) }
+    w.blood_body(src, g, n, fr, idx, parent)
+    if container { w.parents.truncate(w.parents.len() - 1) }
+}
+
+/// Type of a `let` value, from `Line { .. }`, `Line.new(..)`, or the function it calls.
+priv fn Walker.blood_value(w: Walker, src: [u8], g: rgraphd.grammar.Grammar, v: rgraphd.ts.Node) -> Vec<u8> needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    match g.kind(v) {
+        .Construct => {
+            let .Some(head) = first_named(g, v) else { return [] }
+            if !(g.kind(head) is .Path) { return [] }
+            let r = blood_last(src, w.range(src, head))
+            bytes_of(src[r.lo..r.hi])
+        },
+        .Question => {
+            let .Some(inner) = first_named(g, v) else { return [] }
+            w.blood_value(src, g, inner)
+        },
+        .Call => {
+            let .Some(f) = w.field_text(src, v, g.f.function) else { return [] }
+            if rgraphd.text.starts(src, f, b".") { return [] }
+            let c = rgraphd.text.split_callee(src, f)
+            let t = c.target
+            let makes = rgraphd.text.is(src, t, b"new") || rgraphd.text.is(src, t, b"open") || rgraphd.text.starts(src, t, b"from_")
+            if makes && c.qual is .Some(q) && rgraphd.text.starts_upper(src, q) { return bytes_of(src[q.lo..q.hi]) }
+            let out = bytes_of(b"@ret:")
+            out.push_bytes(src[t.lo..t.hi])
+            out
+        },
+        _ => [],
+    }
+}
+
+priv fn Walker.blood(mut w: Walker, src: [u8], g: rgraphd.grammar.Grammar, n: rgraphd.ts.Node, k: rgraphd.grammar.Kind, fr: Frame) -> bool needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    let line = line_of(n)
+    match k {
+        .Function | .Struct | .Enum | .Trait | .Service | .Layer | .Bundle | .TypeAlias | .Const => {
+            w.blood_item(src, g, n, k, fr)
+            true
+        },
+        .Namespace => {
+            let name = w.f.add(w.dotted(src, g, n))
+            let _ = w.blood_sym(src, g, n, fr, name, rgraphd.facts.NO_SPAN, rgraphd.facts.MODULE, false)
+            true
+        },
+        .Test => {
+            let .Some(r) = w.field_text(src, n, g.f.name) else { return false }
+            while !r.empty() && src[r.lo] == '"' { r.lo += 1 }
+            while !r.empty() && src[r.hi - 1] == '"' { r.hi -= 1 }
+            if r.empty() { return false }
+            let name = w.add(src, r)
+            let idx = w.blood_sym(src, g, n, fr, name, rgraphd.facts.NO_SPAN, rgraphd.facts.FUNCTION, true)
+            w.blood_body(src, g, n, fr, idx, rgraphd.facts.NO_SPAN)
+            true
+        },
+        .Impl => {
+            let .Some(ty) = w.field_text(src, n, g.f.typ) else { return false }
+            let t = blood_last(src, ty)
+            if t.empty() { return false }
+            let name = w.add(src, t)
+            if w.field_text(src, n, g.f.trait_) is .Some(tr) {
+                w.push_ref(src, blood_last(src, tr), name, rgraphd.facts.IMPLEMENTS, line)
+            }
+            w.owning(src, g, n, fr, name)
+            true
+        },
+        .Let => {
+            let .Some(pat) = w.field_text(src, n, g.f.pattern) else { return false }
+            let v = rgraphd.text.trim(src, pat)
+            let ty: Vec<u8> = []
+            if w.field_text(src, n, g.f.typ) is .Some(r) {
+                let t = blood_last(src, r)
+                ty.push_bytes(src[t.lo..t.hi])
+            } else if w.field(n, g.f.value) is .Some(val) {
+                ty = w.blood_value(src, g, val)
+            }
+            // An empty type hides an older variable with the same name.
+            w.set_var(src[v.lo..v.hi], b"", ty)
+            false
+        },
+        .Call => {
+            let .Some(f) = w.field_text(src, n, g.f.function) else { return false }
+            let raw = rgraphd.text.trim(src, f)
+            // `.Some(x)` builds a variant of an inferred enum: there is no name to resolve.
+            if rgraphd.text.starts(src, raw, b".") { return false }
+            let c = rgraphd.text.split_callee(src, raw)
+            let dot = rgraphd.text.rfind_byte(src, raw, '.')
+            if dot < raw.hi {
+                let recv = rgraphd.text.trim(src, rgraphd.text.R { lo: raw.lo, hi: dot })
+                if rgraphd.text.is(src, recv, b"Self") {
+                    w.push_ref(src, c.target, w.parent(), rgraphd.facts.CALLS, line)
+                    return false
+                }
+                if w.var_type(src[recv.lo..recv.hi]) is .Some(t) {
+                    w.push_ref(src, c.target, t, rgraphd.facts.CALLS, line)
+                    return false
+                }
+            }
+            w.push_callee(src, c, rgraphd.facts.CALLS, line)
+            false
+        },
+        .Construct => {
+            if first_named(g, n) is .Some(head) && g.kind(head) is .Path {
+                w.type_ref(src, g, rgraphd.text.split_callee(src, w.range(src, head)), line)
+            }
+            false
+        },
+        .TypePath => {
+            w.type_ref(src, g, rgraphd.text.split_callee(src, strip_type_args(src, w.range(src, n))), line)
+            false
+        },
+        .Clause => {
+            let r = after_space(src, w.range(src, n))
+            let i = r.lo
+            while i < r.hi {
+                let e = i
+                while e < r.hi && src[e] != ',' && src[e] != '{' && src[e] != '}' && !rgraphd.text.is_ws(src, e, r.hi) { e += 1 }
+                if e > i { w.type_ref(src, g, rgraphd.text.split_callee(src, rgraphd.text.R { lo: i, hi: e }), line) }
+                i = e + 1
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Simple `macro_rules!` calls are expanded first, so that what they generate is indexed.
+// ---------------------------------------------------------------------------------------------
+
+priv struct Rule { priv name: rgraphd.text.R, priv param: rgraphd.text.R, priv body: rgraphd.text.R }
+
+/// A call to replace: its range, and the new text.
+priv struct Swap { priv r: rgraphd.text.R, priv text: Vec<u8> }
+
+/// The source with macro calls expanded, or `.None` when nothing changes.
+priv fn Walker.expand_macros(mut w: Walker, src: [u8], tree: u64) -> Option<Vec<u8>> needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    w.tree = tree
+    let root = rgraphd.ts.Node.from_c(rgraphd.ts.C.root(tree))
+    let gs = std.mem.take(mut w.grammars)
+    let swaps: Vec<Swap> = []
+    let g: view rgraphd.grammar.Grammar = gs[0]
+    let rules = w.macro_rules(src, g, root)
+    if rules.len() > 0 { w.macro_calls(src, g, root, rules, mut swaps) }
+    w.grammars = move gs
+    if swaps.len() == 0 { return .None }
+    let out: Vec<u8> = Vec.with_capacity_u8(src.len + 1024)
+    let at: u64 = 0
+    for s in swaps {
+        out.push_bytes(src[at..s.r.lo])
+        out.push_bytes(s.text)
+        at = s.r.hi
+    }
+    out.push_bytes(src[at..src.len])
+    .Some(out)
+}
+
+priv fn Walker.macro_rules(w: Walker, src: [u8], g: rgraphd.grammar.Grammar, root: rgraphd.ts.Node) -> Vec<Rule> needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    let rules: Vec<Rule> = []
+    let list: Vec<rgraphd.ts.Node> = []
+    visible_children(g, root, mut list)
+    for c in list {
+        if !(g.kind(c) is .Macro) { continue }
+        let .Some(name) = w.field_text(src, c, g.f.name) else { continue }
+        let full = w.range(src, c)
+        let arrow = rgraphd.text.find(src, full, b"=>")
+        if arrow >= full.hi { continue }
+        let dollar = rgraphd.text.find_byte(src, rgraphd.text.R { lo: full.lo, hi: arrow }, '$')
+        if dollar >= arrow { continue }
+        let param = rgraphd.text.R { lo: dollar + 1, hi: rgraphd.text.ident_end(src, dollar + 1, arrow) }
+        let rhs = rgraphd.text.R { lo: arrow + 2, hi: full.hi }
+        let open = rgraphd.text.find_byte(src, rhs, '{')
+        let close = rgraphd.text.rfind_byte(src, rhs, '}')
+        if open >= rhs.hi || close >= rhs.hi || close <= open { continue }
+        let body = rgraphd.text.trim(src, rgraphd.text.R { lo: open + 1, hi: close })
+        let last = rgraphd.text.rfind_byte(src, body, '}')
+        if last < body.hi { body = rgraphd.text.trim(src, rgraphd.text.R { lo: body.lo, hi: last }) }
+        if !param.empty() && !body.empty() { rules.push(Rule { name: name, param: param, body: body }) }
+    }
+    rules
+}
+
+priv fn Walker.macro_calls(
+    w: Walker, src: [u8], g: rgraphd.grammar.Grammar, n: rgraphd.ts.Node, rules: [Rule], mut out: Vec<Swap>,
+) needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    let kids = n.kids(g.aliases)
+    while !kids.done() {
+        let c = kids.next()
+        if c.is_inline() { continue }
+        if c.visible() && g.kind(c) is .MacroCall && w.macro_call(src, g, c, rules, mut out) { continue }
+        if c.has_visible_children() { w.macro_calls(src, g, c, rules, mut out) }
+    }
+}
+
+priv fn Walker.macro_call(
+    w: Walker, src: [u8], g: rgraphd.grammar.Grammar, n: rgraphd.ts.Node, rules: [Rule], mut out: Vec<Swap>,
+) -> bool needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    let .Some(name) = w.field_text(src, n, g.f.macro_) else { return false }
+    let i = rules.len()
+    while i > 0 {
+        i -= 1
+        if !rgraphd.text.is(src, rules[i].name, src[name.lo..name.hi]) { continue }
+        let full = w.range(src, n)
+        let open = rgraphd.text.find_byte(src, full, '(')
+        let close = rgraphd.text.rfind_byte(src, full, ')')
+        if open >= full.hi || close >= full.hi || close <= open { return false }
+        let arg = rgraphd.text.trim(src, rgraphd.text.R { lo: open + 1, hi: close })
+        let p = rules[i].param
+        let body = rules[i].body
+        let text: Vec<u8> = []
+        let at = body.lo
+        while at < body.hi {
+            let e = at + 1 + p.len()
+            if src[at] == '$' && e <= body.hi && std.bytes.eq(src[at + 1..e], src[p.lo..p.hi]) {
+                text.push_bytes(src[arg.lo..arg.hi])
+                at = e
+            } else {
+                text.push(src[at])
+                at += 1
+            }
+        }
+        out.push(Swap { r: full, text: text })
+        return true
+    }
+    false
+}

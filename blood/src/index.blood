@@ -1,0 +1,101 @@
+/// Lists a repository's source files at `HEAD`, reads them on worker threads, and builds the graph.
+namespace rgraphd.index
+
+pub const IGNORED: [str; 17] = [
+    ".git", "target", "_build", "deps", "node_modules", ".next", ".nuxt", ".astro", "dist", "build", "vendor",
+    ".codex-notes", ".elixir_ls", ".venv", "__pycache__", ".pytest_cache", ".mypy_cache",
+]
+
+pub fn ignored(name: str) -> bool {
+    for i in IGNORED { if i == name { return true } }
+    false
+}
+
+priv fn raw(o: git.Oid) -> [u8; 20] {
+    let out: [u8; 20] = [0; 20]
+    for i in 0..20 { out[i] = o.byte(i) }
+    out
+}
+
+priv fn walk_tree(mut store: git.object.Store, tree: git.Oid, prefix: str, mut out: Vec<rgraphd.graph.Entry>)
+    needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let t = store.read_tree(tree)?
+    for e in t.entries {
+        if ignored(e.name) { continue }
+        let path = if prefix.is_empty() { e.name.clone() } else { "$prefix/${e.name}" }
+        if e.is_dir() {
+            walk_tree(mut store, e.oid, path, mut out)?
+        } else if e.is_file() {
+            let lang = rgraphd.grammar.lang_of(path)
+            if lang != 0 { out.push(rgraphd.graph.Entry { path: path, oid: raw(e.oid), lang: lang }) }
+        }
+    }
+}
+
+pub struct Listing { pub commit: [u8; 20], pub entries: Vec<rgraphd.graph.Entry> }
+
+/// The source files of `HEAD`, sorted by path.
+pub fn list(repo: git.Repo) -> Listing needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let .Some(head) = git.refs.resolve_head(repo)? else { fail git.Error.ObjectNotFound }
+    let store = git.object.Store.open(repo)?
+    let commit = store.read_commit(head)?
+    let entries: Vec<rgraphd.graph.Entry> = []
+    walk_tree(mut store, commit.tree, "", mut entries)?
+    entries.sort_by() { a, b => std.text.cmp(a.path, b.path) }
+    Listing { commit: raw(head), entries: entries }
+}
+
+struct Done { of: u32, facts: rgraphd.facts.Facts }
+
+pub fn index(root: str, workers: u64) -> rgraphd.graph.Built
+    needs { std.sys.Fs, std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem } fails { git.Error, std.sys.IoError } {
+    let repo = git.open(root)?
+    let l = list(repo)?
+    let t0 = std.perf.now_ns()
+    // Identical files are read once.
+    let jobs: Vec<u32> = []
+    let facts_of: Vec<u32> = []
+    let seen: Map<(git.Oid, u8), u32> = Map.new()
+    for i in 0..l.entries.len() {
+        let key = (git.Oid.from_sha1(l.entries[i].oid), l.entries[i].lang)
+        if seen.lookup(key) is .Some(j) {
+            facts_of.push(j)
+        } else {
+            seen.insert(key, jobs.len().to_u32())
+            facts_of.push(jobs.len().to_u32())
+            jobs.push(i.to_u32())
+        }
+    }
+    let next = std.sync.Atomic.new(0u64)
+    let parts = std.tasks.run_workers(workers) { _w =>
+        read_files(repo, l.entries, jobs, next)
+    }
+    let facts: Vec<rgraphd.facts.Facts> = []
+    for _ in 0..jobs.len() { facts.push(rgraphd.facts.Facts {}) }
+    for part in mut parts {
+        for d in mut part { facts[d.of.to_u64()] = std.mem.take(mut d.facts) }
+    }
+    let t1 = std.perf.now_ns()
+    let b = rgraphd.graph.build(l.commit, l.entries, facts, facts_of)
+    let t2 = std.perf.now_ns()
+    dbg((t1 - t0) / 1000000)
+    dbg((t2 - t1) / 1000000)
+    b
+}
+
+priv fn read_files(repo: git.Repo, entries: [rgraphd.graph.Entry], jobs: [u32], next: std.sync.Atomic<u64>) -> Vec<Done>
+    needs { std.sys.Fs, rgraphd.ts.C, rgraphd.ts.Mem } {
+    let out: Vec<Done> = []
+    let store = git.object.Store.open(repo) catch { _ => return out }
+    let w = rgraphd.parse.Walker.new()
+    while true {
+        let j = next.fetch_add(1, .Relaxed)
+        if j >= jobs.len() { break }
+        let e = entries[jobs[j].to_u64()]
+        let oid = git.Oid.from_sha1(e.oid)
+        let src = store.read_blob(oid) catch { _ => continue }
+        out.push(Done { of: j.to_u32(), facts: w.extract(e.lang, src) })
+    }
+    w.close()
+    out
+}
