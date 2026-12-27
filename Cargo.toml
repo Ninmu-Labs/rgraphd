@@ -7,6 +7,10 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 
+# tree-sitter 0.25.10 with a faster C build; see its RGRAPHD.md.
+[patch.crates-io]
+tree-sitter = { path = "crates/rgraphd/vendor/tree-sitter" }
+
 [profile.release]
 opt-level = 3
 lto = "thin"
