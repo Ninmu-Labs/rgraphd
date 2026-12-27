@@ -1399,19 +1399,23 @@ priv fn World.find_files(w: World, a: Args, mut o: std.bytes.Bytes) {
     for r in 0..w.repos.len() {
         if !w.picks(repo, r) { continue }
         let s: view rgraphd.snap.Snapshot = w.repos[r]
-        let all = s.lower.view_of()
+        let all = s.paths.view_of()
+        // Where the text comes next, at or after file `i`.
+        let hit: u64 = 0
         for i in 0..s.files().to_u32() {
             if count == limit { break }
+            let lo = s.path_at[i.to_u64()].to_u64()
+            let hi = s.path_at[i.to_u64() + 1].to_u64() - 1
             if plain {
-                let id = s.path_id(i)
-                let hi = s.str_at(id + 1)
-                if std.bytes.find(all, s.str_at(id), hi, q.view_of()) >= hi { continue }
+                if hit < lo || i == 0 { hit = std.bytes.find(all, lo, all.len, q.view_of()) }
+                if hit >= all.len { break }
+                if hit + q.len() > hi { continue }
             }
             let f = s.file(i)
             let p = s.str(f.path)
             if !under(p, path) { continue }
             if glob is .Some(g) && !walk.glob_at_bytes_with(g, p, walk.GlobOptions { cross_separator: true }) { continue }
-            if fuzzy && !in_order(q, all[s.str_at(f.path)..s.str_at(f.path + 1)]) { continue }
+            if fuzzy && !in_order(q, all[lo..hi]) { continue }
             if count > 0 { out.push_byte(',') }
             out.push_byte('{')
             text(mut out, "language", rgraphd.grammar.file_kind(p, f.lang))

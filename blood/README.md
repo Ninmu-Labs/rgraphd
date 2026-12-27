@@ -56,8 +56,9 @@ With room for 40 symbols and 12,000 tokens Gortex finds 38.5%.
 What to keep in mind:
 
 - The resolver was developed on these repositories. The Rust and Go functions above were drawn
-  afterwards, so few had been seen; the TypeScript project has only 198, all of which had. The ranking was tuned on
-  120 other commits, but one setting (how many files to read) was chosen with both halves in view.
+  afterwards, so few had been seen; the TypeScript project has only 198, all of which had. The
+  ranking was tuned on 120 other commits, but one setting (how many files to read) was chosen with
+  both halves in view.
 - Gortex may have run without its embedding model, whose download was blocked on the test machine.
 - Python, JavaScript, Elixir and Blood are not measured, only tested.
 - Rust calls on values whose type only the compiler can tell are left out rather than guessed. They
@@ -85,21 +86,23 @@ edges.
 
 | | Rust | Blood | Less |
 |---|---:|---:|---:|
-| Index all three, no daemon | 6.56 s | 3.66 s | 44% |
-| Index all three, in the daemon | 6.36 s | 4.26 s | 33% |
-| Memory after indexing | 249 MB | 138 MB | 45% |
-| Peak memory while indexing | 252 MB | 204 MB | 19% |
-| Disk | 138 MB | 131 MB | 6% |
-| `explore` | 13.67 ms | 6.13 ms | 55% |
-| `smart_context` | 13.27 ms | 5.97 ms | 55% |
-| `search_symbols`, one word | 7.09 ms | 0.19 ms | 97% |
-| `search_symbols`, three words | 7.32 ms | 6.87 ms | 6% |
+| Index all three, no daemon | 6.42 s | 4.16 s | 35% |
+| Index all three, in the daemon | 6.97 s | 3.99 s | 43% |
+| Memory after indexing | 248 MB | 147 MB | 41% |
+| Peak memory while indexing | 248 MB | 196 MB | 21% |
+| Disk | 136 MB | 131 MB | 4% |
+| `explore` | 13.68 ms | 6.15 ms | 55% |
+| `smart_context` | 13.07 ms | 5.84 ms | 55% |
+| `search_symbols`, one word | 7.37 ms | 0.25 ms | 97% |
+| `search_symbols`, three words | 7.41 ms | 7.24 ms | 2% |
 | `search_text` | 0.95 ms | 0.27 ms | 72% |
-| `get_callers` | 0.061 ms | 0.054 ms | 11% |
-| `find_usages` | 0.051 ms | 0.048 ms | 5% |
+| `get_callers` | 0.071 ms | 0.054 ms | 25% |
+| `find_usages` | 0.062 ms | 0.051 ms | 18% |
 
-The other tools take 12% to 62% less. The machine is shared and its speed varies from run to run, so
-differences of a few percent mean little. The smallest calls mostly measure the socket.
+The other tools take 15% to 52% less. The machine is shared and its speed varies: three runs, with
+only small fixes between them, gave 35% to 44% less for indexing without a daemon and 28% to 43% in
+one. Differences of a few percent mean little, so take the three-word symbol search as a tie. The
+smallest calls mostly measure the socket.
 
 Many agents at once, each making about one call a second for 12 seconds, on this repository. No
 errors on either side:

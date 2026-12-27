@@ -49,6 +49,9 @@ pub linear struct Snapshot {
     priv count: [u64; 14]
     /// All strings in ASCII lower case, at the same places as in the snapshot, for searches.
     pub lower: std.bytes.Bytes
+    /// The paths of all files in lower case, one per line, and where each starts.
+    pub paths: std.bytes.Bytes
+    pub path_at: Vec<u32>
 }
 
 /// Opens a snapshot; `.None` when the file isn't one.
@@ -61,9 +64,22 @@ pub fn open(path: str, repo: str, root: str) -> Option<Snapshot> needs { std.sys
         return .None
     }
     let lower = rgraphd.words.lower_all(map.view_of()[at[0]..at[0] + count[0]])
-    .Some(Snapshot {
+    let s = Snapshot {
         repo: repo.clone(), root: root.clone(), path: path.clone(), map: move map, at: at, count: count, lower: lower,
-    })
+        paths: std.bytes.Bytes.new(), path_at: [],
+    }
+    let paths = std.bytes.Bytes.new()
+    let starts: Vec<u32> = []
+    for i in 0..s.files().to_u32() {
+        starts.push(paths.len().to_u32())
+        let id = s.path_id(i)
+        paths.push_bytes(s.lower.view_of()[s.str_at(id)..s.str_at(id + 1)])
+        paths.push_byte('\n')
+    }
+    starts.push(paths.len().to_u32())
+    s.paths = paths
+    s.path_at = starts
+    .Some(move s)
 }
 
 priv fn header(b: [u8], mut at: [u64; 14], mut count: [u64; 14]) -> bool {
