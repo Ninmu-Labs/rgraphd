@@ -39,11 +39,18 @@ pub fn open_repo(path: &Path) -> Result<gix::Repository> {
 }
 
 /// Resolve any path (primary checkout or linked worktree) to its primary repo root.
+/// A worktree of a bare repository has no primary checkout and resolves to itself.
 pub fn primary_repo_root(path: &Path) -> Result<PathBuf> {
     let repo = open_repo(path)?;
-    let common = repo.common_dir();
+    // In a linked worktree this path ends in `../..`, which hides the directory's name.
+    let common = fs::canonicalize(repo.common_dir())?;
+    if repo.git_dir() != repo.common_dir() {
+        let primary = gix::open(&common)?;
+        let root = primary.workdir().or(repo.workdir()).unwrap_or(path);
+        return Ok(fs::canonicalize(root)?);
+    }
     let root = if common.file_name().is_some_and(|n| n == ".git") {
-        common.parent().unwrap_or(common).to_path_buf()
+        common.parent().unwrap_or(&common).to_path_buf()
     } else {
         repo.workdir().unwrap_or(path).to_path_buf()
     };

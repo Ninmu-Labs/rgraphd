@@ -383,6 +383,39 @@ fn worktree_view_applies_only_to_its_own_repo() {
 }
 
 #[test]
+fn linked_worktree_resolves_to_primary_checkout() {
+    use rgraphd::git::primary_repo_root;
+    let tmp = TempDir::new().unwrap();
+    let base = fs::canonicalize(tmp.path()).unwrap();
+    let repo = base.join("repo");
+    let wt = base.join("wt");
+    fs::create_dir_all(&repo).unwrap();
+    create_sample_repo(&repo);
+    git(
+        &repo,
+        &["worktree", "add", "-b", "feat", wt.to_str().unwrap()],
+    );
+    for path in [&repo, &repo.join("src"), &wt, &wt.join("src")] {
+        assert_eq!(primary_repo_root(path).unwrap(), repo, "{path:?}");
+    }
+
+    // Worktrees of a bare repo have no primary checkout, also when it is called `.git`.
+    for bare in ["bare.git", "hub/.git"] {
+        let bare = base.join(bare);
+        let bare_wt = bare.with_extension("wt");
+        git(
+            &base,
+            &["clone", "-q", "--bare", "repo", bare.to_str().unwrap()],
+        );
+        git(
+            &bare,
+            &["worktree", "add", "-b", "other", bare_wt.to_str().unwrap()],
+        );
+        assert_eq!(primary_repo_root(&bare_wt).unwrap(), bare_wt);
+    }
+}
+
+#[test]
 fn worktree_delta_sees_same_size_edit_in_the_second_of_the_checkout() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
