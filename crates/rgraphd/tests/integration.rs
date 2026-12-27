@@ -289,6 +289,100 @@ fn worktree_overlay_follows_later_edits() {
 }
 
 #[test]
+fn worktree_view_applies_only_to_its_own_repo() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let wt_dir = tmp.path().join("wt");
+    let store = Arc::new(BlobStore::open(&data_dir).unwrap());
+    let text = Arc::new(TextIndex::open(&data_dir).unwrap());
+    let pool = build_parse_pool(2).unwrap();
+    let engine = QueryEngine::new(data_dir.clone(), Arc::clone(&store), Arc::clone(&text));
+
+    // Repos with the same paths and symbols. Their order varies, so use enough to notice.
+    let mut mine = None;
+    for i in 0..6 {
+        let name = format!("repo{i}");
+        let dir = tmp.path().join(&name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("only.py"), format!("def only_{i}():\n    pass\n")).unwrap();
+        fs::write(dir.join("shared.py"), format!("ORIGIN = {i}\n")).unwrap();
+        create_sample_repo(&dir);
+        if i == 0 {
+            let wt = wt_dir.to_str().unwrap();
+            git(&dir, &["worktree", "add", "-b", "feat", wt]);
+        }
+        let path = snapshot_path_for(&data_dir, &name, 1);
+        let (snap, _) = resolve::index_repository(&name, &dir, &store, &path, &pool).unwrap();
+        index_repo_text(&snap, &text).unwrap();
+        engine.insert_snapshot(Arc::clone(&snap));
+        mine.get_or_insert(snap);
+    }
+    let mine = mine.unwrap();
+    fs::write(
+        wt_dir.join("src/worker.rs"),
+        "pub fn wt_caller() { helper_util(); }\n",
+    )
+    .unwrap();
+    fs::remove_file(wt_dir.join("shared.py")).unwrap();
+    thread::sleep(Duration::from_millis(50));
+
+    let view = json!({ "worktree": wt_dir.to_str().unwrap() });
+    let built = engine
+        .overlays
+        .get_or_build(&wt_dir, &mine, &store)
+        .unwrap();
+
+    // All repos match; the others must not replace the overlay with one of their own.
+    let out = engine
+        .call_tool(
+            "explore",
+            &json!({"task": "helper_util", "max_symbols": 50, "view": view}),
+        )
+        .unwrap();
+    let changed = out["worktree_changed_symbols"].to_string();
+    assert!(changed.contains("::wt_caller "), "{changed}");
+    assert!(!changed.contains("only_"), "{changed}");
+    let after = engine
+        .overlays
+        .get_or_build(&wt_dir, &mine, &store)
+        .unwrap();
+    assert!(Arc::ptr_eq(&built, &after));
+
+    // An id that every repo has means the one in the worktree's repo.
+    let usages = engine
+        .call_tool(
+            "find_usages",
+            &json!({"id": "src/traits.rs::helper_util", "view": view}),
+        )
+        .unwrap()
+        .to_string();
+    assert!(usages.contains("wt_caller"), "{usages}");
+
+    // Files are read from the worktree, and one deleted there isn't taken from another repo.
+    let read = |path: &str| engine.call_tool("read_file", &json!({"path": path, "view": view}));
+    assert!(
+        read("src/worker.rs")
+            .unwrap()
+            .to_string()
+            .contains("wt_caller")
+    );
+    assert!(read("shared.py").is_err());
+
+    // Naming another repo gives that repo's own state.
+    let usages = engine
+        .call_tool(
+            "find_usages",
+            &json!({"id": "src/traits.rs::helper_util", "repo": "repo1", "view": view}),
+        )
+        .unwrap()
+        .to_string();
+    assert!(
+        usages.contains("run_all") && !usages.contains("wt_caller"),
+        "{usages}"
+    );
+}
+
+#[test]
 fn worktree_delta_sees_same_size_edit_in_the_second_of_the_checkout() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();

@@ -50,6 +50,15 @@ pub fn primary_repo_root(path: &Path) -> Result<PathBuf> {
     Ok(fs::canonicalize(&root).unwrap_or(root))
 }
 
+/// The Git directory that a repository shares with all its linked worktrees.
+pub fn shared_git_dir(path: &Path) -> Option<PathBuf> {
+    let dot_git = path.join(".git");
+    if dot_git.is_dir() {
+        return fs::canonicalize(dot_git).ok();
+    }
+    fs::canonicalize(gix::discover(path).ok()?.common_dir()).ok()
+}
+
 /// Read the 20-byte HEAD commit OID, or zeroed bytes for non-git / unborn repos.
 pub fn head_commit_oid(repo: &gix::Repository) -> Result<BlobHash> {
     let id = repo.head_id().context("HEAD has no commit")?;

@@ -555,7 +555,8 @@ struct CachedOverlay {
 }
 
 pub struct OverlayCache {
-    lru: Mutex<LruCache<PathBuf, CachedOverlay>>,
+    /// By worktree and repo name: a repo can be tracked under two names, each with its own snapshot.
+    lru: Mutex<LruCache<(PathBuf, String), CachedOverlay>>,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -585,9 +586,10 @@ impl OverlayCache {
     ) -> Result<Arc<WorktreeOverlay>> {
         let canon =
             std::fs::canonicalize(worktree_root).unwrap_or_else(|_| worktree_root.to_path_buf());
+        let key = (canon.clone(), base.repo_name.clone());
         let now = Instant::now();
         let mut stale = None;
-        if let Some(c) = self.lru.lock().get_mut(&canon)
+        if let Some(c) = self.lru.lock().get_mut(&key)
             && c.overlay.base_commit == base.commit_oid()
             && c.last_used.elapsed() < OVERLAY_IDLE_TTL
         {
@@ -606,7 +608,7 @@ impl OverlayCache {
             && fingerprint.is_some()
             && fingerprint == built_from
         {
-            if let Some(c) = self.lru.lock().peek_mut(&canon)
+            if let Some(c) = self.lru.lock().peek_mut(&key)
                 && Arc::ptr_eq(&c.overlay, &overlay)
             {
                 c.checked = now;
@@ -618,7 +620,7 @@ impl OverlayCache {
         let overlay = Arc::new(build_worktree_overlay(&canon, base, store)?);
         let _ = store.save_manifest(&overlay.manifest);
         self.lru.lock().put(
-            canon,
+            key,
             CachedOverlay {
                 overlay: Arc::clone(&overlay),
                 fingerprint,
@@ -632,17 +634,21 @@ impl OverlayCache {
     pub fn invalidate(&self, worktree_root: &Path) {
         let canon =
             std::fs::canonicalize(worktree_root).unwrap_or_else(|_| worktree_root.to_path_buf());
-        self.lru.lock().pop(&canon);
+        self.remove_if(|(root, _), _| *root == canon);
     }
 
     pub fn evict_idle(&self) {
+        self.remove_if(|_, c| c.last_used.elapsed() >= OVERLAY_IDLE_TTL);
+    }
+
+    fn remove_if(&self, gone: impl Fn(&(PathBuf, String), &CachedOverlay) -> bool) {
         let mut guard = self.lru.lock();
-        let expired: Vec<PathBuf> = guard
+        let keys: Vec<_> = guard
             .iter()
-            .filter(|(_, c)| c.last_used.elapsed() >= OVERLAY_IDLE_TTL)
+            .filter(|(k, c)| gone(k, c))
             .map(|(k, _)| k.clone())
             .collect();
-        for k in expired {
+        for k in keys {
             guard.pop(&k);
         }
     }
