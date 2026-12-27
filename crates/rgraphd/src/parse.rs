@@ -18,6 +18,14 @@ pub fn git_blob_hash(bytes: &[u8]) -> BlobHash {
     out
 }
 
+unsafe extern "C" {
+    fn tree_sitter_blood() -> *const ();
+}
+
+/// Official Blood grammar, vendored in `vendor/tree-sitter-blood` and built by `build.rs`.
+const BLOOD_LANGUAGE: tree_sitter_language::LanguageFn =
+    unsafe { tree_sitter_language::LanguageFn::from_raw(tree_sitter_blood) };
+
 fn ts_language(lang: Lang) -> Language {
     match lang {
         Lang::Rust => tree_sitter_rust::LANGUAGE.into(),
@@ -27,6 +35,7 @@ fn ts_language(lang: Lang) -> Language {
         Lang::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
         Lang::Python => tree_sitter_python::LANGUAGE.into(),
         Lang::Elixir => tree_sitter_elixir::LANGUAGE.into(),
+        Lang::Blood => BLOOD_LANGUAGE.into(),
     }
 }
 
@@ -95,6 +104,7 @@ fn extract_source(
         Lang::TypeScript | Lang::Tsx | Lang::JavaScript => ctx.walk_js_ts(root),
         Lang::Python => ctx.walk_python(root),
         Lang::Elixir => ctx.walk_elixir(root),
+        Lang::Blood => ctx.walk_blood(root),
     }
 
     ctx.facts
@@ -146,7 +156,10 @@ impl<'a> ExtractCtx<'a> {
         let mut cur = node.prev_sibling();
         while let Some(prev) = cur {
             let k = prev.kind();
-            if k == "line_comment" || k == "block_comment" || k == "comment" {
+            if matches!(
+                k,
+                "line_comment" | "block_comment" | "comment" | "doc_comment"
+            ) {
                 let t = self.text(prev).trim();
                 if t.starts_with("///")
                     || t.starts_with("//!")
@@ -1024,11 +1037,372 @@ impl<'a> ExtractCtx<'a> {
             self.walk_elixir(child);
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Blood
+    // -------------------------------------------------------------------------
+    fn walk_blood(&mut self, node: Node) {
+        let line = node.start_position().row as u32 + 1;
+        match node.kind() {
+            "fn_item" | "struct_item" | "enum_item" | "trait_item" | "service_item"
+            | "layer_item" | "bundle_item" | "type_item" | "const_item" => {
+                self.walk_blood_item(node);
+                return;
+            }
+            "namespace_item" => {
+                let name = dotted_name(node, self.src);
+                self.push_blood_sym(node, name, None, SymKind::Module, false);
+                return;
+            }
+            "test_item" => {
+                let name = node
+                    .child_by_field_name("name")
+                    .map(|n| self.text(n).trim_matches('"').to_string())
+                    .unwrap_or_default();
+                if !name.is_empty() {
+                    let idx = self.push_blood_sym(node, name, None, SymKind::Function, true);
+                    self.walk_blood_body(node, idx, None);
+                    return;
+                }
+            }
+            "impl_item" => {
+                let ty = node
+                    .child_by_field_name("type")
+                    .map(|n| blood_last_ident(self.text(n)))
+                    .unwrap_or_default();
+                if !ty.is_empty() {
+                    if let Some(tr) = node.child_by_field_name("trait") {
+                        let tr = blood_last_ident(self.text(tr));
+                        self.push_ref(tr, Some(ty.clone()), EdgeKind::Implements, line);
+                    }
+                    self.parent_stack.push(ty);
+                    self.walk_blood_children(node);
+                    self.parent_stack.pop();
+                    return;
+                }
+            }
+            "let_statement" => {
+                if let Some(pat) = node.child_by_field_name("pattern") {
+                    let var = self.text(pat).trim().to_string();
+                    let ty = match node.child_by_field_name("type") {
+                        Some(ty) => Some(blood_last_ident(self.text(ty))),
+                        None => node
+                            .child_by_field_name("value")
+                            .and_then(|v| self.blood_value_type(v)),
+                    };
+                    match ty {
+                        Some(ty) if !ty.is_empty() => self.local_env.insert(var, ty),
+                        // Shadowing with an unknown type must not keep the old one.
+                        _ => self.local_env.remove(&var),
+                    };
+                }
+            }
+            "call_expr" | "generic_call_expr" => {
+                if let Some(func) = node.child_by_field_name("function") {
+                    let raw = self.text(func).trim();
+                    // `.Some(x)` builds a variant of an inferred enum: there is no name to resolve.
+                    if !raw.starts_with('.') {
+                        let (target, qual) = self.blood_callee(raw);
+                        self.push_ref(target, qual, EdgeKind::Calls, line);
+                    }
+                }
+            }
+            "construct_expr" => {
+                if let Some(head) = node.named_child(0)
+                    && head.kind() == "path"
+                {
+                    let (name, qual) = split_callee(self.text(head));
+                    self.push_blood_type_ref(name, qual, line);
+                }
+            }
+            "type_path" => {
+                let (name, qual) = split_callee(strip_type_args(self.text(node)));
+                self.push_blood_type_ref(name, qual, line);
+            }
+            "needs_clause" | "fails_clause" => {
+                let text = self.text(node);
+                let list = text.split_once(char::is_whitespace).map_or("", |(_, l)| l);
+                let paths: Vec<String> = list
+                    .split(|c: char| c == ',' || c == '{' || c == '}' || c.is_whitespace())
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                for path in paths {
+                    let (name, qual) = split_callee(&path);
+                    self.push_blood_type_ref(name, qual, line);
+                }
+                return;
+            }
+            _ => {}
+        }
+        self.walk_blood_children(node);
+    }
+
+    fn walk_blood_children(&mut self, node: Node) {
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            self.walk_blood(child);
+        }
+    }
+
+    /// Walk a definition's children with it as the enclosing symbol and a fresh variable scope.
+    fn walk_blood_body(&mut self, node: Node, idx: u32, parent: Option<String>) {
+        let saved_env = std::mem::take(&mut self.local_env);
+        self.seed_blood_params(node, parent.as_deref());
+        self.scope_stack.push(idx);
+        self.walk_blood_children(node);
+        self.scope_stack.pop();
+        self.local_env = saved_env;
+    }
+
+    fn walk_blood_item(&mut self, node: Node) {
+        let kind = node.kind();
+        let full = dotted_name(node, self.src);
+        // `fn Line.total` is a method of `Line`; members of traits and services use the enclosing type.
+        let (parent, name) = match full.rsplit_once('.') {
+            Some((owner, name)) => (Some(blood_last_ident(owner)), name.to_string()),
+            None => (self.current_parent(), full),
+        };
+        if name.is_empty() {
+            self.walk_blood_children(node);
+            return;
+        }
+        let sym_kind = match kind {
+            "fn_item" if parent.is_some() => SymKind::Method,
+            "fn_item" => SymKind::Function,
+            "struct_item" => SymKind::Struct,
+            "enum_item" => SymKind::Enum,
+            "trait_item" => SymKind::Trait,
+            "service_item" => SymKind::Interface,
+            "layer_item" => SymKind::Class,
+            "type_item" => SymKind::TypeAlias,
+            _ => SymKind::Const,
+        };
+        match kind {
+            "fn_item" => {
+                if let Some(ret) = node.child_by_field_name("return") {
+                    let ret = blood_last_ident(self.text(ret));
+                    if !ret.is_empty() && !is_blood_builtin_type(&ret) {
+                        self.facts.fn_return_types.push((name.clone(), ret));
+                    }
+                }
+            }
+            "type_item" => {
+                if let Some(value) = node.child_by_field_name("value") {
+                    let target = blood_last_ident(self.text(value));
+                    if !target.is_empty() && !is_blood_builtin_type(&target) {
+                        self.facts.type_aliases.push((name.clone(), target));
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        let line = node.start_position().row as u32 + 1;
+        let idx = self.push_blood_sym(node, name.clone(), parent.clone(), sym_kind, false);
+        self.scope_stack.push(idx);
+        for derived in blood_derives(node, self.src) {
+            self.push_ref(derived, None, EdgeKind::Implements, line);
+        }
+        if kind == "layer_item" {
+            let mut cursor = node.walk();
+            let services: Vec<String> = node
+                .children_by_field_name("service", &mut cursor)
+                .map(|n| blood_last_ident(self.text(n)))
+                .collect();
+            for service in services {
+                self.push_ref(service, None, EdgeKind::Implements, line);
+            }
+        }
+        self.scope_stack.pop();
+
+        let is_container = matches!(kind, "trait_item" | "service_item" | "layer_item");
+        if is_container {
+            self.parent_stack.push(name);
+        }
+        self.walk_blood_body(node, idx, parent);
+        if is_container {
+            self.parent_stack.pop();
+        }
+    }
+
+    fn push_blood_sym(
+        &mut self,
+        node: Node,
+        name: String,
+        parent: Option<String>,
+        kind: SymKind,
+        is_test: bool,
+    ) -> u32 {
+        // Items are public unless marked `priv`.
+        let mut cursor = node.walk();
+        let private = node
+            .children(&mut cursor)
+            .any(|c| c.kind() == "visibility" && self.text(c) == "priv");
+        let sym = RawSymbol {
+            name,
+            parent,
+            kind,
+            signature: self.first_line_sig(node),
+            doc: self.preceding_doc(node),
+            start_line: node.start_position().row as u32 + 1,
+            end_line: node.end_position().row as u32 + 1,
+            exported: !private && !is_test,
+            is_test,
+        };
+        self.push_sym(node, sym)
+    }
+
+    fn push_blood_type_ref(&mut self, name: String, qualifier: Option<String>, line: u32) {
+        if name.len() > 1 && !is_blood_builtin_type(&name) {
+            self.push_ref(name, qualifier, EdgeKind::References, line);
+        }
+    }
+
+    /// Split a callee and replace a variable receiver with its type when that is known.
+    fn blood_callee(&self, raw: &str) -> (String, Option<String>) {
+        let (target, qual) = split_callee(raw);
+        let Some((recv, _)) = raw.rsplit_once('.') else {
+            return (target, qual);
+        };
+        let recv = recv.trim();
+        if recv == "Self" {
+            return (target, self.current_parent());
+        }
+        match self.local_env.get(recv) {
+            Some(ty) => (target, Some(ty.clone())),
+            None => (target, qual),
+        }
+    }
+
+    /// Type of a `let` value: `Line { .. }`, `Line.new(..)`, or `make_line(..)` via its return type.
+    fn blood_value_type(&self, value: Node) -> Option<String> {
+        match value.kind() {
+            "construct_expr" => {
+                let head = value.named_child(0).filter(|h| h.kind() == "path")?;
+                Some(blood_last_ident(self.text(head)))
+            }
+            "question_expr" => self.blood_value_type(value.named_child(0)?),
+            "call_expr" | "generic_call_expr" => {
+                let func = value.child_by_field_name("function")?;
+                let raw = self.text(func);
+                if raw.starts_with('.') {
+                    return None;
+                }
+                let (callee, qual) = split_callee(raw);
+                let constructor =
+                    callee == "new" || callee == "open" || callee.starts_with("from_");
+                match qual {
+                    Some(q) if constructor && q.starts_with(char::is_uppercase) => Some(q),
+                    _ => Some(format!("@ret:{callee}")),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn seed_blood_params(&mut self, node: Node, parent: Option<&str>) {
+        let Some(params) = node.child_by_field_name("parameters") else {
+            return;
+        };
+        let mut cursor = params.walk();
+        for param in params.children(&mut cursor) {
+            if param.kind() == "parameter"
+                && let Some(name) = param.child_by_field_name("name")
+                && let Some(ty) = param.child_by_field_name("type")
+            {
+                let mut ty = blood_last_ident(self.text(ty));
+                if ty == "Self"
+                    && let Some(parent) = parent
+                {
+                    ty = parent.to_string();
+                }
+                if !ty.is_empty() {
+                    self.local_env.insert(self.text(name).to_string(), ty);
+                }
+            }
+        }
+    }
 }
 
 // -----------------------------------------------------------------------------
 // Small language helpers
 // -----------------------------------------------------------------------------
+
+/// Join an item's `name` field, which Blood splits into segments (`fn Line.total`).
+fn dotted_name(node: Node, src: &[u8]) -> String {
+    let mut cursor = node.walk();
+    let from_field: String = node
+        .children_by_field_name("name", &mut cursor)
+        .filter_map(|n| n.utf8_text(src).ok())
+        .collect();
+    if !from_field.is_empty() {
+        return from_field.replace("r#", "");
+    }
+    // `namespace a.b` has no field name.
+    let text = node.utf8_text(src).unwrap_or("");
+    let rest = text.split_once(char::is_whitespace).map_or("", |(_, r)| r);
+    rest.trim().trim_end_matches(';').trim().to_string()
+}
+
+fn strip_type_args(s: &str) -> &str {
+    s.split('<').next().unwrap_or(s).trim()
+}
+
+/// Last segment of a Blood type or path: `view shop.Line<T>` -> `Line`.
+fn blood_last_ident(s: &str) -> String {
+    let mut base = strip_type_args(s);
+    for prefix in ["view ", "dyn ", "mut ", "move "] {
+        base = base.strip_prefix(prefix).unwrap_or(base).trim_start();
+    }
+    let last = base.rsplit('.').next().unwrap_or(base).trim();
+    if last.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        last.to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// Traits named in an item's `@derive(...)` attributes.
+fn blood_derives(node: Node, src: &[u8]) -> Vec<String> {
+    let mut cursor = node.walk();
+    node.children(&mut cursor)
+        .filter(|c| c.kind() == "attribute")
+        .filter_map(|c| {
+            let text = c.utf8_text(src).ok()?;
+            text.strip_prefix("@derive(")?.strip_suffix(')')
+        })
+        .flat_map(|list| list.split(','))
+        .map(blood_last_ident)
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+fn is_blood_builtin_type(name: &str) -> bool {
+    matches!(
+        name,
+        "bool"
+            | "str"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "f16"
+            | "f32"
+            | "f64"
+            | "Vec"
+            | "Option"
+            | "Result"
+            | "Box"
+            | "Map"
+            | "Set"
+            | "Self"
+    )
+}
 
 fn has_rust_pub(node: Node) -> bool {
     let mut cursor = node.walk();

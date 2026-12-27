@@ -12,7 +12,7 @@ For autonomous agent installation and MCP wiring, see [AGENT_SETUP.md](AGENT_SET
 
 ### Core Capabilities
 
-- **Multi-language static `tree-sitter` extraction (zero CGO)**: Rust, Go, TypeScript, TSX, JavaScript, Python, Elixir.
+- **Multi-language static `tree-sitter` extraction (zero CGO)**: Rust, Go, TypeScript, TSX, JavaScript, Python, Elixir, [Blood](https://blood-lang.org/).
 - **Pure-Rust Semantic-Lite resolution (built-in default, zero external tools)**:
   - **Local type & return-type inference**: tracks parameter types (`a: &Alpha`), `self`, generic bounds (`<T: Runner>`), `Self::` inside `impl` blocks, and cross-file `let b = make_beta()` return types to disambiguate overloaded methods with **0 false positives**.
   - **Repo-wide alias & `pub use` re-export closure**: resolves fixed-point `type Alias = Target` and `pub use inner::Secret as PublicAlias` chains across files.
@@ -148,7 +148,7 @@ Choose another tool when:
 - **You need live interactive IDE refactoring, inline type errors, or real-time proc-macro expansion on a single workspace -> use `rust-analyzer` / LSP**: `rgraphd` is a read-only navigation & context graph for agents, not a compiler diagnostics or automated rename engine.
 - **You want natural-language vector / embedding search -> use `gortex` (with embeddings) or a vector code index**: `rgraphd` intentionally omits embedding models and vector DBs to keep RAM, CPU, and complexity minimal.
 - **You rarely need call graphs and work on a single small repo -> use `ripgrep` + `fd` + `ast-grep`**: Stateless CLI tools have zero background daemon and zero on-disk index.
-- **You need out-of-the-box support for languages outside Rust/Go/TS/JS/Python/Elixir -> use `gortex` or `universal-ctags`** (or ingest a SCIP index from any SCIP-compatible language indexer via `rgraphd ingest-scip`).
+- **You need out-of-the-box support for languages outside Rust/Go/TS/JS/Python/Elixir/Blood -> use `gortex` or `universal-ctags`** (or ingest a SCIP index from any SCIP-compatible language indexer via `rgraphd ingest-scip`).
 - **You need hosted, cross-organization search across thousands of repositories -> use Sourcegraph / Zoekt**: `rgraphd` is built as a fast local per-machine daemon, not a multi-tenant web service.
 
 ---

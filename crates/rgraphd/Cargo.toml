@@ -28,13 +28,14 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.10"
 tantivy = { version = "0.22", default-features = false, features = ["mmap"] }
-tree-sitter = "0.24"
+tree-sitter = "0.25"
 tree-sitter-elixir = "0.3"
 tree-sitter-go = "0.23"
 tree-sitter-javascript = "0.23"
 tree-sitter-python = "0.23"
 tree-sitter-rust = "0.23"
 tree-sitter-typescript = "0.23"
+tree-sitter-language = "0.1"
 walkdir = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -42,6 +43,9 @@ notify = { version = "7", default-features = false, features = ["macos_fsevent"]
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 notify = "7"
+
+[build-dependencies]
+cc = "1"
 
 [dev-dependencies]
 tempfile = "3"

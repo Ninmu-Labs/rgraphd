@@ -34,6 +34,7 @@ pub enum Lang {
     JavaScript = 5,
     Python = 6,
     Elixir = 7,
+    Blood = 8,
 }
 
 impl Lang {
@@ -47,6 +48,7 @@ impl Lang {
             "js" | "mjs" | "cjs" | "jsx" => Some(Self::JavaScript),
             "py" => Some(Self::Python),
             "ex" | "exs" => Some(Self::Elixir),
+            "blood" => Some(Self::Blood),
             _ => None,
         }
     }
@@ -60,6 +62,7 @@ impl Lang {
             5 => Some(Self::JavaScript),
             6 => Some(Self::Python),
             7 => Some(Self::Elixir),
+            8 => Some(Self::Blood),
             _ => None,
         }
     }
@@ -73,6 +76,7 @@ impl Lang {
             Self::JavaScript => "javascript",
             Self::Python => "python",
             Self::Elixir => "elixir",
+            Self::Blood => "blood",
         }
     }
 }
