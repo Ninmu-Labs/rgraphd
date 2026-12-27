@@ -1,4 +1,5 @@
 use crate::bare_index::{validate_id, validate_oid};
+use crate::types::EXTRACTOR_VERSION;
 use anyhow::{Context, Result, ensure};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -48,6 +49,10 @@ impl DiskCache {
             unlinked_pinned: BTreeMap::new(),
             _lock: lock,
         };
+        // Snapshots of another extractor version lack what this one finds.
+        let stamp = cache.root.join(".extractor-version");
+        let current = EXTRACTOR_VERSION.to_string();
+        let outdated = fs::read_to_string(&stamp).ok().as_deref() != Some(current.as_str());
         let mut files = Vec::new();
         for repo in fs::read_dir(&cache.root)? {
             let repo = repo?;
@@ -67,7 +72,9 @@ impl DiskCache {
                     let name = name.to_str().unwrap_or_default();
                     let oid = name.split('.').next().unwrap_or_default();
                     if validate_oid(oid).is_ok()
-                        && (name.ends_with(".csr.tmp") || name.ends_with(".scip.tmp"))
+                        && (name.ends_with(".csr.tmp")
+                            || name.ends_with(".scip.tmp")
+                            || (outdated && &name[oid.len()..] == ".csr"))
                     {
                         fs::remove_file(file.path())?;
                     } else if name == "store.redb"
@@ -96,6 +103,9 @@ impl DiskCache {
                 }
             }
             cache.remove_empty_dir(&dir);
+        }
+        if outdated {
+            fs::write(&stamp, current)?;
         }
         files.sort_unstable();
         for (_, path, bytes) in files {
@@ -308,6 +318,28 @@ impl DiskCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshots_of_another_extractor_version_are_dropped() {
+        let root = tempfile::tempdir().unwrap();
+        let open = || DiskCache::open(root.path().to_path_buf(), 1 << 20).unwrap();
+        let csr = root
+            .path()
+            .join("repo")
+            .join(format!("{}.csr", "a".repeat(40)));
+        let scip = csr.with_extension("scip");
+        fs::create_dir_all(csr.parent().unwrap()).unwrap();
+        fs::write(&csr, "old").unwrap();
+        fs::write(&scip, "upload").unwrap();
+        drop(open());
+        assert!(!csr.exists() && scip.exists());
+        fs::write(&csr, "new").unwrap();
+        drop(open());
+        assert!(csr.exists());
+        fs::write(root.path().join(".extractor-version"), "0").unwrap();
+        drop(open());
+        assert!(!csr.exists() && scip.exists());
+    }
 
     #[test]
     fn evicted_pinned_file_keeps_disk_charge_until_unpinned() {

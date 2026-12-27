@@ -24,7 +24,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-const MAX_OVERLAY_CACHE: usize = 16;
+const MAX_OVERLAY_CACHE: usize = 64;
+/// How long an overlay is served before its worktree is looked at again.
+const OVERLAY_FRESH_TTL: Duration = Duration::from_secs(2);
 const OVERLAY_IDLE_TTL: Duration = Duration::from_secs(600);
 
 /// String interner used while building a CSR snapshot.
@@ -269,6 +271,19 @@ pub fn build_csr_snapshot(
     let mut fwd_adj: Vec<Vec<EdgeRecord>> = vec![Vec::new(); num_nodes];
     let mut rev_adj: Vec<Vec<EdgeRecord>> = vec![Vec::new(); num_nodes];
 
+    // Blood files by the last segment of their namespace: `rgraphd.text` is called as `text.split`.
+    let mut blood_spaces: HashMap<&str, Vec<u32>> = HashMap::new();
+    for (file_idx, entry) in entries.iter().enumerate() {
+        if entry.lang == Lang::Blood
+            && let Some(f) = facts_map.get(&(entry.blob_hash, entry.lang))
+        {
+            for sym in f.symbols.iter().filter(|s| s.kind == SymKind::Module) {
+                let last = sym.name.rsplit('.').next().unwrap_or(&sym.name);
+                blood_spaces.entry(last).or_default().push(file_idx as u32);
+            }
+        }
+    }
+
     for (file_idx, entry) in entries.iter().enumerate() {
         let file_id = file_idx as u32;
         let sym_start = files[file_idx].sym_start;
@@ -321,15 +336,27 @@ pub fn build_csr_snapshot(
                 };
                 resolve_type_alias(base, &type_aliases)
             });
-            if let Some(target_id) = resolve_target(
-                &r.target_name,
-                norm_qual.as_deref(),
-                file_id,
-                &imported_names,
-                &by_file_and_name,
-                &by_qual,
-                &by_name,
-            ) && target_id != from_id
+            // A namespace in front says where to look, even if a symbol has the same name.
+            let spaces = match norm_qual.as_deref() {
+                Some(q) if entry.lang == Lang::Blood => blood_spaces.get(q),
+                _ => None,
+            };
+            let target = match spaces {
+                Some(ids) => ids
+                    .iter()
+                    .find_map(|&id| by_file_and_name.get(&(id, r.target_name.clone())).copied()),
+                None => resolve_target(
+                    &r.target_name,
+                    norm_qual.as_deref(),
+                    file_id,
+                    &imported_names,
+                    &by_file_and_name,
+                    &by_qual,
+                    &by_name,
+                ),
+            };
+            if let Some(target_id) = target
+                && target_id != from_id
             {
                 fwd_adj[from_id as usize].push(EdgeRecord::new(target_id, r.kind, r.line));
                 rev_adj[target_id as usize].push(EdgeRecord::new(from_id, r.kind, r.line));
@@ -543,8 +570,18 @@ pub struct WorktreeOverlay {
     pub changed_symbol_summary: Vec<String>,
 }
 
+struct CachedOverlay {
+    overlay: Arc<WorktreeOverlay>,
+    /// `git::worktree_fingerprint` from just before the build; `None` if it was unknown.
+    fingerprint: Option<u64>,
+    /// When the overlay was last known to match the worktree.
+    checked: Instant,
+    last_used: Instant,
+}
+
 pub struct OverlayCache {
-    lru: Mutex<LruCache<PathBuf, (Arc<WorktreeOverlay>, Instant)>>,
+    /// By worktree and repo name: a repo can be tracked under two names, each with its own snapshot.
+    lru: Mutex<LruCache<(PathBuf, String), CachedOverlay>>,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -564,6 +601,8 @@ impl OverlayCache {
         }
     }
 
+    /// Return the overlay for a worktree, rebuilding it only if the worktree or `base` changed.
+    /// Edits are noticed once the cached overlay is older than `OVERLAY_FRESH_TTL`.
     pub fn get_or_build(
         &self,
         worktree_root: &Path,
@@ -572,40 +611,69 @@ impl OverlayCache {
     ) -> Result<Arc<WorktreeOverlay>> {
         let canon =
             std::fs::canonicalize(worktree_root).unwrap_or_else(|_| worktree_root.to_path_buf());
+        let key = (canon.clone(), base.repo_name.clone());
+        let now = Instant::now();
+        let mut stale = None;
+        if let Some(c) = self.lru.lock().get_mut(&key)
+            && c.overlay.base_commit == base.commit_oid()
+            && c.last_used.elapsed() < OVERLAY_IDLE_TTL
         {
-            let mut guard = self.lru.lock();
-            if let Some((ov, last_used)) = guard.get_mut(&canon)
-                && ov.base_commit == base.commit_oid()
-                && last_used.elapsed() < OVERLAY_IDLE_TTL
-            {
-                *last_used = Instant::now();
+            c.last_used = now;
+            if c.checked.elapsed() < OVERLAY_FRESH_TTL {
                 self.hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(Arc::clone(ov));
+                return Ok(Arc::clone(&c.overlay));
             }
+            stale = Some((Arc::clone(&c.overlay), c.fingerprint));
+        }
+
+        // Taken before the build and without the lock: an edit during the build then shows up as
+        // a difference at the next check, and other worktrees aren't held up by the file stats.
+        let fingerprint = git::worktree_fingerprint(&canon);
+        if let Some((overlay, built_from)) = stale
+            && fingerprint.is_some()
+            && fingerprint == built_from
+        {
+            if let Some(c) = self.lru.lock().peek_mut(&key)
+                && Arc::ptr_eq(&c.overlay, &overlay)
+            {
+                c.checked = now;
+            }
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(overlay);
         }
         self.misses.fetch_add(1, Ordering::Relaxed);
         let overlay = Arc::new(build_worktree_overlay(&canon, base, store)?);
         let _ = store.save_manifest(&overlay.manifest);
-        self.lru
-            .lock()
-            .put(canon, (Arc::clone(&overlay), Instant::now()));
+        self.lru.lock().put(
+            key,
+            CachedOverlay {
+                overlay: Arc::clone(&overlay),
+                fingerprint,
+                checked: now,
+                last_used: Instant::now(),
+            },
+        );
         Ok(overlay)
     }
 
     pub fn invalidate(&self, worktree_root: &Path) {
         let canon =
             std::fs::canonicalize(worktree_root).unwrap_or_else(|_| worktree_root.to_path_buf());
-        self.lru.lock().pop(&canon);
+        self.remove_if(|(root, _), _| *root == canon);
     }
 
     pub fn evict_idle(&self) {
+        self.remove_if(|_, c| c.last_used.elapsed() >= OVERLAY_IDLE_TTL);
+    }
+
+    fn remove_if(&self, gone: impl Fn(&(PathBuf, String), &CachedOverlay) -> bool) {
         let mut guard = self.lru.lock();
-        let expired: Vec<PathBuf> = guard
+        let keys: Vec<_> = guard
             .iter()
-            .filter(|(_, (_, last_used))| last_used.elapsed() >= OVERLAY_IDLE_TTL)
+            .filter(|(k, c)| gone(k, c))
             .map(|(k, _)| k.clone())
             .collect();
-        for k in expired {
+        for k in keys {
             guard.pop(&k);
         }
     }
@@ -615,7 +683,7 @@ impl OverlayCache {
         let guard = self.lru.lock();
         guard
             .iter()
-            .flat_map(|(_, (ov, _))| ov.manifest.changed_files.values().copied())
+            .flat_map(|(_, c)| c.overlay.manifest.changed_files.values().copied())
             .collect()
     }
 

@@ -1,5 +1,6 @@
 //! Drop-in compatible implementation of all 21 `gortex mcp --tools nav` MCP tools.
 
+use crate::git;
 use crate::resolve::{OverlayCache, WorktreeOverlay};
 use crate::store::{BlobStore, GraphSnapshot};
 use crate::text::TextIndex;
@@ -55,19 +56,15 @@ impl QueryEngine {
     }
 
     /// Resolve an optional `view.root` / `view.worktree` path into a cached `WorktreeOverlay`.
+    /// `None` if the worktree belongs to another repository than `snap`.
     fn resolve_overlay(&self, args: &Value, snap: &GraphSnapshot) -> Option<Arc<WorktreeOverlay>> {
-        let wt = args
-            .get("view")
-            .and_then(|v| {
-                v.get("worktree")
-                    .or_else(|| v.get("root"))
-                    .or_else(|| v.get("path"))
-            })
-            .and_then(Value::as_str)?;
-        let wt_path = Path::new(wt);
+        let wt_path = view_path(args)?;
         if !wt_path.exists() {
             let _ = self.store.remove_manifest(wt_path);
             self.overlays.invalidate(wt_path);
+            return None;
+        }
+        if git::shared_git_dir(wt_path) != git::shared_git_dir(&snap.repo_root) {
             return None;
         }
         self.overlays.get_or_build(wt_path, snap, &self.store).ok()
@@ -162,7 +159,7 @@ impl QueryEngine {
 
         let mut candidates = Vec::new();
         if let Some(ep) = entry_point
-            && let Some((snap, sid)) = self.locate_symbol(ep, repo)
+            && let Some((snap, sid)) = self.locate_symbol(ep, args)
         {
             candidates.push((snap, sid, 1000u32));
         }
@@ -226,9 +223,8 @@ impl QueryEngine {
 
     fn tool_get_symbol(&self, args: &Value) -> Result<Value> {
         let id = req_str(args, "id")?;
-        let repo = arg_str(args, "repo");
         let detail = arg_str(args, "detail").unwrap_or("brief");
-        let Some((snap, sym_id)) = self.locate_symbol(id, repo) else {
+        let Some((snap, sym_id)) = self.locate_symbol(id, args) else {
             bail!("symbol not found: {id}");
         };
         let mut out = format_node_brief(&snap, sym_id);
@@ -255,9 +251,8 @@ impl QueryEngine {
 
     fn tool_get_symbol_source(&self, args: &Value) -> Result<Value> {
         let id = req_str(args, "id")?;
-        let repo = arg_str(args, "repo");
         let ctx_lines = arg_usize(args, "context_lines", 3) as u32;
-        let Some((snap, sym_id)) = self.locate_symbol(id, repo) else {
+        let Some((snap, sym_id)) = self.locate_symbol(id, args) else {
             bail!("symbol not found: {id}");
         };
         let n = &snap.nodes()[sym_id as usize];
@@ -279,13 +274,12 @@ impl QueryEngine {
 
     fn tool_get_callers(&self, args: &Value) -> Result<Value> {
         let id = req_str(args, "id")?;
-        let repo = arg_str(args, "repo");
         let depth = arg_usize(args, "depth", 2).clamp(1, 8);
         let limit = arg_usize(args, "limit", 50);
         let exclude_tests = arg_bool(args, "exclude_tests", false);
         let compact = arg_bool(args, "compact", false);
 
-        let Some((snap, start_id)) = self.locate_symbol(id, repo) else {
+        let Some((snap, start_id)) = self.locate_symbol(id, args) else {
             bail!("symbol not found: {id}");
         };
         let overlay = self.resolve_overlay(args, &snap);
@@ -304,12 +298,11 @@ impl QueryEngine {
 
     fn tool_get_call_chain(&self, args: &Value) -> Result<Value> {
         let id = req_str(args, "id")?;
-        let repo = arg_str(args, "repo");
         let depth = arg_usize(args, "depth", 4).clamp(1, 8);
         let limit = arg_usize(args, "limit", 50);
         let compact = arg_bool(args, "compact", false);
 
-        let Some((snap, start_id)) = self.locate_symbol(id, repo) else {
+        let Some((snap, start_id)) = self.locate_symbol(id, args) else {
             bail!("symbol not found: {id}");
         };
         let overlay = self.resolve_overlay(args, &snap);
@@ -328,13 +321,12 @@ impl QueryEngine {
 
     fn tool_find_usages(&self, args: &Value) -> Result<Value> {
         let id = req_str(args, "id")?;
-        let repo = arg_str(args, "repo");
         let limit = arg_usize(args, "limit", 50);
         let exclude_tests = arg_bool(args, "exclude_tests", false);
         let group_by = arg_str(args, "group_by");
         let compact = arg_bool(args, "compact", false);
 
-        let Some((snap, sym_id)) = self.locate_symbol(id, repo) else {
+        let Some((snap, sym_id)) = self.locate_symbol(id, args) else {
             bail!("symbol not found: {id}");
         };
         let overlay = self.resolve_overlay(args, &snap);
@@ -400,8 +392,7 @@ impl QueryEngine {
 
     fn tool_find_implementations(&self, args: &Value) -> Result<Value> {
         let id = req_str(args, "id")?;
-        let repo = arg_str(args, "repo");
-        let Some((snap, sym_id)) = self.locate_symbol(id, repo) else {
+        let Some((snap, sym_id)) = self.locate_symbol(id, args) else {
             bail!("symbol not found: {id}");
         };
         let impls: Vec<Value> = snap
@@ -415,9 +406,8 @@ impl QueryEngine {
 
     fn tool_find_overrides(&self, args: &Value) -> Result<Value> {
         let id = req_str(args, "id")?;
-        let repo = arg_str(args, "repo");
         let direction = arg_str(args, "direction").unwrap_or("children");
-        let Some((snap, sym_id)) = self.locate_symbol(id, repo) else {
+        let Some((snap, sym_id)) = self.locate_symbol(id, args) else {
             bail!("symbol not found: {id}");
         };
         let edges = if direction == "parents" {
@@ -435,8 +425,7 @@ impl QueryEngine {
 
     fn tool_get_editing_context(&self, args: &Value) -> Result<Value> {
         let path = req_str(args, "path")?;
-        let repo = arg_str(args, "repo");
-        let Some((snap, file_id)) = self.locate_file(path, repo) else {
+        let Some((snap, file_id)) = self.locate_file(path, args) else {
             bail!("file not found: {path}");
         };
         let f = &snap.files()[file_id as usize];
@@ -612,9 +601,8 @@ impl QueryEngine {
 
     fn tool_get_file_summary(&self, args: &Value) -> Result<Value> {
         let path = req_str(args, "path")?;
-        let repo = arg_str(args, "repo");
         let compact = arg_bool(args, "compact", false);
-        let Some((snap, file_id)) = self.locate_file(path, repo) else {
+        let Some((snap, file_id)) = self.locate_file(path, args) else {
             bail!("file not found: {path}");
         };
         let f = &snap.files()[file_id as usize];
@@ -671,11 +659,10 @@ impl QueryEngine {
 
     fn tool_get_dependencies(&self, args: &Value) -> Result<Value> {
         let id = req_str(args, "id")?;
-        let repo = arg_str(args, "repo");
         let depth = arg_usize(args, "depth", 2).clamp(1, 8);
         let limit = arg_usize(args, "limit", 50);
         let compact = arg_bool(args, "compact", false);
-        let Some((snap, start_id)) = self.locate_symbol(id, repo) else {
+        let Some((snap, start_id)) = self.locate_symbol(id, args) else {
             bail!("symbol not found: {id}");
         };
         let overlay = self.resolve_overlay(args, &snap);
@@ -694,11 +681,10 @@ impl QueryEngine {
 
     fn tool_get_dependents(&self, args: &Value) -> Result<Value> {
         let id = req_str(args, "id")?;
-        let repo = arg_str(args, "repo");
         let depth = arg_usize(args, "depth", 3).clamp(1, 8);
         let limit = arg_usize(args, "limit", 50);
         let compact = arg_bool(args, "compact", false);
-        let Some((snap, start_id)) = self.locate_symbol(id, repo) else {
+        let Some((snap, start_id)) = self.locate_symbol(id, args) else {
             bail!("symbol not found: {id}");
         };
         let overlay = self.resolve_overlay(args, &snap);
@@ -848,8 +834,20 @@ impl QueryEngine {
     // Helpers
     // -------------------------------------------------------------------------
 
-    fn locate_symbol(&self, id: &str, repo: Option<&str>) -> Option<(Arc<GraphSnapshot>, u32)> {
-        for snap in self.active_snapshots(repo) {
+    /// Snapshots to look an id or path up in. Several repos can have the same one, so the repo that
+    /// the `view` worktree belongs to comes first.
+    fn lookup_snapshots(&self, args: &Value) -> Vec<Arc<GraphSnapshot>> {
+        let mut snaps = self.active_snapshots(arg_str(args, "repo"));
+        if snaps.len() > 1
+            && let Some(dir) = view_path(args).and_then(git::shared_git_dir)
+        {
+            snaps.sort_by_cached_key(|s| git::shared_git_dir(&s.repo_root).as_ref() != Some(&dir));
+        }
+        snaps
+    }
+
+    fn locate_symbol(&self, id: &str, args: &Value) -> Option<(Arc<GraphSnapshot>, u32)> {
+        for snap in self.lookup_snapshots(args) {
             if let Some(sid) = snap.resolve_node_id(id) {
                 return Some((snap, sid));
             }
@@ -857,8 +855,8 @@ impl QueryEngine {
         None
     }
 
-    fn locate_file(&self, path: &str, repo: Option<&str>) -> Option<(Arc<GraphSnapshot>, u32)> {
-        for snap in self.active_snapshots(repo) {
+    fn locate_file(&self, path: &str, args: &Value) -> Option<(Arc<GraphSnapshot>, u32)> {
+        for snap in self.lookup_snapshots(args) {
             let cleaned = path
                 .strip_prefix(&format!("{}/", snap.repo_name))
                 .unwrap_or(path);
@@ -874,15 +872,13 @@ impl QueryEngine {
         if p.is_absolute() && p.exists() {
             return Ok(p.to_path_buf());
         }
+        // With a worktree in view, files come from there and never from another repo.
+        let view = view_path(args).filter(|p| gix::open(*p).is_ok());
         for snap in self.active_snapshots(arg_str(args, "repo")) {
             let cleaned = path_arg
                 .strip_prefix(&format!("{}/", snap.repo_name))
                 .unwrap_or(path_arg);
-            let root = self
-                .resolve_overlay(args, &snap)
-                .map(|o| o.worktree_root.clone())
-                .unwrap_or_else(|| snap.repo_root.clone());
-            let candidate = root.join(cleaned);
+            let candidate = view.unwrap_or(&snap.repo_root).join(cleaned);
             if candidate.exists() {
                 return Ok(candidate);
             }
@@ -981,6 +977,16 @@ impl QueryEngine {
 // -----------------------------------------------------------------------------
 // Traversal & formatting helpers
 // -----------------------------------------------------------------------------
+
+/// The worktree a request asks about, if any.
+fn view_path(args: &Value) -> Option<&Path> {
+    let view = args.get("view")?;
+    view.get("worktree")
+        .or_else(|| view.get("root"))
+        .or_else(|| view.get("path"))
+        .and_then(Value::as_str)
+        .map(Path::new)
+}
 
 #[allow(clippy::too_many_arguments)]
 fn bfs_traverse(

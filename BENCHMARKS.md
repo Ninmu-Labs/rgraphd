@@ -133,7 +133,7 @@ Measured via `rgraphd bench <repo> --threads 2` (in-process CSR & overlay microb
 
 **Linked worktree overlay latency (`voxeltron-v1-wt`, 10 real worktrees ~1,380 commits diverged from primary)**:
 - First-access overlay build (via `gix` in-process delta + parsing unseen blobs into `redb` + reverse-import tombstoning): **129 ms – 1,051 ms** (median **390 ms**).
-- Subsequent queries to cached worktrees (LRU max 16, 10-min sliding TTL): **0 ms overlay cost**.
+- Subsequent queries to cached worktrees (measured with LRU max 16, 10-min sliding TTL, before the worktree was rechecked every 2 seconds): **0 ms overlay cost**.
 
 ---
 

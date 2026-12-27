@@ -52,6 +52,22 @@ pub fn checkout(b: Box2) -> u64 needs { shop.cart.Store } fails { Oops } {
 }
 "#;
 
+// A namespace named like a symbol, functions that exist in both files, and a shadowed variable.
+const REGEX: &str = r#"namespace regex
+pub fn compile(s: str) -> u64 { 1 }
+pub fn split(s: str) -> u64 { 2 }
+"#;
+
+const TEXT: &str = r#"namespace shop.text
+pub fn text(s: str) -> u64 { 0 }
+pub fn split(s: str) -> u64 { regex.compile(s) }
+pub fn both(s: str) -> u64 { regex.split(s) }
+pub fn shadow(b: shop.main.Box2) -> u64 {
+    let b = b.total()
+    b
+}
+"#;
+
 fn facts(src: &str) -> FileFacts {
     extract_facts(Lang::Blood, src.as_bytes())
 }
@@ -119,6 +135,13 @@ fn survives_unfinished_code() {
     assert!(f.refs.iter().any(|r| r.target_name == "helper"));
 }
 
+#[test]
+fn signature_and_doc_skip_attributes() {
+    let f = facts("/// Outer.\n@inline\n/// Inner.\npub fn number(s: str) -> u64 { 1 }\n");
+    assert_eq!(f.symbols[0].signature, "pub fn number(s: str) -> u64 { 1 }");
+    assert_eq!(f.symbols[0].doc, "/// Outer.\n/// Inner.");
+}
+
 fn git(dir: &Path, args: &[&str]) {
     let ok = Command::new("git")
         .current_dir(dir)
@@ -139,6 +162,8 @@ fn resolves_calls_across_files() {
     fs::create_dir_all(&data).unwrap();
     fs::write(repo.join("cart.blood"), CART).unwrap();
     fs::write(repo.join("main.blood"), MAIN).unwrap();
+    fs::write(repo.join("regex.blood"), REGEX).unwrap();
+    fs::write(repo.join("text.blood"), TEXT).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "initial"]);
@@ -164,4 +189,9 @@ fn resolves_calls_across_files() {
     let box_total = callers("main.blood::Box2::total");
     assert!(box_total.contains("main.blood::checkout"), "{box_total}");
     assert!(!box_total.contains("totals add up"), "{box_total}");
+    assert!(box_total.contains("text.blood::shadow"), "{box_total}");
+    assert!(!line_total.contains("text.blood::shadow"), "{line_total}");
+    assert!(callers("regex.blood::compile").contains("text.blood::split"));
+    assert!(callers("regex.blood::split").contains("text.blood::both"));
+    assert!(!callers("text.blood::split").contains("text.blood::both"));
 }
