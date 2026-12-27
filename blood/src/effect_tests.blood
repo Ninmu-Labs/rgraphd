@@ -1,0 +1,108 @@
+/// The disk is an effect, so a test can put a failing one under the real code: these stop it at
+/// each step in turn, as a full disk or a power cut would, and then look at what is left.
+namespace rgraphd.effect_tests
+
+@derive(Copy) priv struct Disk { priv step: u64, priv fail_at: u64 }
+
+/// Whether the disk still works; every change to it counts as a step.
+priv fn works(d: std.sync.Shared<std.sync.Mutex<Disk>>) -> bool {
+    std.sync.Shared.with_mutex<Disk, bool>(d, |mut s: Disk| -> bool {
+        s.step += 1
+        s.step < s.fail_at
+    })
+}
+
+priv fn full(path: str) -> std.sys.IoError { std.sys.io_of(std.os.ENOSPC, path) }
+
+/// The real file system until step `fail_at`; from then on nothing can be changed. The write that
+/// it breaks at still writes half of its bytes.
+priv layer FailingFs(move disk: std.sync.Shared<std.sync.Mutex<Disk>>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if works(disk) { return std.sys.Fs.write_at(fd, at, bytes)? }
+        let _ = std.sys.Fs.write_at(fd, at, bytes[0..bytes.len / 2])?
+        fail full("write")
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if works(disk) { return std.sys.Fs.write_all(fd, bytes)? }
+        std.sys.Fs.write_all(fd, bytes[0..bytes.len / 2])?
+        fail full("write")
+    }
+    fn write(path: str, bytes: std.Vec<u8>) fails { std.sys.IoError } {
+        if works(disk) { return std.sys.Fs.write(path, bytes)? }
+        std.sys.Fs.write(path, bytes.view_of()[0..bytes.len() / 2].to_vec())?
+        fail full(path)
+    }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { if works(disk) { std.sys.Fs.truncate(fd, len)? } else { fail full("truncate") } }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { if works(disk) { std.sys.Fs.sync(fd, how)? } else { fail full("sync") } }
+    fn rename(from: str, to: str) fails { std.sys.IoError } { if works(disk) { std.sys.Fs.rename(from, to)? } else { fail full(to) } }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { if works(disk) { std.sys.Fs.rename_os(from, to)? } else { fail full("rename") } }
+    fn remove(path: str) fails { std.sys.IoError } { if works(disk) { std.sys.Fs.remove(path)? } else { fail full(path) } }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { if works(disk) { std.sys.Fs.make_dir_all(path)? } else { fail full(path) } }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { if works(disk) { std.sys.Fs.create_dir_mode(path, mode)? } else { fail full(path) } }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { if works(disk) { std.sys.Fs.sync_dir_os(dir)? } else { fail full("directory") } }
+    ..
+}
+
+priv fn repository(dir: str, file: str, text: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write("$dir/$file", std.bytes.of_str(text))?
+    let all: Vec<Vec<str>> = [["init", "-q"], ["add", "."], ["commit", "-qmone"]]
+    for args in all {
+        let c = std.sys.command("git")
+        c.cwd = dir.clone()
+        c.args = ["-c", "user.name=test", "-c", "user.email=test@example.com"]
+        c.args.append_cloned(args)
+        let _ = std.sys.Process.run(c)?
+    }
+}
+
+test "effects: a disk that fails at any step of `track` never harms what was tracked before" {
+    provide { std.sys.Host, std.tasks.PoolTasks, rgraphd.ts.C, rgraphd.ts.Mem } {
+        let top = "/tmp/rgraphd-disk-${std.sys.Process.pid()}"
+        defer std.sys.Fs.remove_tree(top) catch { _ => () }
+        repository("$top/one", "a.rs", "pub fn first_one() {}\n")?
+        repository("$top/two", "b.rs", "pub fn second_one() {}\n")?
+        let failed: u64 = 0
+        let step: u64 = 1
+        let whole = false
+        while !whole {
+            assert step < 200
+            let dir = "$top/store$step"
+            assert rgraphd.daemon.track_alone(dir, "$top/one", "one", 1)? is .Done { .. }
+
+            // The second repository, on the failing disk.
+            let disk = std.sync.Shared.new(std.sync.Mutex.new<Disk>(Disk { step: 0, fail_at: step }))
+            let said = false
+            provide { FailingFs(move disk) } {
+                let r: Option<rgraphd.daemon.Alone> = try rgraphd.daemon.track_alone(dir, "$top/two", "two", 1)
+                said = r is .Some(.Done { .. })
+            }
+            whole = said
+            if !said { failed += 1 }
+
+            // Afterwards the list is whole, it has what the command said, and the next one works.
+            let names = rgraphd.daemon.load_repos(dir).map { r => r.name.clone() }
+            assert names.contains("one")
+            assert !said || names.contains("two")
+            assert rgraphd.daemon.track_alone(dir, "$top/two", "two", 1)? is .Done { .. }
+            for text in ["first_one", "second_one"] { assert found(dir, text)? == 1 }
+            std.sys.Fs.remove_tree(dir)?
+            step += 1
+        }
+        // It did fail at many different steps.
+        assert failed >= 8
+    }
+}
+
+/// In how many documents of all text segments of the store `word` is.
+priv fn found(dir: str, word: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for e in std.sys.Fs.list("$dir/text")? {
+        if !e.name.ends_with(".seg") { continue }
+        if rgraphd.words.open("$dir/text/${e.name}") is .Some(s) {
+            if s.is_sound() { n += s.postings(rgraphd.words.hashes(std.bytes.of_str(word))[0]).len() }
+            rgraphd.words.Segment.close(move s)
+        }
+    }
+    n
+}

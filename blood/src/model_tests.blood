@@ -1,0 +1,266 @@
+/// Models of how the daemon keeps its store and its answers whole while several threads and
+/// processes work at once. The walk visits every state that any order of steps can reach, so
+/// `Proved` holds for all orders within the sizes given here. It is about the model: the steps
+/// are written after `rgraphd.daemon`, which each action names.
+///
+/// Each model also runs with one rule left out, and then has to fail. A model that can't fail
+/// proves nothing.
+namespace rgraphd.model_tests
+
+priv fn bfs(name: str) -> verify.ExploreOptions { .{ name: name.clone(), max_states: .Some(300_000), deadlock: true } }
+priv fn broke(op: str, why: str) -> verify.FailureId { verify.FailureId.invariant(op, verify.FailureKind.Custom(why.clone())) }
+priv fn trips<A>(mutant: str, proof: verify.Proof<A>, op: str, why: str) -> verify.BreakVerdict {
+    verify.breaks(mutant, proof, op: Option.Some(op.clone()), kind: Option.Some(verify.FailureKind.Custom(why.clone())))
+}
+
+// ---- Several writers, one store: `track_alone`, `track_held`, `claim` ----
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum TrackPc { Claim, Load, Index, Save, Release, Done, Dead }
+@derive(Eq, Copy)
+priv enum StoreBug { None, NoLock, SaveBeforeIndex }
+
+/// Three `track` commands, each for another repository, which is a bit in `disk` and `mine`.
+/// One may be killed at any point, and the kernel then lets go of its lock. Repository 2 can't be
+/// indexed.
+@derive(Eq, Ord, Hash, Copy)
+priv struct StoreState { priv pc: [TrackPc; 3], priv mine: [u8; 3], priv holder: u8, priv disk: u8, priv kills: u8 }
+@derive(Eq, Ord, Hash, Copy)
+priv enum StoreAct { Run { p: u8 }, Kill { p: u8 }, Idle }
+@derive(Copy)
+priv struct StoreModel { priv bug: StoreBug }
+
+priv const FREE: u8 = 9
+priv const BROKEN: u64 = 2
+
+priv fn store_over(s: StoreState) -> bool {
+    for p in 0..3 { if !(s.pc[p] is .Done | .Dead) { return false } }
+    true
+}
+
+priv fn step_store(m: StoreModel, s: StoreState, a: StoreAct) -> Option<StoreState> {
+    let n = s
+    match a {
+        .Idle => return if store_over(s) { .Some(s) } else { .None },
+        .Kill { p } => {
+            let i = p.to_u64()
+            if s.kills == 0 || (s.pc[i] is .Done | .Dead) { return .None }
+            n.kills -= 1
+            n.pc[i] = .Dead
+            if s.holder == p { n.holder = FREE }
+        },
+        .Run { p } => {
+            let i = p.to_u64()
+            let bit = 1u8 << p
+            match s.pc[i] {
+                .Claim => {
+                    if !(m.bug is .NoLock) {
+                        if s.holder != FREE { return .None }
+                        n.holder = p
+                    }
+                    n.pc[i] = .Load
+                },
+                .Load => {
+                    n.mine[i] = s.disk | bit
+                    n.pc[i] = if m.bug is .SaveBeforeIndex { .Save } else { .Index }
+                },
+                .Index => {
+                    n.pc[i] = if i == BROKEN || m.bug is .SaveBeforeIndex { .Release } else { .Save }
+                },
+                // Renames a whole file over the old one.
+                .Save => {
+                    n.disk = s.mine[i]
+                    n.pc[i] = if m.bug is .SaveBeforeIndex { .Index } else { .Release }
+                },
+                .Release => {
+                    if s.holder == p { n.holder = FREE }
+                    n.pc[i] = .Done
+                },
+                .Done | .Dead => return .None,
+            }
+        },
+    }
+    .Some(n)
+}
+
+impl verify.Model<StoreState, StoreAct> for StoreModel {
+    fn init(_m: Self, mut out: Vec<StoreState>) {
+        out.push(StoreState { pc: [.Claim, .Claim, .Claim], mine: [0, 0, 0], holder: FREE, disk: 0, kills: 0 })
+        out.push(StoreState { pc: [.Claim, .Claim, .Claim], mine: [0, 0, 0], holder: FREE, disk: 0, kills: 2 })
+    }
+    fn actions(m: Self, s: StoreState, mut out: Vec<StoreAct>) {
+        let all: [StoreAct; 7] = [.Run { p: 0 }, .Run { p: 1 }, .Run { p: 2 }, .Kill { p: 0 }, .Kill { p: 1 }, .Kill { p: 2 }, .Idle]
+        for a in all { if step_store(m, s, a) is .Some(_) { out.push(a) } }
+    }
+    fn step(m: Self, s: StoreState, a: StoreAct) -> Option<StoreState> { step_store(m, s, a) }
+    fn check(_m: Self, s: StoreState, mut broken: Vec<verify.FailureId>) {
+        for p in 0..2u64 {
+            if s.pc[p] is .Done && (s.disk >> p.to_u8()) & 1 == 0 { broken.push(broke("store", "lost-repository")) }
+        }
+        if (s.disk >> BROKEN.to_u8()) & 1 == 1 { broken.push(broke("store", "saved-unindexed")) }
+        let writers: u64 = 0
+        for p in 0..3 { if s.pc[p] is .Load | .Index | .Save { writers += 1 } }
+        if writers > 1 { broken.push(broke("store", "two-writers")) }
+    }
+}
+
+priv fn run_store(bug: StoreBug) -> verify.Proof<StoreAct> {
+    verify.spec<StoreModel, StoreState, StoreAct>(StoreModel { bug }).try_explore(bfs("store")).verdict
+}
+
+test "proof: `track` commands at once keep every repository, also when some are killed" { run_store(.None).assert_proved() }
+
+test "the store model fails without the lock, or when it saves before indexing" {
+    verify.assert_all_break([
+        trips("no_lock", run_store(.NoLock), "store", "two-writers"),
+        trips("save_before_index", run_store(.SaveBeforeIndex), "store", "saved-unindexed"),
+    ])
+}
+
+// ---- New files under running queries: `publish`, `refresh`, `open_world`, `reactor` ----
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum WritePc { Make, Publish, Wake, Remove, Done }
+@derive(Eq, Ord, Hash, Copy)
+priv enum ReadPc { Look, List, OpenOne, OpenTwo, Recheck, Serve, Asleep }
+@derive(Eq, Copy)
+priv enum PublishBug { None, RemoveFirst, NoRecheck, WakeFirst, WakeOnce }
+
+/// The indexer replaces two files three times. A reactor lists the current files, opens one after
+/// the other, and serves from them until it is woken. A version is a number from 0 to 3; `files`
+/// has a bit for each version whose files still exist.
+@derive(Eq, Ord, Hash, Copy)
+priv struct PublishState {
+    priv write: WritePc, priv made: u8, priv listed: u8, priv files: u8,
+    priv read: [ReadPc; 2], priv want: [u8; 2], priv whole: [bool; 2], priv world: [u8; 2], priv bell: [bool; 2],
+}
+@derive(Eq, Ord, Hash, Copy)
+priv enum PublishAct { Write, Read { r: u8 }, Idle }
+@derive(Eq, Ord, Hash, Copy)
+priv enum Fresh { Fresh }
+@derive(Eq, Ord, Hash, Copy)
+priv enum PublishLaw { Write, ReadA, ReadB }
+@derive(Copy)
+priv struct PublishModel { priv bug: PublishBug }
+
+priv const LAST: u8 = 3
+/// A world with a file missing.
+priv const TORN: u8 = 8
+
+priv fn fresh(s: PublishState) -> bool { s.write is .Done && s.world == [LAST, LAST] && s.read[0] is .Asleep && s.read[1] is .Asleep }
+
+priv fn step_publish(m: PublishModel, s: PublishState, a: PublishAct) -> Option<PublishState> {
+    let n = s
+    match a {
+        .Idle => return if fresh(s) { .Some(s) } else { .None },
+        .Write => {
+            let old = if s.made == 0 { 0u8 } else { 1u8 << (s.made - 1) }
+            match s.write {
+                .Make => {
+                    n.made += 1
+                    n.files = s.files | (1u8 << n.made)
+                    n.write = if m.bug is .RemoveFirst { .Remove } else if m.bug is .WakeFirst { .Wake } else { .Publish }
+                },
+                .Publish => {
+                    n.listed = s.made
+                    n.write = if m.bug is .RemoveFirst { .Wake } else if m.bug is .WakeFirst { .Remove } else { .Wake }
+                },
+                .Wake => {
+                    n.bell = [true, !(m.bug is .WakeOnce)]
+                    n.write = if m.bug is .WakeFirst { .Publish } else if m.bug is .RemoveFirst { if s.made == LAST { .Done } else { .Make } } else { .Remove }
+                },
+                .Remove => {
+                    n.files = s.files & (0xFF ^ old)
+                    n.write = if m.bug is .RemoveFirst { .Publish } else if s.made == LAST { .Done } else { .Make }
+                },
+                .Done => return .None,
+            }
+        },
+        .Read { r } => {
+            let i = r.to_u64()
+            let there = (s.files >> s.want[i]) & 1 == 1
+            match s.read[i] {
+                .Look => { n.read[i] = if s.world[i] != s.listed { .List } else { .Serve } },
+                .List => {
+                    n.want[i] = s.listed
+                    n.whole[i] = true
+                    n.read[i] = .OpenOne
+                },
+                .OpenOne => {
+                    if !there { n.whole[i] = false }
+                    n.read[i] = .OpenTwo
+                },
+                .OpenTwo => {
+                    if !there { n.whole[i] = false }
+                    n.read[i] = .Recheck
+                },
+                .Recheck => {
+                    if !s.whole[i] && s.listed != s.want[i] && !(m.bug is .NoRecheck) {
+                        n.read[i] = .List
+                    } else {
+                        n.world[i] = if s.whole[i] { s.want[i] } else { TORN }
+                        n.read[i] = .Serve
+                    }
+                },
+                .Serve => { n.read[i] = .Asleep },
+                .Asleep => {
+                    if !s.bell[i] { return .None }
+                    n.bell[i] = false
+                    n.read[i] = .Look
+                },
+            }
+        },
+    }
+    .Some(n)
+}
+
+impl verify.Model<PublishState, PublishAct> for PublishModel {
+    fn init(_m: Self, mut out: Vec<PublishState>) {
+        out.push(PublishState {
+            write: .Make, made: 0, listed: 0, files: 1, read: [.List, .List], want: [0, 0], whole: [true, true], world: [0, 0], bell: [false, false],
+        })
+    }
+    fn actions(m: Self, s: PublishState, mut out: Vec<PublishAct>) {
+        let all: [PublishAct; 4] = [.Write, .Read { r: 0 }, .Read { r: 1 }, .Idle]
+        for a in all { if step_publish(m, s, a) is .Some(_) { out.push(a) } }
+    }
+    fn step(m: Self, s: PublishState, a: PublishAct) -> Option<PublishState> { step_publish(m, s, a) }
+    fn check(_m: Self, s: PublishState, mut broken: Vec<verify.FailureId>) {
+        for r in 0..2 { if s.read[r] is .Serve && s.world[r] == TORN { broken.push(broke("publish", "half-a-world")) } }
+    }
+}
+
+impl verify.Temporal<PublishState, PublishAct, Fresh, PublishLaw> for PublishModel {
+    fn holds(_m: Self, _p: Fresh, s: PublishState) -> bool { fresh(s) }
+    fn law(_m: Self, a: PublishAct) -> Option<PublishLaw> {
+        match a { .Write => .Some(.Write), .Read { r } => .Some(if r == 0 { .ReadA } else { .ReadB }), .Idle => .None }
+    }
+    fn law_bit(_m: Self, law: PublishLaw) -> u8 { match law { .Write => 0, .ReadA => 1, .ReadB => 2 } }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Fresh>>, mut fair: Vec<verify.Fairness<PublishLaw>>) {
+        props.push(.AlwaysEventually { pred: .Fresh })
+        fair.push(.Weak { law: .Write })
+        fair.push(.Weak { law: .ReadA })
+        fair.push(.Weak { law: .ReadB })
+    }
+}
+
+priv fn run_publish(bug: PublishBug) -> verify.Proof<PublishAct> {
+    verify.spec<PublishModel, PublishState, PublishAct>(PublishModel { bug }).try_explore(bfs("publish")).verdict
+}
+
+test "proof: queries never see half an index, and always reach the newest one" {
+    let spec = verify.spec<PublishModel, PublishState, PublishAct>(PublishModel { bug: .None })
+    let found = spec.try_explore(bfs("publish"))
+    found.verdict.assert_proved()
+    spec.try_liveness(found.space, .{ name: "publish" }).assert_proved()
+}
+
+test "the publish model fails with any of its rules left out" {
+    let stuck = Option.Some(verify.FailureKind.Deadlock)
+    verify.assert_all_break([
+        trips("remove_first", run_publish(.RemoveFirst), "publish", "half-a-world"),
+        trips("no_recheck", run_publish(.NoRecheck), "publish", "half-a-world"),
+        verify.breaks("wake_first", run_publish(.WakeFirst), kind: stuck.clone()),
+        verify.breaks("wake_one_of_two", run_publish(.WakeOnce), kind: stuck),
+    ])
+}

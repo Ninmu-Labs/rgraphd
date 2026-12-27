@@ -188,13 +188,14 @@ priv fn sep(mut o: std.bytes.Bytes) {
     if c != '{' && c != '[' { o.push_byte(',') }
 }
 
-priv fn quoted(mut o: std.bytes.Bytes, v: [u8]) {
+/// Appends any bytes as a JSON string; those that aren't UTF-8 become U+FFFD.
+pub fn quoted(mut o: std.bytes.Bytes, v: [u8]) {
     let ok = std.bytes.find_non_ascii(v, 0, v.len) == v.len || valid(v)
     if ok { std.json.push_str_bytes(mut o, v) } else { std.json.push_str(mut o, std.text.from_utf8_lossy(v)) }
 }
 
 /// Appends JSON as a JSON string. It is full of quotes, which the library's writer, made for plain
-/// text, takes one at a time.
+/// text, takes one at a time. `b` has to be UTF-8, as `quoted` made it.
 pub fn embed(mut o: std.bytes.Bytes, b: [u8]) {
     o.reserve(b.len + b.len / 4 + 2)
     o.push_byte('"')
