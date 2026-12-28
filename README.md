@@ -19,9 +19,10 @@ It is written in Blood. The earlier version in Rust is on the
 
 ## Build and run
 
-Needs Blood 0.0.25, clang, `curl` and Git.
+Needs Blood 0.0.25, clang 16 or newer, `curl` and Git.
 
 ```bash
+./fetch-blood.sh                                          # Blood into ~/.blood, if it isn't there
 blood pkg fetch                                           # the packages in package.lock
 ./fetch-grammars.sh                                       # C sources of the grammars, into vendor/
 blood build . -o build/rgraphd --opt 3 --lto thin
@@ -196,6 +197,8 @@ blood check . && blood test .                 # types, ownership and effects; th
 python3 tools/hostile.py build/rgraphd        # tries to break a daemon, in about 20 seconds
 python3 tools/serve.py build/rgraphd          # the same for the HTTP server, in about a minute
 ```
+
+`tools/ci.sh` does all of this from nothing, as CI does for each change.
 
 `blood check` already rules out a lot: every use of files, sockets, clocks and C code is in the type
 of the function that does it, and files, mappings and connections have to be closed exactly once.
