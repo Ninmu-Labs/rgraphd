@@ -58,7 +58,7 @@ priv fn repository(dir: str, file: str, text: str) needs { std.sys.Fs, std.sys.P
 
 test "effects: a disk that fails at any step of `track` never harms what was tracked before" {
     provide { std.sys.Host, std.tasks.PoolTasks, rgraphd.ts.C, rgraphd.ts.Mem } {
-        let top = "/tmp/rgraphd-disk-${std.sys.Process.pid()}"
+        let top = "${rgraphd.link_tests.temp()}/rgraphd-disk-${std.sys.Process.pid()}"
         defer std.sys.Fs.remove_tree(top) catch { _ => () }
         repository("$top/one", "a.rs", "pub fn first_one() {}\n")?
         repository("$top/two", "b.rs", "pub fn second_one() {}\n")?
@@ -109,7 +109,7 @@ priv fn found(dir: str, word: str) -> u64 needs { std.sys.Fs } fails { std.sys.I
 
 test "effects: a disk that fails at any step of a write leaves the server's file whole, old or new" {
     provide { std.sys.Host } {
-        let top = "/tmp/rgraphd-files-${std.sys.Process.pid()}"
+        let top = "${rgraphd.link_tests.temp()}/rgraphd-files-${std.sys.Process.pid()}"
         defer std.sys.Fs.remove_tree(top) catch { _ => () }
         std.sys.Fs.make_dir_all(top)?
         let old = Vec.filled<u8>(5000, 1)
