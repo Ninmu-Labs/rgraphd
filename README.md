@@ -19,7 +19,8 @@ It is written in Blood. The earlier version in Rust is on the
 
 ## Build and run
 
-Needs Blood 0.0.25, clang 16 or newer, `curl` and Git.
+Needs Blood 0.0.25, clang 16 or newer, `curl` and Git. Without root, `./fetch-clang.sh DIRECTORY`
+gets you a clang on x86-64 Linux.
 
 ```bash
 ./fetch-blood.sh                                          # Blood into ~/.blood, if it isn't there
@@ -198,7 +199,8 @@ python3 tools/hostile.py build/rgraphd        # tries to break a daemon, in abou
 python3 tools/serve.py build/rgraphd          # the same for the HTTP server, in about a minute
 ```
 
-`tools/ci.sh` does all of this from nothing, as CI does for each change.
+`tools/ci.sh` does all of this from nothing, as CI does for each change. It needs `curl`, Git, Python 3
+and a C library to link with (`build-essential`), and fetches Blood and, if there is none, clang.
 
 `blood check` already rules out a lot: every use of files, sockets, clocks and C code is in the type
 of the function that does it, and files, mappings and connections have to be closed exactly once.

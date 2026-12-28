@@ -9,10 +9,10 @@ on:
 jobs:
   blood:
     name: Check, Tests, and Build
-    runs-on: [self-hosted, linux]
+    runs-on: [linux]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Check, test, build, and try to break it
-        # The runner needs clang 16 or newer, curl, git and python3. Blood is fetched.
+        # The runner needs curl, git, python3 and build-essential. Blood and clang are fetched.
         run: ./tools/ci.sh
