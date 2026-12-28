@@ -1,0 +1,120 @@
+/// The head of an HTTP/1.1 request, read strictly: whatever two programs could understand
+/// differently is refused.
+namespace rgraphd.http
+
+/// Longest request head.
+pub const MOST_HEAD: u64 = 16384
+priv const MOST_HEADERS: u64 = 64
+
+/// `length` is missing when the body's length isn't given in exactly one plain way.
+pub struct Head {
+    /// Bytes of the head, with the empty line that ends it.
+    pub len: u64
+    pub method: str
+    pub path: str
+    pub length: Option<u64>
+    /// The value of `Authorization` when there is exactly one.
+    pub auth: Option<Vec<u8>>
+}
+
+pub enum Read { Partial, Bad, Whole { head: Head } }
+
+priv fn is_token(c: u8) -> bool {
+    if (c >= '0' && c <= '9') || (lower(c) >= 'a' && lower(c) <= 'z') { return true }
+    match c {
+        '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' => true,
+        _ => false,
+    }
+}
+
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+priv fn is(name: [u8], what: [u8]) -> bool {
+    if name.len != what.len { return false }
+    for i in 0..name.len { if lower(name[i]) != what[i] { return false } }
+    true
+}
+
+/// A header that may come once.
+priv enum Once { None, One { at: u64, end: u64 }, More }
+
+priv fn Once.add(mut o: Once, at: u64, end: u64) { o = if o is .None { .One { at: at, end: end } } else { .More } }
+
+/// Digits only, and at most twelve of them.
+priv fn number(b: [u8]) -> Option<u64> {
+    if b.len == 0 || b.len > 12 { return .None }
+    let n: u64 = 0
+    for c in b {
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    .Some(n)
+}
+
+/// Reads the head that `b` starts with.
+pub fn read(b: [u8]) -> Read {
+    let at: u64 = 0
+    // Some clients send an empty line after the request before.
+    while at + 1 < b.len && b[at] == '\r' && b[at + 1] == '\n' { at += 2 }
+    let method = ""
+    let path = ""
+    let first = true
+    let count: u64 = 0
+    let length: Once = .None
+    let coding: Once = .None
+    let auth: Once = .None
+    while true {
+        let nl = std.bytes.find_byte(b, at, std.num.min(b.len, MOST_HEAD), '\n')
+        if nl >= std.num.min(b.len, MOST_HEAD) { return if b.len >= MOST_HEAD { .Bad } else { .Partial } }
+        let end = if nl > at && b[nl - 1] == '\r' { nl - 1 } else { nl }
+        let line = b[at..end]
+        if first {
+            let a = std.bytes.find_byte(line, 0, line.len, ' ')
+            let z = std.bytes.find_byte(line, std.num.min(a + 1, line.len), line.len, ' ')
+            if a == 0 || z >= line.len || z == a + 1 { return .Bad }
+            for c in line[0..a] { if !is_token(c) { return .Bad } }
+            for c in line[a + 1..z] { if c <= 0x20 || c >= 0x7F { return .Bad } }
+            let version = line[z + 1..line.len]
+            if !std.bytes.eq(version, b"HTTP/1.1") && !std.bytes.eq(version, b"HTTP/1.0") { return .Bad }
+            method = std.text.from_utf8_lossy(line[0..a])
+            path = std.text.from_utf8_lossy(line[a + 1..z])
+            first = false
+        } else if line.len == 0 {
+            let size: Option<u64> = match length {
+                .None => .Some(0u64),
+                .One { at, end } => number(b[at..end]),
+                .More => .None,
+            }
+            if !(coding is .None) { size = .None }
+            let given: Option<Vec<u8>> = if auth is .One { at, end } { .Some(b[at..end].to_vec()) } else { .None }
+            return .Whole { head: Head { len: nl + 1, method: method, path: path, length: size, auth: given } }
+        } else {
+            count += 1
+            let colon = std.bytes.find_byte(line, 0, line.len, ':')
+            if count > MOST_HEADERS || colon == 0 || colon >= line.len { return .Bad }
+            for c in line[0..colon] { if !is_token(c) { return .Bad } }
+            for c in line[colon + 1..line.len] { if (c < 0x20 && c != '\t') || c == 0x7F { return .Bad } }
+            let lo = at + colon + 1
+            let hi = end
+            while lo < hi && (b[lo] == ' ' || b[lo] == '\t') { lo += 1 }
+            while hi > lo && (b[hi - 1] == ' ' || b[hi - 1] == '\t') { hi -= 1 }
+            let name = line[0..colon]
+            if is(name, b"content-length") { length.add(lo, hi) }
+            if is(name, b"transfer-encoding") { coding.add(lo, hi) }
+            if is(name, b"authorization") { auth.add(lo, hi) }
+        }
+        at = nl + 1
+    }
+    .Bad
+}
+
+/// A whole answer; the connection ends after it.
+pub fn answer(status: str, body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(body.len + 160)
+    out.push_str("HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n")
+    out.push_bytes(body)
+    out
+}
+
+/// An answer with only an error message.
+pub fn refusal(status: str, message: str) -> std.bytes.Bytes { answer(status, "{\"error\":\"$message\"}") }

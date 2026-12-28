@@ -1,0 +1,144 @@
+/// Checks SCIP indexes, which are protobuf messages: every message, string and number that the
+/// format knows has to be whole. Fields that it doesn't know are skipped.
+namespace rgraphd.scip
+
+pub struct Bad { pub why: str }
+
+pub struct Counts { pub documents: u64, pub symbols: u64 }
+
+/// The messages of `scip.proto`.
+@derive(Copy, Eq)
+priv enum Message { Index, Metadata, Tool, Document, Occurrence, Diagnostic, Range, MultiRange, Symbol, Relation, Signature }
+
+/// What a known field has to hold.
+@derive(Copy, Eq)
+priv enum Want { Any, Number, Line, Text, Numbers, Lines, Of { m: Message } }
+
+priv fn want(m: Message, field: u64) -> Want {
+    match (m, field) {
+        (.Index, 1) => .Of { m: .Metadata },
+        (.Index, 2) => .Of { m: .Document },
+        (.Index, 3) => .Of { m: .Symbol },
+        (.Metadata, 1 | 4) => .Number,
+        (.Metadata, 2) => .Of { m: .Tool },
+        (.Metadata, 3) => .Text,
+        (.Tool, 1 | 2 | 3) => .Text,
+        (.Document, 1 | 4 | 5) => .Text,
+        (.Document, 2) => .Of { m: .Occurrence },
+        (.Document, 3) => .Of { m: .Symbol },
+        (.Document, 6) => .Number,
+        (.Occurrence, 1) => .Lines,
+        (.Occurrence, 2 | 4) => .Text,
+        (.Occurrence, 3 | 5) => .Number,
+        (.Occurrence, 6) => .Of { m: .Diagnostic },
+        (.Occurrence, 7) => .Numbers,
+        (.Occurrence, 8 | 10) => .Of { m: .Range },
+        (.Occurrence, 9 | 11) => .Of { m: .MultiRange },
+        (.Diagnostic, 1) => .Number,
+        (.Diagnostic, 2 | 3 | 4) => .Text,
+        (.Diagnostic, 5) => .Numbers,
+        (.Range, 1 | 2 | 3) => .Line,
+        (.MultiRange, 1 | 2 | 3 | 4) => .Line,
+        (.Symbol, 1 | 3 | 6 | 8) => .Text,
+        (.Symbol, 4) => .Of { m: .Relation },
+        (.Symbol, 5) => .Number,
+        (.Symbol, 7) => .Of { m: .Signature },
+        (.Relation, 1) => .Text,
+        (.Relation, 2 | 3 | 4 | 5) => .Number,
+        (.Signature, 2) => .Of { m: .Occurrence },
+        (.Signature, 4 | 5) => .Text,
+        _ => .Any,
+    }
+}
+
+priv fn varint(b: [u8], mut at: u64) -> u64 fails { Bad } {
+    let v: u64 = 0
+    for i in 0..10u64 {
+        if at >= b.len { fail Bad { why: "truncated number" } }
+        let c = b[at]
+        at += 1
+        if i == 9 && c > 1 { fail Bad { why: "number too large" } }
+        v = v | ((c & 0x7F).to_u64() << (i * 7).to_u32())
+        if c < 0x80 { return v }
+    }
+    fail Bad { why: "number too large" }
+}
+
+/// A line or column, at most 31 bits.
+priv fn line(v: u64) fails { Bad } { if v > 0x7FFFFFFF { fail Bad { why: "invalid position" } } }
+
+priv struct Seen { priv documents: u64, priv symbols: Set<str> }
+
+priv fn text(b: [u8]) -> str fails { Bad } { std.bytes.to_str(b) catch { _ => fail Bad { why: "invalid UTF-8" } } }
+
+/// Checks one message. The format has no message that contains itself, except that a symbol's
+/// signature has occurrences, so this never goes deeper than six calls.
+priv fn message(m: Message, b: [u8], document: bool, mut seen: Seen) fails { Bad } {
+    let at: u64 = 0
+    let positions: u64 = 0
+    while at < b.len {
+        let tag = varint(b, mut at)?
+        let field = tag >> 3
+        if field == 0 || field >= 1 << 29 { fail Bad { why: "invalid field number" } }
+        let w = want(m, field)
+        match tag & 7 {
+            0 => {
+                let v = varint(b, mut at)?
+                match w {
+                    .Any | .Number | .Numbers => (),
+                    .Line => line(v)?,
+                    .Lines => {
+                        line(v)?
+                        positions += 1
+                    },
+                    _ => fail Bad { why: "expected bytes" },
+                }
+            },
+            2 => {
+                let len = varint(b, mut at)?
+                if len > b.len - at { fail Bad { why: "truncated field" } }
+                let inner = b[at..at + len]
+                at += len
+                match w {
+                    .Any => (),
+                    .Number | .Line => fail Bad { why: "expected a number" },
+                    .Text => {
+                        let s = text(inner)?
+                        let name = (m is .Symbol && field == 1) || (m is .Occurrence && field == 2)
+                        if name && document && !s.is_empty() { let _ = seen.symbols.insert_str_view(s) }
+                    },
+                    .Numbers | .Lines => {
+                        let i: u64 = 0
+                        while i < inner.len {
+                            let v = varint(inner, mut i)?
+                            if w is .Lines {
+                                line(v)?
+                                positions += 1
+                            }
+                        }
+                    },
+                    .Of { m: next } => {
+                        if next is .Document { seen.documents += 1 }
+                        // Only a document's own occurrences and symbols count.
+                        message(next, inner, m is .Document || next is .Document, mut seen)?
+                    },
+                }
+            },
+            1 | 5 => {
+                let len: u64 = if tag & 7 == 1 { 8 } else { 4 }
+                if len > b.len - at { fail Bad { why: "truncated field" } }
+                at += len
+                if !(w is .Any) { fail Bad { why: "wrong field type" } }
+            },
+            _ => fail Bad { why: "invalid field type" },
+        }
+        if positions > 4 { fail Bad { why: "too many positions" } }
+    }
+}
+
+/// Checks a whole index and counts its documents and the different symbols they name.
+pub fn check(b: [u8]) -> Counts fails { Bad } {
+    let seen = Seen { documents: 0, symbols: Set.new() }
+    message(.Index, b, false, mut seen)?
+    Counts { documents: seen.documents, symbols: seen.symbols.len() }
+}

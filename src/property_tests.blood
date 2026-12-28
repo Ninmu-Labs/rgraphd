@@ -213,3 +213,194 @@ test "property: no text makes a parser fail or give lines outside the file" {
         w.close()
     }
 }
+
+// ---- The HTTP server ----
+
+test "property: a request that comes in pieces means the same, whatever its headers" {
+    verify.property(seed: 11, trials: 1500) { mut t =>
+        let eol = if t.pick(4) == 0 { "\n" } else { "\r\n" }
+        let b = std.bytes.Bytes.new()
+        let path = "/v1/${t.pick(1000)}"
+        b.push_str("POST $path HTTP/1.1$eol")
+        let lengths: u64 = 0
+        let tokens: u64 = 0
+        let chunked = false
+        let length: u64 = 0
+        for _ in 0..t.pick(7) {
+            match t.pick(5) {
+                0 => {
+                    length = t.pick(100000)
+                    lengths += 1
+                    b.push_str("${if t.pick(2) == 0 { "Content-Length" } else { "content-lengtH" }}:${if t.pick(2) == 0 { " " } else { "" }}$length \t$eol")
+                },
+                1 => {
+                    tokens += 1
+                    b.push_str("authorization: Bearer x$eol")
+                },
+                2 => {
+                    chunked = true
+                    b.push_str("Transfer-Encoding: chunked$eol")
+                },
+                _ => b.push_str("X-Content-Length: ${t.pick(9)}$eol"),
+            }
+        }
+        b.push_str(eol)
+        let end = b.len()
+        b.push_bytes(bytes(mut t, 20))
+        for n in 0..end { if !(rgraphd.http.read(b.view_of()[0..n]) is .Partial) { return false } }
+        let .Whole { head: h } = rgraphd.http.read(b) else { return false }
+        let want: Option<u64> = if chunked || lengths > 1 { .None } else { .Some(length) }
+        h.len == end && h.path == path && h.method == "POST" && h.length == want && h.auth.is_some() == (tokens == 1)
+    }
+}
+
+test "property: no bytes make the request reader fail, and it never reads past them" {
+    verify.property(seed: 12, trials: 3000) { mut t =>
+        let b = std.bytes.Bytes.new()
+        if t.pick(3) > 0 { b.push_str("GET /healthz HTTP/1.1\r\nContent-Length: 5\r\nAuthorization: x\r\n\r\nabcde") }
+        let junk = bytes(mut t, 60)
+        let at = t.pick(b.len() + 1)
+        let mix = std.bytes.Bytes.new()
+        mix.push_bytes(b.view_of()[0..at])
+        mix.push_bytes(junk)
+        mix.push_bytes(b.view_of()[std.num.min(b.len(), at + t.pick(9))..b.len()])
+        match rgraphd.http.read(mix) {
+            .Whole { head } => head.len <= mix.len() && head.len >= 16,
+            _ => true,
+        }
+    }
+}
+
+priv fn varint(mut out: std.bytes.Bytes, v: u64) {
+    let x = v
+    while x >= 0x80 {
+        out.push_byte(((x & 0x7F) | 0x80).to_u8())
+        x = x >> 7
+    }
+    out.push_byte(x.to_u8())
+}
+
+/// Adds a field that has a length.
+priv fn block(mut out: std.bytes.Bytes, field: u64, b: [u8]) {
+    varint(mut out, field << 3 | 2)
+    varint(mut out, b.len)
+    out.push_bytes(b)
+}
+
+test "property: uploads are counted right, and one that is cut is refused or has less" {
+    verify.property(seed: 13, trials: 1500) { mut t =>
+        let all = std.bytes.Bytes.new()
+        let names: Set<str> = Set.new()
+        let documents = t.pick(4)
+        for _ in 0..documents {
+            let d = std.bytes.Bytes.new()
+            block(mut d, 1, b"a.rs")
+            for _ in 0..t.pick(4) {
+                let name = "s${t.pick(5)}"
+                let _ = names.insert(name.clone())
+                let m = std.bytes.Bytes.new()
+                if t.pick(2) == 0 {
+                    block(mut m, 1, b"\x01\x02\x03")
+                    block(mut m, 2, std.bytes.of_str(name))
+                    block(mut d, 2, m)
+                } else {
+                    block(mut m, 1, std.bytes.of_str(name))
+                    // The occurrences in a signature don't count.
+                    let o = std.bytes.Bytes.new()
+                    block(mut o, 2, b"hidden")
+                    let g = std.bytes.Bytes.new()
+                    block(mut g, 2, o)
+                    block(mut m, 7, g)
+                    block(mut d, 3, m)
+                }
+                if t.pick(3) == 0 {
+                    // A field from the future.
+                    varint(mut d, (100 + t.pick(1000)) << 3)
+                    varint(mut d, t.draw<u64>())
+                }
+            }
+            block(mut all, 2, d)
+        }
+        let n = rgraphd.scip.check(all) catch { _ => return false }
+        if n.documents != documents || n.symbols != names.len() { return false }
+        if all.len() == 0 { return true }
+        let cut = rgraphd.scip.check(all.view_of()[0..t.pick(all.len())]) catch { _ => return true }
+        cut.documents < documents
+    }
+}
+
+test "property: no bytes make the upload check fail" {
+    verify.property(seed: 14, trials: 4000) { mut t =>
+        let b = std.bytes.Bytes.new()
+        for _ in 0..t.pick(5) { block(mut b, 1 + t.pick(9), bytes(mut t, 12)) }
+        if t.pick(2) == 0 { b.push_bytes(bytes(mut t, 12)) }
+        let _ = try rgraphd.scip.check(b)
+        true
+    }
+}
+
+test "property: the server's files stay within their budget, whatever is written, read and deleted" {
+    provide { std.sys.MemFs } {
+        verify.property(seed: 15, trials: 300) { mut t =>
+            for r in std.sys.Fs.list("/") catch { _ => [] } { std.sys.Fs.remove_tree("/${r.name}") catch { _ => return false } }
+            std.sys.Fs.make_dir_all("/c") catch { _ => return false }
+            let limit = 4096 * (2 + t.pick(12))
+            let d = rgraphd.disk.open("/c", limit, "1") catch { _ => return false }
+            // What is being read: its id and size.
+            let held: Vec<(u64, u64)> = []
+            for _ in 0..t.pick(30) {
+                let path = "/c/${if t.pick(2) == 0 { "a" } else { "b" }}/${oid(t.pick(7)).to_hex()}${if t.pick(2) == 0 { ".csr" } else { ".scip" }}"
+                match t.pick(5) {
+                    0 => if d.pin(path) is .Some((id, _sound)) {
+                        held.push((id, std.num.max((std.sys.Fs.stat(path) catch { _ => return false }).len, 4096)))
+                    },
+                    1 => if held.len() > 0 {
+                        let (id, _bytes) = held.pop() catch { _ => return false }
+                        d.unpin(id)
+                    },
+                    2 => {
+                        let was = d.used()
+                        d = rgraphd.disk.open("/c", limit, "1") catch { _ => return false }
+                        held.clear()
+                        if d.used() > was { return false }
+                    },
+                    _ => {
+                        let n = t.pick(limit + 9000)
+                        let fits = d.write(path, Vec.filled<u8>(n, 7)) catch { _ => return false }
+                        // It fits unless it is too large by itself, or files being read are in the way.
+                        let taken: u64 = 0
+                        let seen: Set<u64> = Set.new()
+                        for (id, bytes) in held { if seen.insert(id) { taken += bytes } }
+                        if fits != (taken + std.num.max(n, 4096) <= limit) { return false }
+                        if fits && !d.has(path) { return false }
+                    },
+                }
+                // The files that are there, and those that are only still being read.
+                let sum: u64 = 0
+                for r in std.sys.Fs.list("/c") catch { _ => return false } {
+                    if !(r.name == "a" || r.name == "b") { continue }
+                    let kinds: [u64; 2] = [0, 0]
+                    for e in std.sys.Fs.list("/c/${r.name}") catch { _ => return false } {
+                        sum += std.num.max((std.sys.Fs.stat("/c/${r.name}/${e.name}") catch { _ => return false }).len, 4096)
+                        kinds[if e.name.ends_with(".csr") { 0 } else { 1 }] += 1
+                    }
+                    if kinds[0] > 4 || kinds[1] > 4 { return false }
+                }
+                if sum > d.used() || d.used() > limit { return false }
+                if held.len() == 0 && sum != d.used() { return false }
+            }
+            true
+        }
+    }
+}
+
+test "names in answers" {
+    let cases: [(str, str); 9] = [
+        ("src/lib.rs", "crate::x"), ("src/main.rs", "crate::x"), ("src/a/mod.rs", "crate::a::x"), ("src/a/b.rs", "crate::a::b::x"), ("tests/t.rs", "crate::tests::t::x"),
+        ("a.b/c.d.ts", "a.b::c.d::x"), ("src/x.go", "src::x::x"), ("Makefile", "Makefile::x"), ("lib.rs", "crate::x"),
+    ]
+    for (path, want) in cases { assert rgraphd.bare.qualified(path, "x") == want }
+    assert rgraphd.bare.package_name(b"[package]\nname = 'a-b' # c\n") == .Some("a-b")
+    assert rgraphd.bare.package_name(b"[workspace]\n") is .None
+    assert rgraphd.bare.package_name(b"[package]\nname.workspace = true\n") is .None
+}

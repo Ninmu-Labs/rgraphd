@@ -56,18 +56,8 @@ pub linear struct Snapshot {
 
 /// Opens a snapshot; `.None` when the file isn't one.
 pub fn open(path: str, repo: str, root: str) -> Option<Snapshot> needs { std.sys.Fs } {
-    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { _ => return .None }
-    let at: [u64; 14] = [0; 14]
-    let count: [u64; 14] = [0; 14]
-    if !header(map.view_of(), mut at, mut count) {
-        std.ReadMap.close(move map) catch { _ => () }
-        return .None
-    }
-    let lower = rgraphd.words.lower_all(map.view_of()[at[0]..at[0] + count[0]])
-    let s = Snapshot {
-        repo: repo.clone(), root: root.clone(), path: path.clone(), map: move map, at: at, count: count, lower: lower,
-        paths: std.bytes.Bytes.new(), path_at: [],
-    }
+    let .Some(s) = open_plain(path, repo, root) else { return .None }
+    s.lower = rgraphd.words.lower_all(s.pool())
     let paths = std.bytes.Bytes.new()
     let starts: Vec<u32> = []
     for i in 0..s.files().to_u32() {
@@ -80,6 +70,21 @@ pub fn open(path: str, repo: str, root: str) -> Option<Snapshot> needs { std.sys
     s.paths = paths
     s.path_at = starts
     .Some(move s)
+}
+
+/// The same without what searching by name needs, so it takes no time.
+pub fn open_plain(path: str, repo: str, root: str) -> Option<Snapshot> needs { std.sys.Fs } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { _ => return .None }
+    let at: [u64; 14] = [0; 14]
+    let count: [u64; 14] = [0; 14]
+    if !header(map.view_of(), mut at, mut count) {
+        std.ReadMap.close(move map) catch { _ => () }
+        return .None
+    }
+    .Some(Snapshot {
+        repo: repo.clone(), root: root.clone(), path: path.clone(), map: move map, at: at, count: count, lower: std.bytes.Bytes.new(),
+        paths: std.bytes.Bytes.new(), path_at: [],
+    })
 }
 
 priv fn header(b: [u8], mut at: [u64; 14], mut count: [u64; 14]) -> bool {
@@ -103,6 +108,12 @@ pub fn Snapshot.close(move s: Snapshot) {
 
 /// All strings one after another, as written.
 pub fn Snapshot.pool(s: Snapshot) -> [u8] { s.map.view_of()[s.at[0]..s.at[0] + s.count[0]] }
+
+/// Whether the file's last eight bytes are the hash of the rest, as `rgraphd.bare` writes them.
+pub fn Snapshot.has_sound_end(s: Snapshot) -> bool {
+    let b = s.map.view_of()
+    b.len > 8 && std.bytes.load_u64_le(b, b.len - 8) == std.hash.wyhash(b[0..b.len - 8], 0)
+}
 
 pub fn Snapshot.commit(s: Snapshot) -> [u8] { s.map.view_of()[16..36] }
 pub fn Snapshot.disk_bytes(s: Snapshot) -> u64 { s.map.len() }
@@ -251,9 +262,13 @@ pub fn Snapshot.named(s: Snapshot, name: [u8]) -> Vec<u32> {
 }
 
 /// The files that import `name`.
-pub fn Snapshot.importers(s: Snapshot, name: [u8]) -> Vec<u32> {
+pub fn Snapshot.importers(s: Snapshot, name: [u8]) -> Vec<u32> { s.importers_at(rgraphd.graph.fnv(rgraphd.graph.FNV_START, name)) }
+
+/// The files that import the file at `path`.
+pub fn Snapshot.importing(s: Snapshot, path: [u8]) -> Vec<u32> { s.importers_at(rgraphd.graph.module_hash(path)) }
+
+priv fn Snapshot.importers_at(s: Snapshot, h: u64) -> Vec<u32> {
     let out: Vec<u32> = []
-    let h = rgraphd.graph.fnv(rgraphd.graph.FNV_START, name)
     let i = s.lower_bound(IMPORTS, h)
     if i == s.count[IMPORTS] { return out }
     let (hash, lo) = s.entry(IMPORTS, i)

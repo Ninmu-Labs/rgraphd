@@ -17,8 +17,11 @@ pub struct Cache {
     priv end: u64
 }
 
+/// A cache that hasn't anything yet.
+pub fn empty(dir: str) -> Cache { Cache { path: "$dir/facts.log", places: Map.new(), end: 0 } }
+
 pub fn open(dir: str) -> Cache needs { std.sys.Fs } {
-    let c = Cache { path: "$dir/facts.log", places: Map.new(), end: 0 }
+    let c = empty(dir)
     let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(c.path)) catch { _ => return c }
     let b = map.view_of()
     while c.end + HEAD <= b.len {
