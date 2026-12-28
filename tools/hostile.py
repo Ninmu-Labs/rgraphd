@@ -6,7 +6,7 @@ usage: hostile.py RGRAPHD   (the binary; works in a temporary directory)
 import glob, json, os, shutil, socket, subprocess as sp, sys, tempfile, time
 
 B = os.path.abspath(sys.argv[1])
-TOP = tempfile.mkdtemp(prefix="rgraphd-hostile-")
+TOP = tempfile.mkdtemp(prefix="rgd-")  # short, as a socket's path has at most 107 bytes
 bad = 0
 
 

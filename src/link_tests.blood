@@ -1,6 +1,8 @@
 /// Who calls what, for the ways that code names things in each language.
 namespace rgraphd.link_tests
 
+/// Where tests may write: a CI job's own directory, or `/tmp`.
+pub fn temp() -> str needs { std.sys.Env } { std.sys.Env.var("TMPDIR") ?? "/tmp" }
 
 priv fn git(dir: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
     let c = std.sys.command("git")
@@ -13,8 +15,8 @@ priv fn git(dir: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.
 /// Runs each question on an index of `files`: tool, arguments, then what the answer must have, or,
 /// after a `!`, must not have.
 priv fn check(name: str, files: [(str, str)], asks: [(str, str, [str])])
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem } fails { git.Error, std.sys.IoError, std.sys.Nonzero } {
-    let top = "/tmp/rgraphd-link-$name-${std.sys.Process.pid()}"
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem } fails { git.Error, std.sys.IoError, std.sys.Nonzero } {
+    let top = "${temp()}/rgraphd-link-$name-${std.sys.Process.pid()}"
     let repo = "$top/app"
     defer std.sys.Fs.remove_tree(top) catch { _ => () }
     for (path, text) in files {

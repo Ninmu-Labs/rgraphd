@@ -46,7 +46,7 @@ priv fn ask(w: rgraphd.query.World, tool: str, args: str, ov: rgraphd.overlay.Ov
 
 test "indexes a repository, answers, caches, and sees a worktree's changes" {
     provide { std.sys.Host, std.tasks.PoolTasks, rgraphd.ts.C, rgraphd.ts.Mem } {
-        let top = "/tmp/rgraphd-test-${std.sys.Process.pid()}"
+        let top = "${rgraphd.link_tests.temp()}/rgraphd-test-${std.sys.Process.pid()}"
         let repo = "$top/shop"
         defer std.sys.Fs.remove_tree(top) catch { _ => () }
         std.sys.Fs.make_dir_all(repo)?
@@ -121,7 +121,7 @@ test "indexes a repository, answers, caches, and sees a worktree's changes" {
 
 test "joining text segments drops dead contents" {
     provide { std.sys.Host } {
-        let top = "/tmp/rgraphd-merge-${std.sys.Process.pid()}"
+        let top = "${rgraphd.link_tests.temp()}/rgraphd-merge-${std.sys.Process.pid()}"
         defer std.sys.Fs.remove_tree(top) catch { _ => () }
         std.sys.Fs.make_dir_all(top)?
         let files: Vec<str> = []
