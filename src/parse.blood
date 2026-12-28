@@ -43,6 +43,8 @@ pub struct Walker {
     /// Type parameters around the current node and what they must be, as in `<S: Store>`.
     priv bounds: Vec<(rgraphd.text.R, rgraphd.text.R)>
     priv pre: Vec<Pre>
+    /// First and last (exclusive) byte of each symbol in `f`, for `spanned`.
+    priv spans: Vec<(u32, u32)>
     /// How deep the walk is.
     priv deep: u64
     /// The variable of the type switch around, in Go.
@@ -59,7 +61,7 @@ pub fn Walker.new() -> Walker needs { rgraphd.ts.C, rgraphd.ts.Mem } {
     for _ in 0..8 { gs.push(rgraphd.grammar.Grammar.none()) }
     Walker {
         parser: rgraphd.ts.C.parser_new(), current: 0, grammars: gs, tree: 0, dirty: false,
-        f: rgraphd.facts.Facts {}, scope: [], parents: [], owner: rgraphd.facts.NO_SPAN, fun_lo: 0, module_at: 0, bounds: [], switched: rgraphd.text.EMPTY, pre: [], deep: 0, env: [], env_base: 0,
+        f: rgraphd.facts.Facts {}, scope: [], parents: [], owner: rgraphd.facts.NO_SPAN, fun_lo: 0, module_at: 0, bounds: [], switched: rgraphd.text.EMPTY, pre: [], spans: [], deep: 0, env: [], env_base: 0,
         env_txt: std.bytes.Bytes.new(), note: std.bytes.Bytes.new(),
     }
 }
@@ -99,6 +101,16 @@ pub fn Walker.extract(mut w: Walker, lang: u8, src: [u8]) -> rgraphd.facts.Facts
     std.mem.take(mut w.f)
 }
 
+/// The facts of one file as it is written, with the bytes that each symbol covers. What macros
+/// would add is left out, as it isn't anywhere in the file.
+pub fn Walker.spanned(mut w: Walker, lang: u8, src: [u8]) -> (rgraphd.facts.Facts, Vec<(u32, u32)>) needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    w.dirty = !is_utf8(src)
+    let tree = w.parse(lang, src)
+    w.walk(lang, src, tree)
+    w.f.lines = (std.bytes.count_byte(src, '\n') + 1).to_u32()
+    (std.mem.take(mut w.f), std.mem.take(mut w.spans))
+}
+
 priv fn is_utf8(s: [u8]) -> bool {
     if std.bytes.find_non_ascii(s, 0, s.len) == s.len { return true }
     let _ = std.bytes.validate_utf8(s) catch { _ => return false }
@@ -106,6 +118,7 @@ priv fn is_utf8(s: [u8]) -> bool {
 }
 
 priv fn Walker.walk(mut w: Walker, lang: u8, src: [u8], tree: u64) needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    w.spans.clear()
     if tree == 0 { return }
     w.tree = tree
     w.scope.clear()
@@ -354,6 +367,7 @@ priv fn Walker.sym(
     let sig = w.signature(src, n, if fun { w.head_end(g, n) } else { 0 })
     let doc = w.doc(src, fr.pre, w.pre.len())
     let idx = w.f.syms.len().to_u32()
+    w.spans.push((n.byte, n.end_byte()))
     w.f.syms.push(rgraphd.facts.Sym {
         name: name, parent: parent, sig: sig, doc: doc, ty: rgraphd.facts.NO_SPAN, start: line_of(n), end: n.end_row() + 1, kind: kind,
         flags: (if exported { rgraphd.facts.EXPORTED } else { 0 }) | (if is_test { rgraphd.facts.IS_TEST } else { 0 }),
@@ -1496,6 +1510,7 @@ priv fn Walker.js(mut w: Walker, src: [u8], g: rgraphd.grammar.Grammar, n: rgrap
             let sig = w.signature(src, n, w.head_end(g, val))
             let doc = w.doc(src, fr.up_pre, fr.pre)
             let idx = w.f.syms.len().to_u32()
+            w.spans.push((n.byte, n.end_byte()))
             w.f.syms.push(rgraphd.facts.Sym {
                 name: name, parent: w.parent(), sig: sig, doc: doc, ty: rgraphd.facts.NO_SPAN, start: line_of(n), end: n.end_row() + 1,
                 kind: rgraphd.facts.FUNCTION, flags: if fr.grand is .Export { rgraphd.facts.EXPORTED } else { 0 },

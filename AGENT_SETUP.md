@@ -6,6 +6,7 @@ Needs Blood 0.0.25, clang, `curl` and Git.
 
 ```bash
 cd /path/to/rgraphd
+blood pkg fetch
 ./fetch-grammars.sh
 blood build . -o build/rgraphd --opt 3 --lto thin
 mkdir -p ~/.local/bin && install build/rgraphd ~/.local/bin/rgraphd

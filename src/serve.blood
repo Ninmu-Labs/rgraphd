@@ -1,0 +1,386 @@
+/// `rgraphd serve-bare`: an HTTP server for a directory of bare Git repositories.
+///
+/// One thread accepts connections and a fixed number of others answer them, one request each.
+/// When as many again are waiting, further ones are told to come back.
+namespace rgraphd.serve
+
+pub const HELP: str = "Usage: rgraphd serve-bare --repos-root DIR --listen ADDR:PORT --cache-dir DIR [options]
+
+Answers questions about bare Git repositories over HTTP.
+
+  --repos-root DIR             directory that holds the repositories      $$RGRAPHD_REPOS_ROOT
+  --listen ADDR:PORT           port 0 takes a free one                    $$RGRAPHD_LISTEN
+  --cache-dir DIR              for graphs and uploads                     $$RGRAPHD_CACHE_DIR
+  --token-file FILE            bearer token that requests need; required  $$RGRAPHD_TOKEN_FILE
+                               unless ADDR is a loopback address
+  --threads N                  requests answered at once (2)              $$RGRAPHD_THREADS
+  --max-disk-cache-mb N        limit for the whole cache directory (256)  $$RGRAPHD_MAX_DISK_CACHE_MB
+  --max-concurrent-indexes N   graphs built at once (1)                   $$RGRAPHD_MAX_CONCURRENT_INDEXES
+
+--redb-cache-mb ($$RGRAPHD_REDB_CACHE_MB) and --max-repos are accepted for the Rust version's sake and
+do nothing: this version keeps no such cache, and opens graphs only while it reads them.
+"
+
+pub struct Failed { pub why: str }
+
+priv const MIB: u64 = 1048576
+/// How long a client may take to send its request, and again to take the answer.
+priv const PATIENCE_NS: u64 = 5000000000
+/// How long an answer waits for a client that is still sending what nobody reads.
+priv const LINGER_NS: u64 = 500000000
+
+struct Options {
+    root: str
+    listen: std.sys.SocketAddr
+    cache: str
+    token: Option<[u8; 32]>
+    threads: u64
+    disk: u64
+    builds: u64
+}
+
+priv fn failed(why: str) -> Failed { Failed { why: why.clone() } }
+
+/// Every option with its variable, if it has one, and its default.
+priv const NAMES: [(str, str, str); 9] = [
+    ("--repos-root", "RGRAPHD_REPOS_ROOT", ""),
+    ("--listen", "RGRAPHD_LISTEN", ""),
+    ("--cache-dir", "RGRAPHD_CACHE_DIR", ""),
+    ("--token-file", "RGRAPHD_TOKEN_FILE", ""),
+    ("--threads", "RGRAPHD_THREADS", "2"),
+    ("--redb-cache-mb", "RGRAPHD_REDB_CACHE_MB", "32"),
+    ("--max-disk-cache-mb", "RGRAPHD_MAX_DISK_CACHE_MB", "256"),
+    ("--max-concurrent-indexes", "RGRAPHD_MAX_CONCURRENT_INDEXES", "1"),
+    ("--max-repos", "", "64"),
+]
+
+/// The options as given, by name: arguments first, then the environment, then defaults.
+priv fn gather(args: [str]) -> Map<str, str> needs { std.sys.Env } fails { Failed } {
+    let got: Map<str, str> = Map.new()
+    for (name, env, plain) in NAMES {
+        let v: Option<str> = if env.is_empty() { .None } else { std.sys.Env.var(env) }
+        got.insert(name.clone(), v ?? plain.clone())
+    }
+    let i: u64 = 0
+    while i < args.len {
+        let a = args[i].clone()
+        i += 1
+        let eq = std.bytes.find_byte(a, 0, a.len(), '=')
+        let name = a[0..eq].clone()
+        if !got.contains(name) { fail failed("unknown option $name; see `rgraphd serve-bare --help`") }
+        if eq < a.len() {
+            got.insert(name, a[eq + 1..a.len()].clone())
+            continue
+        }
+        if i == args.len { fail failed("$name needs a value") }
+        got.insert(name, args[i].clone())
+        i += 1
+    }
+    got
+}
+
+priv fn count(got: Map<str, str>, name: str, most: u64) -> u64 fails { Failed } {
+    let n = (got.lookup(name) ?? "").parse_u64() catch { _ => 0 }
+    if n == 0 || n > most { fail failed("$name needs a number from 1 to $most") }
+    n
+}
+
+priv fn options(args: [str]) -> Options needs { std.sys.Env, std.sys.Fs } fails { Failed } {
+    let got = gather(args)?
+    for name in ["--repos-root", "--listen", "--cache-dir"] {
+        if (got.lookup(name) ?? "").is_empty() { fail failed("$name is required; see `rgraphd serve-bare --help`") }
+    }
+    let text = got.lookup("--listen") ?? ""
+    let listen = std.sys.SocketAddr.parse(text) catch { _ => fail failed("--listen needs an address and a port, such as 127.0.0.1:4200") }
+    let file = got.lookup("--token-file") ?? ""
+    if file.is_empty() && !is_loopback(listen) { fail failed("--token-file is required for non-loopback listeners") }
+    let token: Option<[u8; 32]> = .None
+    if !file.is_empty() {
+        let b = std.sys.Fs.read(file) catch { e => fail failed("cannot read the token file: $e") }
+        let n = b.len()
+        while n > 0 && (b[n - 1] == '\n' || b[n - 1] == '\r') { n -= 1 }
+        if n == 0 { fail failed("the token file is empty") }
+        for c in b[0..n] { if c <= 0x20 || c >= 0x7F { fail failed("the token has characters that a header can't") } }
+        token = .Some(std.crypto.sha256(b[0..n]))
+    }
+    let _ = count(got, "--redb-cache-mb", 1 << 40)?
+    let _ = count(got, "--max-repos", 1 << 40)?
+    Options {
+        root: got.lookup("--repos-root") ?? "", listen: listen, cache: got.lookup("--cache-dir") ?? "", token: token,
+        threads: count(got, "--threads", 256)?, disk: count(got, "--max-disk-cache-mb", 1 << 40)? * MIB,
+        builds: count(got, "--max-concurrent-indexes", 1 << 20)?,
+    }
+}
+
+priv fn is_loopback(a: std.sys.SocketAddr) -> bool {
+    match a {
+        .V4 { .. } => a.text().starts_with("127."),
+        .V6 { ip, .. } => ip == std.sys.Ipv6Addr.LOCALHOST,
+    }
+}
+
+/// Runs until the process is stopped.
+pub fn run(args: [str])
+    needs {
+        std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.tasks.Tasks,
+        rgraphd.ts.C, rgraphd.ts.Mem,
+    } fails { Failed } {
+    let o = options(args)?
+    let root = std.sys.Fs.resolve(o.root) catch { e => fail failed("cannot open the repositories: $e") }
+    let st = std.sys.Fs.stat(root) catch { e => fail failed("cannot open the repositories: $e") }
+    if !(st.kind is .Dir) { fail failed("--repos-root must be a directory") }
+    std.sys.Fs.make_dir_all(o.cache) catch { e => fail failed("cannot make the cache directory: $e") }
+    let cache = std.sys.Fs.resolve(o.cache) catch { e => fail failed("cannot open the cache directory: $e") }
+    std.sys.Process.ignore_sigpipe()
+    let lock = std.sys.Fs.open("$cache/.serve-bare.lock", .ReadWriteCreate) catch { e => fail failed("cannot write to the cache directory: $e") }
+    defer std.sys.Fs.close(move lock) catch { _ => () }
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch { _ => fail failed("the cache directory is already in use") }
+    let disk = rgraphd.disk.open(cache, o.disk, rgraphd.bare.version()) catch { e => fail failed("cannot read the cache directory: $e") }
+    let listener = std.sys.Net.listen(o.listen, std.sys.ListenOptions {}) catch { e => fail failed("cannot listen on ${o.listen}: $e") }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) catch { e => fail failed("cannot listen: $e") }
+    let at = match o.listen {
+        .V4 { ip, .. } => std.sys.SocketAddr.v4(ip, port),
+        .V6 { ip, scope_id, .. } => std.sys.SocketAddr.v6_scoped(ip, port, scope_id),
+    }
+    std.sys.Stdio.write_out("Listening on $at\n") catch { _ => () }
+
+    let store = rgraphd.bare.Store.new(root, move disk, o.builds, o.threads)
+    let waiting = std.sync.Channel.new<std.os.Fd>(o.threads)
+    let _ = std.tasks.run_workers(o.threads + 1) { w =>
+        if w == 0 {
+            accept(listener, waiting)
+        } else {
+            while true {
+                let next = try waiting.recv()
+                match move next {
+                    .Ok(fd) => serve(store, o.token, move fd),
+                    .Err(_) => break,
+                }
+            }
+        }
+        true
+    }
+    std.sync.Channel.close_drain(move waiting) { move fd => std.sys.Net.close_quiet(move fd) }
+    rgraphd.bare.Store.close(move store)
+}
+
+priv fn accept(listener: std.os.Fd, waiting: std.sync.Channel<std.os.Fd>) needs { std.sys.Net, std.sys.Clock } {
+    while true {
+        let fd = std.sys.Net.accept_nonblocking(listener) catch { _ => {
+            // Out of descriptors, most likely; they come back.
+            std.sys.Clock.sleep(std.time.millis(20))
+            continue
+        } }
+        let sent = waiting.try_send(move fd)
+        match move sent {
+            .Ok(_) => (),
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                let busy = rgraphd.http.refusal("503 Service Unavailable", "server busy")
+                let _ = std.sys.Net.send_from(item, busy, 0) catch { _ => 0 }
+                std.sys.Net.close_quiet(move item)
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// One connection
+// ---------------------------------------------------------------------------------------------
+
+/// Answers one request and closes the connection.
+priv fn serve(store: rgraphd.bare.Store, token: Option<[u8; 32]>, move fd: std.os.Fd)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem } {
+    let _ = try talk(store, token, fd)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Waits until `fd` can be read or written; false at `end`.
+priv fn ready(mut poll: std.sys.Poller, end: u64) -> bool needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = []
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= end { return false }
+        if std.sys.Poll.wait(mut poll, mut events, .Some(end - now))? > 0 { return true }
+    }
+    false
+}
+
+/// Reads up to `most` bytes; 0 when the client has sent everything. `.None` at `end`.
+priv fn receive(fd: std.os.Fd, mut poll: std.sys.Poller, mut into: std.bytes.Bytes, most: u64, end: u64) -> Option<u64>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    while true {
+        let r = try std.sys.Net.recv_upto(fd, mut into, most)
+        match r {
+            .Ok(n) => return .Some(n),
+            .Err(e) => if !(e.kind is .WouldBlock) { fail e },
+        }
+        if !ready(mut poll, end)? { return .None }
+    }
+    .None
+}
+
+priv fn talk(store: rgraphd.bare.Store, token: Option<[u8; 32]>, fd: std.os.Fd)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem }
+    fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let rest: u64 = 0
+    let .Some(out) = exchange(store, token, fd, mut poll, mut rest)? else { return }
+    // The answer.
+    std.sys.Poll.modify_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))?
+    let end = std.sys.Clock.now() + PATIENCE_NS
+    let sent: u64 = 0
+    while sent < out.len() {
+        let r = try std.sys.Net.send_from(fd, out, sent)
+        match r {
+            .Ok(n) => sent += n,
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { fail e }
+                if !ready(mut poll, end)? { return }
+            },
+        }
+    }
+    std.sys.Net.shutdown_write(fd)?
+    if rest == 0 { return }
+    // Closing now would reset the connection, and the client might never see the answer.
+    std.sys.Poll.modify_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let end = std.sys.Clock.now() + LINGER_NS
+    let junk = std.bytes.Bytes.new()
+    while std.sys.Clock.now() < end {
+        junk.clear()
+        if receive(fd, mut poll, mut junk, 65536, end)? is .Some(n) && n > 0 { continue }
+        break
+    }
+}
+
+/// Reads a request and gives the answer to it; `.None` when the client left or is too slow. `rest`
+/// is not 0 when part of the request wasn't read.
+priv fn exchange(store: rgraphd.bare.Store, token: Option<[u8; 32]>, fd: std.os.Fd, mut poll: std.sys.Poller, mut rest: u64) -> Option<std.bytes.Bytes>
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem }
+    fails { std.sys.IoError } {
+    let end = std.sys.Clock.now() + PATIENCE_NS
+    let rx = std.bytes.Bytes.new()
+    let head = rgraphd.http.Head { len: 0, method: "", path: "", length: .None, auth: .None }
+    while true {
+        match rgraphd.http.read(rx) {
+            .Partial => (),
+            .Bad => {
+                rest = 1
+                return .Some(rgraphd.http.refusal("400 Bad Request", "invalid request headers"))
+            },
+            .Whole { head: h } => {
+                head = h
+                break
+            },
+        }
+        let .Some(n) = receive(fd, mut poll, mut rx, 4096, end)? else { return .None }
+        if n == 0 { return .None }
+    }
+    rest = 1
+    if head.path.starts_with("/v1/") && token is .Some(want) {
+        if !allowed(want, head.auth) { return .Some(rgraphd.http.refusal("401 Unauthorized", "invalid bearer token")) }
+    }
+    let .Some(length) = head.length else { return .Some(rgraphd.http.refusal("400 Bad Request", "invalid request framing")) }
+    if length <= rx.len() - head.len { rest = 0 }
+    if head.method == "GET" && head.path == "/healthz" { return .Some(rgraphd.http.answer("200 OK", "{\"status\":\"ok\"}")) }
+    let known = head.path == "/v1/index-ref" || head.path == "/v1/impact" || head.path == "/v1/hunk-symbols" || head.path == "/v1/ingest-scip"
+    if head.method != "POST" || !known { return .Some(rgraphd.http.refusal("404 Not Found", "unknown endpoint")) }
+    if length > (if head.path == "/v1/ingest-scip" { 32 * MIB } else { MIB }) {
+        return .Some(rgraphd.http.refusal("413 Payload Too Large", "request body exceeds limit"))
+    }
+    let whole = head.len + length
+    while rx.len() < whole {
+        let .Some(n) = receive(fd, mut poll, mut rx, std.num.min(whole - rx.len(), 65536), end)? else { return .None }
+        if n == 0 {
+            rest = 0
+            return .Some(rgraphd.http.refusal("400 Bad Request", "incomplete request body"))
+        }
+    }
+    rest = 0
+    let body = answer(store, head.path, rx.view_of()[head.len..whole]) catch { e => {
+        std.sys.Stdio.write_err_bytes("serve-bare ${head.path}: ${e.why}\n") catch { _ => () }
+        return .Some(rgraphd.http.refusal("400 Bad Request", "request could not be processed"))
+    } }
+    .Some(rgraphd.http.answer("200 OK", body))
+}
+
+/// Compares hashes, so that the time it takes says nothing about the token.
+priv fn allowed(want: [u8; 32], given: Option<Vec<u8>>) -> bool {
+    let .Some(v) = given else { return false }
+    if !std.bytes.starts_with(v, b"Bearer ") { return false }
+    std.crypto.ct_eq(std.crypto.sha256(v.view_of()[7..v.len()]), want)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------------------------
+
+@derive(std.Json) struct CommitAsk { repo_id: str, storage_path: str, commit_oid: str }
+@derive(std.Json) struct ImpactAsk { repo_id: str, storage_path: str, base_oid: str, head_oid: str, changed_files: Vec<str> }
+@derive(std.Json) struct HunksAsk { repo_id: str, storage_path: str, commit_oid: str, file_path: str, hunks: Vec<rgraphd.bare.Hunk> }
+@derive(std.Json) struct ScipAsk { repo_id: str, commit_oid: str, scip_base64: str }
+
+priv fn decode<T: std.Json>(b: [u8]) -> T fails { rgraphd.bare.Refused } {
+    std.json.decode_bytes<T>(b) catch { _ => fail refused("the body isn't what this endpoint takes") }
+}
+
+priv fn refused(why: str) -> rgraphd.bare.Refused { rgraphd.bare.Refused { why: why.clone() } }
+
+/// The answer to a request, as JSON.
+fn answer(store: rgraphd.bare.Store, path: str, body: [u8]) -> std.bytes.Bytes
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem } fails { rgraphd.bare.Refused } {
+    let began = std.sys.Clock.now()
+    let out = std.bytes.Bytes.new()
+    match path {
+        "/v1/index-ref" => {
+            let a = decode<CommitAsk>(body)?
+            let r = store.open(a.repo_id, a.storage_path)?
+            let sizes = rgraphd.bare.index(store, mut r, a.commit_oid)?
+            text(mut out, "{", "repo_id", a.repo_id)
+            text(mut out, ",", "commit_oid", a.commit_oid)
+            out.push_str(",$sizes,\"parse_ms\":${(std.sys.Clock.now() - began) / 1000000}}")
+        },
+        "/v1/impact" => {
+            let a = decode<ImpactAsk>(body)?
+            if a.changed_files.len() > 4096 { fail refused("too many changed files") }
+            let r = store.open(a.repo_id, a.storage_path)?
+            let fields = rgraphd.bare.impact(store, mut r, a.base_oid, a.head_oid, a.changed_files)?
+            text(mut out, "{", "repo_id", a.repo_id)
+            text(mut out, ",", "head_oid", a.head_oid)
+            out.push_str(",\"elapsed_ms\":${(std.sys.Clock.now() - began) / 1000000},")
+            out.push_bytes(fields)
+            out.push_byte('}')
+        },
+        "/v1/hunk-symbols" => {
+            let a = decode<HunksAsk>(body)?
+            if a.hunks.len() > 512 { fail refused("too many hunks") }
+            let r = store.open(a.repo_id, a.storage_path)?
+            let mappings = rgraphd.bare.hunk_symbols(mut r, a.commit_oid, a.file_path, a.hunks)?
+            text(mut out, "{", "repo_id", a.repo_id)
+            text(mut out, ",", "commit_oid", a.commit_oid)
+            text(mut out, ",", "file_path", a.file_path)
+            out.push_str(",\"mappings\":")
+            out.push_bytes(mappings)
+            out.push_byte('}')
+        },
+        _ => {
+            let a = decode<ScipAsk>(body)?
+            if !rgraphd.disk.valid_name(a.repo_id) { fail refused("invalid repository ID") }
+            if !rgraphd.disk.valid_oid(a.commit_oid) { fail refused("invalid commit OID") }
+            let bytes = std.enc.base64_decode_vec(a.scip_base64, .Standard) catch { _ => fail refused("invalid base64") }
+            let n = rgraphd.scip.check(bytes) catch { e => fail refused("invalid SCIP index: ${e.why}") }
+            store.keep_scip(a.repo_id, a.commit_oid, bytes)?
+            text(mut out, "{", "repo_id", a.repo_id)
+            text(mut out, ",", "commit_oid", a.commit_oid)
+            out.push_str(",\"documents\":${n.documents},\"symbols\":${n.symbols}}")
+        },
+    }
+    out
+}
+
+/// Adds a field after `before`.
+priv fn text(mut out: std.bytes.Bytes, before: str, key: str, value: str) {
+    out.push_str("$before\"$key\":")
+    std.json.push_str(mut out, value)
+}

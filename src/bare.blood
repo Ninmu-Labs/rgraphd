@@ -1,0 +1,613 @@
+/// Answers about commits of bare Git repositories, for the HTTP server: which symbols a change
+/// touches, what depends on them, and which symbols a range of lines belongs to.
+///
+/// Each commit's graph is a file in the cache directory, built when it is first asked for.
+namespace rgraphd.bare
+
+/// Why a request can't be answered. Only the server's log says it.
+pub struct Refused { pub why: str }
+
+/// Longest list in an answer, and longest text in one.
+priv const MOST_ITEMS: u64 = 512
+priv const MOST_BYTES: u64 = 512
+priv const TURNS: u64 = 64
+
+/// Says which program and version wrote the cache directory.
+pub fn version() -> str { "blood-${rgraphd.facts.VERSION}-${rgraphd.graph.SCHEMA}" }
+
+/// What all requests share.
+pub struct Store {
+    root: str
+    disk: std.sync.Mutex<rgraphd.disk.Disk>
+    /// Lets one request at a time look for a repository's graph, so that none is built twice.
+    turns: Vec<std.sync.Semaphore>
+    /// How many graphs may be built at once.
+    builds: std.sync.Semaphore
+    workers: u64
+}
+
+pub fn Store.new(root: str, move disk: rgraphd.disk.Disk, builds: u64, workers: u64) -> Store {
+    let turns: Vec<std.sync.Semaphore> = []
+    for _ in 0..TURNS { turns.push(std.sync.Semaphore.new(1)) }
+    Store { root: root.clone(), disk: std.sync.Mutex.new<rgraphd.disk.Disk>(move disk), turns: move turns, builds: std.sync.Semaphore.new(builds), workers: workers }
+}
+
+pub fn Store.close(move st: Store) {
+    let Store { disk, .. } = move st
+    let _ = std.sync.Mutex.into_inner(move disk)
+}
+
+/// A repository that is open for one request.
+pub struct Repo { id: str, repo: git.Repo, format: git.ObjectFormat, objects: git.object.Store }
+
+/// A graph that is being read.
+linear struct Held { s: rgraphd.snap.Snapshot, pin: u64 }
+
+priv fn let_go(st: Store, move h: Held) {
+    let Held { s, pin } = move h
+    // Unmap it first: only then is its room free.
+    rgraphd.snap.Snapshot.close(move s)
+    st.disk.with { mut d => d.unpin(pin) }
+}
+
+priv fn refuse(why: str) -> Refused { Refused { why: why.clone() } }
+
+/// A path inside a repository or the repositories' directory, without any way out of it.
+pub fn valid_path(p: str) -> bool {
+    for c in std.bytes.of_str(p) { if c == '\\' || c == 0 { return false } }
+    for part in std.text.split_views(p, "/") { if part.is_empty() || part == "." || part == ".." { return false } }
+    true
+}
+
+pub fn Store.open(st: Store, id: str, storage: str) -> Repo needs { std.sys.Fs } fails { Refused } {
+    if !rgraphd.disk.valid_name(id) { fail refuse("invalid repository ID") }
+    if !valid_path(storage) { fail refuse("invalid relative path") }
+    let base = if st.root.ends_with("/") { st.root.clone() } else { "${st.root}/" }
+    let path = std.sys.Fs.resolve("$base$storage") catch { _ => fail refuse("no such repository") }
+    if !path.starts_with(base) || path.len() == base.len() { fail refuse("repository outside root") }
+    if path.ends_with("/.git") { fail refuse("expected bare repository") }
+    let repo = git.open_bare(path) catch { _ => fail refuse("expected bare repository") }
+    if repo.common_dir != repo.git_dir { fail refuse("expected bare repository") }
+    let format = repo.object_format() catch { _ => fail refuse("unreadable repository configuration") }
+    let objects = git.object.Store.open(repo) catch { _ => fail refuse("unreadable object store") }
+    Repo { id: id.clone(), repo: repo, format: format, objects: objects }
+}
+
+/// The id that `hex` stands for, in the repository's own format.
+priv fn Repo.oid(r: Repo, hex: str) -> git.Oid fails { Refused } {
+    if !rgraphd.disk.valid_oid(hex) { fail refuse("invalid commit OID") }
+    let .Some(o) = git.Oid.try_from_hex(hex) else { fail refuse("invalid commit OID") }
+    if o.format() != r.format { fail refuse("commit OID length does not match repository object format") }
+    o
+}
+
+/// The tree of a commit.
+priv fn Repo.tree(mut r: Repo, commit: git.Oid) -> git.Oid needs { std.sys.Fs } fails { Refused } {
+    let c = r.objects.read_commit(commit) catch { _ => fail refuse("no such commit") }
+    c.tree
+}
+
+/// A file's content in a tree, if it is there and a file.
+priv fn Repo.blob(mut r: Repo, tree: git.Oid, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Refused } {
+    let e = r.objects.read_tree_path(tree, path) catch {
+        git.Error.PathNotFound => return .None,
+        _ => fail refuse("unreadable tree"),
+    }
+    if !e.is_file() { return .None }
+    .Some(r.objects.read_blob(e.oid) catch { _ => fail refuse("unreadable file content") })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Graphs
+// ---------------------------------------------------------------------------------------------
+
+/// The graph of a commit, from the cache or built now.
+priv fn Store.graph(st: Store, mut r: Repo, commit: git.Oid) -> Held
+    needs { std.sys.Fs, std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem } fails { Refused } {
+    let tree = r.tree(commit)?
+    let path = "${st.disk.with { mut d => d.root.clone() }}/${r.id}/${commit.to_hex()}.csr"
+    let turn = std.hash.wyhash(std.bytes.of_str(r.id), 0) % TURNS
+    let got = st.turns[turn].with_permit(1) { try st.graph_now(mut r, commit, tree, path) }
+    move got?
+}
+
+priv fn Store.graph_now(st: Store, mut r: Repo, commit: git.Oid, tree: git.Oid, path: str) -> Held
+    needs { std.sys.Fs, std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem } fails { Refused } {
+    if st.read(path, r.id) is .Some(h) { return move h }
+    let done = st.builds.with_permit(1) { try st.build(mut r, commit, tree, path) }
+    rgraphd.ts.Mem.trim()
+    let pin = done?
+    let .Some(h) = st.hold(path, r.id, pin, true) else { fail refuse("cannot read the graph that was just written") }
+    move h
+}
+
+/// Opens a graph file, if it is there.
+priv fn Store.read(st: Store, path: str, id: str) -> Option<Held> needs { std.sys.Fs } {
+    let .Some((pin, sound)) = (st.disk.with { mut d => d.pin(path) }) else { return .None }
+    st.hold(path, id, pin, sound)
+}
+
+/// Opens a graph file that is pinned. One that an earlier run wrote is checked first, as a crash
+/// may have cut it short: its last eight bytes are the hash of the rest.
+priv fn Store.hold(st: Store, path: str, id: str, pin: u64, sound: bool) -> Option<Held> needs { std.sys.Fs } {
+    if rgraphd.snap.open_plain(path, id, "") is .Some(s) {
+        if sound || s.has_sound_end() {
+            if !sound { st.disk.with { mut d => d.mark_sound(path) } }
+            return .Some(Held { s: move s, pin: pin })
+        }
+        rgraphd.snap.Snapshot.close(move s)
+    }
+    st.disk.with { mut d =>
+        d.unpin(pin)
+        d.evict(path) catch { _ => () }
+    }
+    .None
+}
+
+struct Part { of: Vec<u32>, facts: Vec<rgraphd.facts.Facts>, records: std.bytes.Bytes, unreadable: bool }
+
+/// Builds and stores a graph, and pins its file.
+priv fn Store.build(st: Store, mut r: Repo, commit: git.Oid, tree: git.Oid, path: str) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem } fails { Refused } {
+    let (entries, ids) = rgraphd.index.list_code(mut r.objects, tree) catch { _ => fail refuse("unreadable tree") }
+    // Identical files share one entry in `keys`.
+    let keys: Vec<(git.Oid, u8)> = []
+    let first: Vec<u32> = []
+    let facts_of: Vec<u32> = []
+    let seen: Map<(git.Oid, u8), u32> = Map.new()
+    for i in 0..entries.len() {
+        let key = (git.Oid.from_sha1(entries[i].oid), entries[i].lang)
+        if seen.lookup(key) is .Some(k) {
+            facts_of.push(k)
+            continue
+        }
+        let k = keys.len().to_u32()
+        seen.insert(key, k)
+        keys.push(key)
+        first.push(i.to_u32())
+        facts_of.push(k)
+    }
+    let dir = rgraphd.disk.parent(path)
+    let log = "$dir/facts.log"
+    let cache = if (st.disk.with { mut d => d.has(log) }) { rgraphd.cache.open(dir) } else { rgraphd.cache.empty(dir) }
+    let have = cache.read(keys)
+    let facts: Vec<rgraphd.facts.Facts> = []
+    let todo: Vec<u32> = []
+    for i in 0..keys.len() {
+        if std.mem.take(mut have[i]) is .Some(f) {
+            facts.push(f)
+        } else {
+            facts.push(rgraphd.facts.Facts {})
+            todo.push(i.to_u32())
+        }
+    }
+    if todo.len() > 0 {
+        let next = std.sync.Atomic.new(0u64)
+        let parts = std.tasks.run_workers(std.num.min(st.workers, todo.len())) { _w => read_files(r.repo, ids, keys, first, todo, next) }
+        let records = std.bytes.Bytes.new()
+        for p in move parts {
+            if p.unreadable { fail refuse("unreadable file content") }
+            records.push_bytes(p.records)
+            let k: u64 = 0
+            for f in move p.facts {
+                facts[p.of[k].to_u64()] = f
+                k += 1
+            }
+        }
+        st.keep_facts(mut cache, log, keys, facts, records)
+    }
+    let b = rgraphd.graph.build(rgraphd.index.raw(commit), entries, facts, facts_of)
+    let bytes = std.mem.take(mut b.bytes)
+    bytes.push_u64_le(std.hash.wyhash(bytes, 0))
+    let whole = std.bytes.Bytes.into_vec(move bytes)
+    // In one step, or the next graph could push this one out before it is read.
+    let wrote = st.disk.with { mut d =>
+        let r = try d.write(path, whole)
+        (r, d.pin(path))
+    }
+    let (r2, pin) = move wrote
+    let fits = r2? catch { _ => fail refuse("cannot write to the cache directory") }
+    if fits && pin is .Some((id, _sound)) { return id }
+    if pin is .Some((id, _sound)) { st.disk.with { mut d => d.unpin(id) } }
+    fail refuse("the graph exceeds the disk cache budget")
+}
+
+/// Stores what was just read from files, for the next commit. It may take half of the room; past
+/// that it starts over with this commit's files. Not being able to store it only costs time.
+priv fn Store.keep_facts(
+    st: Store, mut cache: rgraphd.cache.Cache, log: str, keys: [(git.Oid, u8)], facts: [rgraphd.facts.Facts], fresh: std.bytes.Bytes,
+) needs { std.sys.Fs } {
+    st.disk.with { mut d =>
+        let most = d.limit() / 2
+        let records = fresh.view_of()
+        let all = std.bytes.Bytes.new()
+        if cache.disk_bytes() + fresh.len() > most {
+            d.evict(log) catch { _ => return }
+            cache = rgraphd.cache.empty(rgraphd.disk.parent(log))
+            for i in 0..keys.len {
+                let end = all.len()
+                rgraphd.cache.encode(keys[i], facts[i], mut all)
+                if all.len() > most {
+                    all.truncate(end)
+                    break
+                }
+            }
+            records = all.view_of()
+        }
+        let total = cache.disk_bytes() + records.len
+        let fits = d.trim(total, log) catch { _ => false }
+        if !fits || records.len == 0 { return }
+        std.sys.Fs.make_dir_all(rgraphd.disk.parent(log)) catch { _ => return }
+        cache.append(records) catch { _ => {
+            d.evict(log) catch { _ => () }
+            return
+        } }
+        d.record(log, total, true)
+    }
+}
+
+priv fn read_files(repo: git.Repo, ids: [git.Oid], keys: [(git.Oid, u8)], first: [u32], todo: [u32], next: std.sync.Atomic<u64>) -> Part
+    needs { std.sys.Fs, rgraphd.ts.C, rgraphd.ts.Mem } {
+    let part = Part { of: [], facts: [], records: std.bytes.Bytes.new(), unreadable: false }
+    let store = git.object.Store.open(repo) catch { _ => {
+        part.unreadable = true
+        return part
+    } }
+    let w = rgraphd.parse.Walker.new()
+    while true {
+        let t = next.fetch_add(1, .Relaxed)
+        if t >= todo.len { break }
+        let k = todo[t].to_u64()
+        let src = store.read_blob(ids[first[k].to_u64()]) catch { _ => {
+            part.unreadable = true
+            break
+        } }
+        let f = w.extract(keys[k].1, src)
+        rgraphd.cache.encode(keys[k], f, mut part.records)
+        part.of.push(todo[t])
+        part.facts.push(f)
+    }
+    w.close()
+    part
+}
+
+// ---------------------------------------------------------------------------------------------
+// Names
+// ---------------------------------------------------------------------------------------------
+
+/// The name of a symbol in answers: its file's path as a module path, then its own name.
+pub fn qualified(path: str, name: str) -> str {
+    let dot = path.len()
+    while dot > 0 && path.byte(dot - 1) != '.' { dot -= 1 }
+    let stem = if dot == 0 { path.clone() } else { path[0..dot - 1].clone() }
+    if dot == 0 || path[dot..path.len()] != "rs" { return "${stem.replace("/", "::")}::$name" }
+    if stem.starts_with("src/") { stem = stem[4..stem.len()].clone() }
+    if stem.ends_with("/mod") { stem = stem[0..stem.len() - 4].clone() }
+    if stem == "lib" || stem == "main" { "crate::$name" } else { "crate::${stem.replace("/", "::")}::$name" }
+}
+
+/// Fields, variants and constants aren't symbols of their own in answers; what contains them is.
+priv fn listed(flags: u8) -> bool { flags & rgraphd.facts.MEMBER == 0 }
+
+/// With each `\r\n` as `\n`.
+priv fn plain_lines(b: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let at: u64 = 0
+    while at < b.len {
+        let nl = std.bytes.find_byte(b, at, b.len, '\n')
+        if nl == b.len {
+            out.push_bytes(b[at..b.len])
+            break
+        }
+        out.push_bytes(b[at..if nl > at && b[nl - 1] == '\r' { nl - 1 } else { nl }])
+        out.push_byte('\n')
+        at = nl + 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Symbols of a range of lines
+// ---------------------------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct Hunk { pub start_line: u32, pub end_line: u32 }
+
+/// For each range of lines the symbols it touches, and a hash of their code and of its own lines,
+/// as a JSON array. The hash stays the same as long as none of that changes, whatever moves.
+pub fn hunk_symbols(mut r: Repo, commit: str, path: str, hunks: [Hunk]) -> std.bytes.Bytes
+    needs { std.sys.Fs, rgraphd.ts.C, rgraphd.ts.Mem } fails { Refused } {
+    if !valid_path(path) { fail refuse("invalid relative path") }
+    let lang = rgraphd.grammar.lang_of(path)
+    if lang == 0 { fail refuse("unsupported source file") }
+    let tree = r.tree(r.oid(commit)?)?
+    let .Some(src) = r.blob(tree, path)? else { fail refuse("source file missing") }
+    let w = rgraphd.parse.Walker.new()
+    let (f, spans) = w.spanned(lang, src)
+    w.close()
+    // Where each line starts, and the end of the last.
+    let starts: Vec<u64> = [0]
+    while starts[starts.len() - 1] < src.len() {
+        starts.push(std.num.min(std.bytes.find_byte(src, starts[starts.len() - 1], src.len(), '\n') + 1, src.len()))
+    }
+    let lines = starts.len() - 1
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..hunks.len {
+        let h: view Hunk = hunks[i]
+        if h.start_line == 0 || h.end_line < h.start_line || h.end_line.to_u64() > lines { fail refuse("invalid hunk: line range out of bounds") }
+        let sum = std.crypto.Sha256.new()
+        let names: Set<str> = Set.new()
+        for k in 0..f.syms.len() {
+            let y = f.syms[k]
+            if !listed(y.flags) || y.start > h.end_line || y.end < h.start_line { continue }
+            let name = qualified(path, rgraphd.overlay.qualified(f, y))
+            let code = plain_lines(src[spans[k].0.to_u64()..spans[k].1.to_u64()])
+            let len = std.bytes.Bytes.new()
+            len.push_u64_be(name.len())
+            sum.update(len)
+            sum.update(name)
+            len.clear()
+            len.push_u64_be(code.len())
+            sum.update(len)
+            sum.update(code)
+            let _ = names.insert(name)
+        }
+        let own = plain_lines(src[starts[h.start_line.to_u64() - 1]..starts[h.end_line.to_u64()]])
+        // The file's last line may lack its end, and a lone `\r` there doesn't count.
+        if own.len() == 0 || own.view_of()[own.len() - 1] != '\n' {
+            if own.len() > 0 && own.view_of()[own.len() - 1] == '\r' { own.truncate(own.len() - 1) }
+            own.push_byte('\n')
+        }
+        sum.update(own)
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"start_line\":${h.start_line},\"end_line\":${h.end_line},\"symbols\":")
+        let all = names.items()
+        all.sort()
+        push_list(mut out, all)
+        out.push_str(",\"ast_hunk_sha256\":\"${std.enc.hex_str(sum.finish())}\"}")
+    }
+    out.push_byte(']')
+    out
+}
+
+priv fn push_list(mut out: std.bytes.Bytes, items: [str]) {
+    out.push_byte('[')
+    for i in 0..items.len {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, items[i])
+    }
+    out.push_byte(']')
+}
+
+// ---------------------------------------------------------------------------------------------
+// What a change affects
+// ---------------------------------------------------------------------------------------------
+
+/// The code of each symbol of a file, by name. Symbols with the same name are together.
+priv fn prints(mut w: rgraphd.parse.Walker, path: str, src: Option<Vec<u8>>) -> Map<str, std.bytes.Bytes>
+    needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    let out: Map<str, std.bytes.Bytes> = Map.new()
+    let lang = rgraphd.grammar.lang_of(path)
+    let .Some(b) = src else { return out }
+    if lang == 0 { return out }
+    let (f, spans) = w.spanned(lang, b)
+    for k in 0..f.syms.len() {
+        let y = f.syms[k]
+        if !listed(y.flags) { continue }
+        let name = rgraphd.overlay.qualified(f, y)
+        let code = plain_lines(b[spans[k].0.to_u64()..spans[k].1.to_u64()])
+        let one = out.remove(name) ?? std.bytes.Bytes.new()
+        one.push_byte(y.kind)
+        one.push_byte(y.flags & rgraphd.facts.EXPORTED)
+        one.push_u64_be(code.len())
+        one.push_bytes(code)
+        out.insert(name, one)
+    }
+    out
+}
+
+priv struct Found { priv changed: Set<str>, priv impacted: Set<str>, priv files: Set<str>, priv targets: Set<str> }
+
+/// A changed file whose symbols, or some of them, are only in the base commit.
+priv struct Gone { priv path: str, priv names: Set<str> }
+
+/// The empty tree, which stands for the base of a first push.
+priv fn is_empty_tree(o: git.Oid) -> bool { o == git.Oid.hash_object(o.format(), .Tree, b"") }
+
+/// Compares the changed files of two commits symbol by symbol and follows calls, references and
+/// imports from what changed. Gives the fields of the answer, without braces.
+pub fn impact(st: Store, mut r: Repo, base: str, head: str, paths: [str]) -> std.bytes.Bytes
+    needs { std.sys.Fs, std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem } fails { Refused } {
+    let head_id = r.oid(head)?
+    let base_id = r.oid(base)?
+    let head_tree = r.tree(head_id)?
+    let base_tree: Option<git.Oid> = if is_empty_tree(base_id) { .None } else { .Some(r.tree(base_id)?) }
+    for p in paths { if !valid_path(p) { fail refuse("invalid relative path") } }
+    let found = Found { changed: Set.new(), impacted: Set.new(), files: Set.new(), targets: Set.new() }
+    let gone: Vec<Gone> = []
+    let differ: Vec<(str, Set<str>, bool)> = []
+    let w = rgraphd.parse.Walker.new()
+    let r1 = try { compare(mut w, mut r, base_tree, head_tree, paths, mut found, mut gone, mut differ)? }
+    w.close()
+    r1?
+    let h = st.graph(mut r, head_id)?
+    let pending: Vec<u32> = []
+    let modules: Vec<u32> = []
+    for (path, names, there) in differ {
+        seeds(h.s, path, names, mut pending)
+        if there { importing(h.s, path, mut modules) }
+    }
+    follow(h.s, pending, modules, mut found)
+    // Before the next one, so that never two of them are held.
+    let_go(st, move h)
+    if gone.len() > 0 {
+        let b = st.graph(mut r, base_id)?
+        let pending: Vec<u32> = []
+        let modules: Vec<u32> = []
+        for g in gone {
+            seeds(b.s, g.path, g.names, mut pending)
+            importing(b.s, g.path, mut modules)
+        }
+        follow(b.s, pending, modules, mut found)
+        let_go(st, move b)
+    }
+    targets(mut r, head_tree, mut found)?
+    let out = std.bytes.Bytes.new()
+    push_capped(mut out, "changed_symbols", found.changed)
+    out.push_byte(',')
+    push_capped(mut out, "impacted_symbols", found.impacted)
+    out.push_byte(',')
+    push_capped(mut out, "affected_files", found.files)
+    out.push_byte(',')
+    push_capped(mut out, "affected_targets", found.targets)
+    out
+}
+
+priv fn compare(
+    mut w: rgraphd.parse.Walker, mut r: Repo, base: Option<git.Oid>, head: git.Oid, paths: [str], mut found: Found, mut gone: Vec<Gone>, mut differ: Vec<(str, Set<str>, bool)>,
+) needs { std.sys.Fs, rgraphd.ts.C, rgraphd.ts.Mem } fails { Refused } {
+    for path in paths {
+        let before: Option<Vec<u8>> = if base is .Some(t) { r.blob(t, path)? } else { .None }
+        let after = r.blob(head, path)?
+        if before is .Some(a) {
+            if after is .Some(b) && std.bytes.eq(a, b) { continue }
+        } else if after is .None { continue }
+        let there = after is .Some(_)
+        let old = prints(mut w, path, before)
+        let new = prints(mut w, path, after)
+        let names: Set<str> = Set.new()
+        let removed: Set<str> = Set.new()
+        for (name, code) in old.entries() {
+            if new.get_view(name) is .Some(now) {
+                if !std.bytes.eq(code, now.view_of()) { let _ = names.insert(name.clone()) }
+            } else {
+                let _ = names.insert(name.clone())
+                let _ = removed.insert(name.clone())
+            }
+        }
+        for (name, _code) in new.entries() { if !old.contains(name) { let _ = names.insert(name.clone()) } }
+        let _ = found.files.insert(path.clone())
+        for name in names.items_view() { let _ = found.changed.insert(qualified(path, name)) }
+        differ.push((path.clone(), names, there))
+        if !there || removed.len() > 0 { gone.push(Gone { path: path.clone(), names: removed }) }
+    }
+}
+
+/// The symbols of a file that have one of the names.
+priv fn seeds(s: rgraphd.snap.Snapshot, path: str, names: Set<str>, mut out: Vec<u32>) {
+    let file = s.find_file(path)
+    if file == rgraphd.snap.NONE { return }
+    let f = s.file(file)
+    for id in f.lo..f.hi { if names.contains_bytes(s.str(s.node(id).qual)) { out.push(id) } }
+}
+
+/// Whether files of this language count as affected as a whole when they import an affected file.
+/// Elsewhere one file has much that has nothing to do with each other, so the name imported counts.
+priv fn by_file(lang: u8) -> bool { lang == rgraphd.grammar.TYPESCRIPT || lang == rgraphd.grammar.TSX || lang == rgraphd.grammar.JAVASCRIPT }
+
+/// The files that import the file at `path`, if that matters in its language.
+priv fn importing(s: rgraphd.snap.Snapshot, path: str, mut out: Vec<u32>) { if by_file(rgraphd.grammar.lang_of(path)) { out.append_cloned(s.importing(path)) } }
+
+/// Collects everything that depends on the symbols `from` and the files `by`, however indirectly.
+priv fn follow(s: rgraphd.snap.Snapshot, from: Vec<u32>, by: Vec<u32>, mut found: Found) {
+    let pending = from.clone()
+    let modules = by.clone()
+    let seen: Set<u32> = Set.new()
+    let imported: Set<u32> = Set.new()
+    let reached: Set<u32> = Set.new()
+    while true {
+        while modules.len() > 0 {
+            let file = modules.pop() ?? 0
+            if !imported.insert(file) { continue }
+            let f = s.file(file)
+            let path = std.text.from_utf8_lossy(s.file_path(file))
+            for id in f.lo..f.hi { pending.push(id) }
+            importing(s, path, mut modules)
+            let _ = found.files.insert(path)
+        }
+        if pending.len() == 0 { break }
+        let id = pending.pop() ?? 0
+        if !seen.insert(id) { continue }
+        let n = s.node(id)
+        if listed(n.flags) {
+            let name = qualified(std.text.from_utf8_lossy(s.file_path(n.file)), std.text.from_utf8_lossy(s.str(n.qual)))
+            if n.flags & rgraphd.facts.IS_TEST != 0 { let _ = found.targets.insert(name.clone()) }
+            if !found.changed.contains(name) { let _ = found.impacted.insert(name) }
+        }
+        if reached.insert(n.file) {
+            let path = std.text.from_utf8_lossy(s.file_path(n.file))
+            importing(s, path, mut modules)
+            let _ = found.files.insert(path)
+        }
+        // Nobody imports a field, but something else with its name.
+        if !by_file(s.file(n.file).lang) && n.kind != rgraphd.facts.FIELD && n.kind != rgraphd.facts.VARIANT {
+            for file in s.importers(s.str(n.name)) { if file != n.file { modules.push(file) } }
+        }
+        let (lo, hi) = s.edge_range(id, true)
+        for i in lo..hi {
+            let e = s.edge(i, true)
+            if e.kind == rgraphd.facts.CALLS || e.kind == rgraphd.facts.REFERENCES || e.kind == rgraphd.facts.IMPORTS { pending.push(e.target) }
+        }
+    }
+}
+
+/// What to run for the affected files: test files, and the packages of Rust files.
+priv fn targets(mut r: Repo, head: git.Oid, mut found: Found) needs { std.sys.Fs } fails { Refused } {
+    let asked: Set<str> = Set.new()
+    for path in found.files.items() {
+        if path.starts_with("tests/") || path.contains("/tests/") || path.ends_with(".test.ts") || path.ends_with(".test.tsx")
+            || path.ends_with(".test.js") || path.ends_with(".test.jsx") {
+            let _ = found.targets.insert(path.clone())
+        }
+        if !path.ends_with(".rs") { continue }
+        let end = path.len()
+        while end > 0 {
+            end -= 1
+            while end > 0 && path.byte(end) != '/' { end -= 1 }
+            let manifest = if end == 0 { "Cargo.toml" } else { "${path[0..end]}/Cargo.toml" }
+            if !asked.insert(manifest.clone()) { break }
+            let .Some(text) = r.blob(head, manifest)? else { continue }
+            if package_name(text) is .Some(name) {
+                let _ = found.targets.insert(name)
+                break
+            }
+        }
+    }
+}
+
+/// `package.name` of a `Cargo.toml`.
+pub fn package_name(text: [u8]) -> Option<str> {
+    let v = toml.parse_bytes(text) catch { _ => return .None }
+    let .Some(p) = v.get_table("package") else { return .None }
+    p.get_str("name")
+}
+
+/// At most `MOST_BYTES` of a text, without half a character at the end.
+priv fn short(s: str) -> str { if s.len() <= MOST_BYTES { s.clone() } else { s[0..s.floor_char_boundary(MOST_BYTES)].clone() } }
+
+priv fn push_capped(mut out: std.bytes.Bytes, key: str, items: Set<str>) {
+    let all = items.items()
+    all.sort()
+    let some: Vec<str> = []
+    for i in 0..std.num.min(all.len(), MOST_ITEMS) { some.push(short(all[i])) }
+    out.push_str("\"$key\":")
+    push_list(mut out, some)
+}
+
+/// Fields of the answer about a commit's graph.
+pub fn index(st: Store, mut r: Repo, commit: str) -> str
+    needs { std.sys.Fs, std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem } fails { Refused } {
+    let h = st.graph(mut r, r.oid(commit)?)?
+    let out = "\"nodes\":${h.s.nodes()},\"edges\":${h.s.edges()},\"files_indexed\":${h.s.files()}"
+    let_go(st, move h)
+    out
+}
+
+/// Stores a SCIP index that was checked.
+pub fn Store.keep_scip(st: Store, id: str, commit: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Refused } {
+    let .Some(o) = git.Oid.try_from_hex(commit) else { fail refuse("invalid commit OID") }
+    let wrote = st.disk.with { mut d => try d.write("${d.root}/$id/${o.to_hex()}.scip", bytes) }
+    let fits = wrote? catch { _ => fail refuse("cannot write to the cache directory") }
+    if !fits { fail refuse("the upload exceeds the disk cache budget") }
+}

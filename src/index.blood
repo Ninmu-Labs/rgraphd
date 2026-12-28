@@ -11,7 +11,8 @@ pub fn ignored(name: str) -> bool {
     false
 }
 
-priv fn raw(o: git.Oid) -> [u8; 20] {
+/// The first 20 bytes of an object id: all of a SHA-1 one, and enough to tell SHA-256 ones apart.
+pub fn raw(o: git.Oid) -> [u8; 20] {
     let out: [u8; 20] = [0; 20]
     for i in 0..20 { out[i] = o.byte(i) }
     out
@@ -28,6 +29,36 @@ priv fn walk_tree(mut store: git.object.Store, tree: git.Oid, prefix: str, mut o
         } else if e.is_file() {
             let lang = rgraphd.grammar.lang_of(path)
             out.push(rgraphd.graph.Entry { path: path, oid: raw(e.oid), lang: lang })
+        }
+    }
+}
+
+/// The code files of a commit's tree, sorted by path, and the full id of each one's content.
+pub fn list_code(mut store: git.object.Store, tree: git.Oid) -> (Vec<rgraphd.graph.Entry>, Vec<git.Oid>)
+    needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let found: Vec<(str, git.Oid, u8)> = []
+    walk_code(mut store, tree, "", mut found)?
+    found.sort_by { a, b => a.0.cmp(b.0) }
+    let entries: Vec<rgraphd.graph.Entry> = []
+    let ids: Vec<git.Oid> = []
+    for (path, oid, lang) in move found {
+        entries.push(rgraphd.graph.Entry { path: path, oid: raw(oid), lang: lang })
+        ids.push(oid)
+    }
+    (entries, ids)
+}
+
+priv fn walk_code(mut store: git.object.Store, tree: git.Oid, prefix: str, mut out: Vec<(str, git.Oid, u8)>)
+    needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let t = store.read_tree(tree)?
+    for e in t.entries {
+        if ignored(e.name) { continue }
+        let path = if prefix.is_empty() { e.name.clone() } else { "$prefix/${e.name}" }
+        if e.is_dir() {
+            walk_code(mut store, e.oid, path, mut out)?
+        } else if e.is_file() {
+            let lang = rgraphd.grammar.lang_of(path)
+            if lang != 0 { out.push((path, e.oid, lang)) }
         }
     }
 }

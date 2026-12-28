@@ -264,3 +264,120 @@ test "the publish model fails with any of its rules left out" {
         verify.breaks("wake_one_of_two", run_publish(.WakeOnce), kind: stuck),
     ])
 }
+
+// ---- Requests to the HTTP server at once: `Store.graph`, `graph_now`, `build`, `read`, `let_go` ----
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum AskPc { Turn, Look, Permit, Make, Store, Open, Read, Done, Refused, Lost }
+@derive(Eq, Copy)
+priv enum AskBug { None, NoTurn, NoPin, PinLater, KeepTurn }
+
+/// Three requests, two of them for the same graph, which is a bit in `files`. There is room for one
+/// graph only, and one may be built at a time. A request keeps its repository's turn until it has
+/// the graph open; storing one pushes out what nobody reads.
+@derive(Eq, Ord, Hash, Copy)
+priv struct AskState {
+    priv pc: [AskPc; 3], priv turn: [u8; 2], priv permit: u8, priv files: u8, priv pins: [u8; 2], priv built: [u8; 2], priv torn: bool,
+}
+@derive(Eq, Ord, Hash, Copy)
+priv enum AskAct { Run { p: u8 }, Idle }
+@derive(Copy)
+priv struct AskModel { priv bug: AskBug }
+
+priv fn asks_over(s: AskState) -> bool {
+    for p in 0..3 { if !(s.pc[p] is .Done | .Refused | .Lost) { return false } }
+    true
+}
+
+priv fn step_ask(m: AskModel, s: AskState, a: AskAct) -> Option<AskState> {
+    let .Run { p } = a else { return if asks_over(s) { .Some(s) } else { .None } }
+    let n = s
+    let i = p.to_u64()
+    // Which graph it wants.
+    let g: u64 = if i == 2 { 1 } else { 0 }
+    let bit = 1u8 << g.to_u8()
+    let other = s.files & (0xFF ^ bit)
+    match s.pc[i] {
+        .Turn => {
+            if !(m.bug is .NoTurn) {
+                if s.turn[g] != FREE { return .None }
+                n.turn[g] = p
+            }
+            n.pc[i] = .Look
+        },
+        .Look => {
+            if s.files & bit != 0 {
+                if !(m.bug is .NoPin) { n.pins[g] += 1 }
+                if s.turn[g] == p { n.turn[g] = FREE }
+                n.pc[i] = .Read
+            } else { n.pc[i] = .Permit }
+        },
+        .Permit => {
+            if s.permit != FREE { return .None }
+            n.permit = p
+            n.pc[i] = .Make
+        },
+        .Make => {
+            n.built[g] = std.num.min(s.built[g] + 1, 3)
+            n.pc[i] = .Store
+        },
+        // `Disk.write`: deletes what isn't pinned to make room, or gives up.
+        .Store => {
+            n.permit = FREE
+            if other != 0 && s.pins[1 - g] > 0 {
+                n.pc[i] = .Refused
+                if s.turn[g] == p && !(m.bug is .KeepTurn) { n.turn[g] = FREE }
+            } else {
+                n.files = bit
+                if !(m.bug is .PinLater) { n.pins[g] += 1 }
+                n.pc[i] = .Open
+            }
+        },
+        .Open => {
+            if s.turn[g] == p { n.turn[g] = FREE }
+            n.pc[i] = if s.files & bit == 0 { .Lost } else { .Read }
+            if m.bug is .PinLater && s.files & bit != 0 { n.pins[g] += 1 }
+        },
+        .Read => {
+            if s.files & bit == 0 { n.torn = true }
+            if s.pins[g] > 0 { n.pins[g] -= 1 }
+            n.pc[i] = .Done
+        },
+        .Done | .Refused | .Lost => return .None,
+    }
+    .Some(n)
+}
+
+impl verify.Model<AskState, AskAct> for AskModel {
+    fn init(_m: Self, mut out: Vec<AskState>) {
+        out.push(AskState { pc: [.Turn, .Turn, .Turn], turn: [FREE, FREE], permit: FREE, files: 0, pins: [0, 0], built: [0, 0], torn: false })
+    }
+    fn actions(m: Self, s: AskState, mut out: Vec<AskAct>) {
+        let all: [AskAct; 4] = [.Run { p: 0 }, .Run { p: 1 }, .Run { p: 2 }, .Idle]
+        for a in all { if step_ask(m, s, a) is .Some(_) { out.push(a) } }
+    }
+    fn step(m: Self, s: AskState, a: AskAct) -> Option<AskState> { step_ask(m, s, a) }
+    fn check(_m: Self, s: AskState, mut broken: Vec<verify.FailureId>) {
+        // A graph that is being read keeps its room, so the budget holds.
+        if s.torn { broken.push(broke("ask", "read-without-room")) }
+        for p in 0..3 { if s.pc[p] is .Lost { broken.push(broke("ask", "evicted-at-once")) } }
+        // Two requests for one graph never build it side by side.
+        if (s.pc[0] is .Make | .Store) && (s.pc[1] is .Make | .Store | .Permit) { broken.push(broke("ask", "built-twice-at-once")) }
+    }
+}
+
+priv fn run_ask(bug: AskBug) -> verify.Proof<AskAct> {
+    verify.spec<AskModel, AskState, AskAct>(AskModel { bug }).try_explore(bfs("ask")).verdict
+}
+
+test "proof: requests at once all end, never build a graph twice at a time, and keep the one they read" { run_ask(.None).assert_proved() }
+
+test "the request model fails without turns, without pins, and when a refusal keeps its turn" {
+    verify.assert_all_break([
+        trips("no_turn", run_ask(.NoTurn), "ask", "built-twice-at-once"),
+        trips("no_pin", run_ask(.NoPin), "ask", "read-without-room"),
+        trips("pin_later", run_ask(.PinLater), "ask", "evicted-at-once"),
+    ])
+    // Then the next request for that repository waits forever.
+    assert !(run_ask(.KeepTurn) is .Proved { .. })
+}

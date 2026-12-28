@@ -106,3 +106,38 @@ priv fn found(dir: str, word: str) -> u64 needs { std.sys.Fs } fails { std.sys.I
     }
     n
 }
+
+test "effects: a disk that fails at any step of a write leaves the server's file whole, old or new" {
+    provide { std.sys.Host } {
+        let top = "/tmp/rgraphd-files-${std.sys.Process.pid()}"
+        defer std.sys.Fs.remove_tree(top) catch { _ => () }
+        std.sys.Fs.make_dir_all(top)?
+        let old = Vec.filled<u8>(5000, 1)
+        let new = Vec.filled<u8>(9000, 2)
+        let path = "$top/a/${git.Oid.hash_object(.Sha1, .Blob, b"x").to_hex()}.csr"
+        let failed: u64 = 0
+        let step: u64 = 1
+        while true {
+            assert step < 50
+            let d = rgraphd.disk.open(top, 12288, "1")?
+            assert d.write(path, old)?
+            let disk = std.sync.Shared.new(std.sync.Mutex.new<Disk>(Disk { step: 0, fail_at: step }))
+            let said = false
+            provide { FailingFs(move disk) } { said = d.write(path, new) catch { _ => false } }
+            // What this process knows, and what the next one finds, are both true.
+            let d2 = rgraphd.disk.open(top, 12288, "1")?
+            for x in [d.has(path), d2.has(path)] { assert x == std.sys.Fs.exists(path)? }
+            assert d2.used() <= 12288
+            assert !std.sys.Fs.exists("$path.tmp")?
+            if std.sys.Fs.exists(path)? {
+                let b = std.sys.Fs.read(path)?
+                assert b == old || b == new
+                assert !said || b == new
+            } else { assert !said }
+            if said { break }
+            failed += 1
+            step += 1
+        }
+        assert failed >= 3
+    }
+}
