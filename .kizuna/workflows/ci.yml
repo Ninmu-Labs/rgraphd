@@ -7,17 +7,12 @@ on:
     branches: [main]
 
 jobs:
-  rust:
-    name: Format, Clippy, and Tests
+  blood:
+    name: Check, Tests, and Build
     runs-on: [self-hosted, linux]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Check formatting, clippy, and unit tests
-        run: |
-          set -eu
-          export CARGO_HOME="$PWD/.cargo"
-          export CARGO_BUILD_JOBS=4
-          cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace --locked
+      - name: Check, test, build, and try to break it
+        # The runner needs clang 16 or newer, curl, git and python3. Blood is fetched.
+        run: ./tools/ci.sh

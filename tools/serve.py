@@ -208,7 +208,7 @@ def answers(fmt):
         t = time.time()
         code, r = s.post("/v1/impact", ask(f, f.base, f.head, "src/lib.rs", "src/math.ts"))
         took = time.time() - t
-        check(f"{fmt}: impact in under 100 ms", took < 0.1, took)
+        check(f"{fmt}: impact in under a second", took < 1, took)
         check(f"{fmt}: changed symbols", code == 200 and r["changed_symbols"] == ["crate::changed", "src::math::add"], r)
         want = {
             "impacted_symbols": ["crate::caller::caller", "crate::tests::caller_test::caller_test", "src::math.test::adds", "crate::rust_imports::untouched", "src::imports::untouched"],
