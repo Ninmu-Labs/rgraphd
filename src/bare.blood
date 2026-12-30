@@ -8,7 +8,7 @@ namespace rgraphd.bare
 pub struct Refused { pub why: str }
 
 /// Longest list in an answer, and longest text in one.
-priv const MOST_ITEMS: u64 = 512
+pub const MOST_ITEMS: u64 = 512
 priv const MOST_BYTES: u64 = 512
 priv const TURNS: u64 = 64
 
@@ -407,7 +407,22 @@ priv fn prints(mut w: rgraphd.parse.Walker, path: str, src: Option<Vec<u8>>) -> 
     out
 }
 
-priv struct Found { priv changed: Set<str>, priv impacted: Set<str>, priv files: Set<str>, priv targets: Set<str> }
+priv struct Found {
+    priv changed: Set<str>
+    /// How many steps from the change each of them is.
+    priv impacted: Map<str, u32>
+    priv files: Map<str, u32>
+    /// Files with tests in them.
+    priv tests: Set<str>
+    /// Whether there is more beyond the last step.
+    priv more: bool
+}
+
+/// Keeps the shortest way to something.
+priv fn reach(mut m: Map<str, u32>, name: str, steps: u32) {
+    if m.get_view(name) is .Some(known) && known <= steps { return }
+    let _ = m.insert(name.clone(), steps)
+}
 
 /// A changed file whose symbols, or some of them, are only in the base commit.
 priv struct Gone { priv path: str, priv names: Set<str> }
@@ -416,15 +431,16 @@ priv struct Gone { priv path: str, priv names: Set<str> }
 priv fn is_empty_tree(o: git.Oid) -> bool { o == git.Oid.hash_object(o.format(), .Tree, b"") }
 
 /// Compares the changed files of two commits symbol by symbol and follows calls, references and
-/// imports from what changed. Gives the fields of the answer, without braces.
-pub fn impact(st: Store, mut r: Repo, base: str, head: str, paths: [str]) -> std.bytes.Bytes
+/// imports from what changed, at most `depth` steps. Gives the fields of the answer, without braces,
+/// and at most `limit` entries of each list.
+pub fn impact(st: Store, mut r: Repo, base: str, head: str, paths: [str], depth: u32, limit: u64) -> std.bytes.Bytes
     needs { std.sys.Fs, std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem } fails { Refused } {
     let head_id = r.oid(head)?
     let base_id = r.oid(base)?
     let head_tree = r.tree(head_id)?
     let base_tree: Option<git.Oid> = if is_empty_tree(base_id) { .None } else { .Some(r.tree(base_id)?) }
     for p in paths { if !valid_path(p) { fail refuse("invalid relative path") } }
-    let found = Found { changed: Set.new(), impacted: Set.new(), files: Set.new(), targets: Set.new() }
+    let found = Found { changed: Set.new(), impacted: Map.new(), files: Map.new(), tests: Set.new(), more: false }
     let gone: Vec<Gone> = []
     let differ: Vec<(str, Set<str>, bool)> = []
     let w = rgraphd.parse.Walker.new()
@@ -438,7 +454,7 @@ pub fn impact(st: Store, mut r: Repo, base: str, head: str, paths: [str]) -> std
         seeds(h.s, path, names, mut pending)
         if there { importing(h.s, path, mut modules) }
     }
-    follow(h.s, pending, modules, mut found)
+    follow(h.s, pending, modules, depth, mut found)
     // Before the next one, so that never two of them are held.
     let_go(st, move h)
     if gone.len() > 0 {
@@ -449,18 +465,44 @@ pub fn impact(st: Store, mut r: Repo, base: str, head: str, paths: [str]) -> std
             seeds(b.s, g.path, g.names, mut pending)
             importing(b.s, g.path, mut modules)
         }
-        follow(b.s, pending, modules, mut found)
+        follow(b.s, pending, modules, depth, mut found)
         let_go(st, move b)
     }
-    targets(mut r, head_tree, mut found)?
+    let lists = [
+        ("changed_symbols", found.changed.items(), false),
+        ("impacted_symbols", nearest(found.impacted), found.more),
+        ("affected_files", nearest(found.files), found.more),
+        ("affected_targets", targets(mut r, head_tree, found)?, found.more),
+    ]
+    lists[0].1.sort()
     let out = std.bytes.Bytes.new()
-    push_capped(mut out, "changed_symbols", found.changed)
-    out.push_byte(',')
-    push_capped(mut out, "impacted_symbols", found.impacted)
-    out.push_byte(',')
-    push_capped(mut out, "affected_files", found.files)
-    out.push_byte(',')
-    push_capped(mut out, "affected_targets", found.targets)
+    let cut = std.bytes.Bytes.new()
+    let totals = std.bytes.Bytes.new()
+    for (key, all, more) in lists {
+        let some: Vec<str> = []
+        for i in 0..std.num.min(all.len(), limit) { some.push(short(all[i])) }
+        out.push_str("\"$key\":")
+        push_list(mut out, some)
+        out.push_byte(',')
+        if cut.len() > 0 { cut.push_byte(','); totals.push_byte(',') }
+        cut.push_str("\"$key\":${more || all.len() > limit}")
+        totals.push_str("\"$key\":${all.len()}")
+    }
+    out.push_str("\"truncated\":{")
+    out.push_bytes(cut)
+    out.push_str("},\"totals\":{")
+    out.push_bytes(totals)
+    out.push_byte('}')
+    out
+}
+
+/// The names with the fewest steps first, and by name where that is the same.
+priv fn nearest(m: Map<str, u32>) -> Vec<str> {
+    let all: Vec<(u32, str)> = []
+    for (name, steps) in m.entries() { all.push((steps, name.clone())) }
+    all.sort_by() { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { std.text.cmp(a.1, b.1) } }
+    let out: Vec<str> = []
+    for (_steps, name) in all { out.push(name.clone()) }
     out
 }
 
@@ -487,7 +529,7 @@ priv fn compare(
             }
         }
         for (name, _code) in new.entries() { if !old.contains(name) { let _ = names.insert(name.clone()) } }
-        let _ = found.files.insert(path.clone())
+        reach(mut found.files, path, 0)
         for name in names.items_view() { let _ = found.changed.insert(qualified(path, name)) }
         differ.push((path.clone(), names, there))
         if !there || removed.len() > 0 { gone.push(Gone { path: path.clone(), names: removed }) }
@@ -509,71 +551,104 @@ priv fn by_file(lang: u8) -> bool { lang == rgraphd.grammar.TYPESCRIPT || lang =
 /// The files that import the file at `path`, if that matters in its language.
 priv fn importing(s: rgraphd.snap.Snapshot, path: str, mut out: Vec<u32>) { if by_file(rgraphd.grammar.lang_of(path)) { out.append_cloned(s.importing(path)) } }
 
-/// Collects everything that depends on the symbols `from` and the files `by`, however indirectly.
-priv fn follow(s: rgraphd.snap.Snapshot, from: Vec<u32>, by: Vec<u32>, mut found: Found) {
+/// Collects what depends on the symbols `from`, however indirectly, and on the files `by`, which are
+/// one step away already. Goes at most `depth` steps.
+priv fn follow(s: rgraphd.snap.Snapshot, from: Vec<u32>, by: Vec<u32>, depth: u32, mut found: Found) {
     let pending = from.clone()
-    let modules = by.clone()
+    let modules: Vec<u32> = []
+    // What is one step further.
+    let next = by.clone()
+    let later: Vec<u32> = []
     let seen: Set<u32> = Set.new()
     let imported: Set<u32> = Set.new()
     let reached: Set<u32> = Set.new()
+    let steps: u32 = 0
     while true {
-        while modules.len() > 0 {
-            let file = modules.pop() ?? 0
+        for file in modules {
             if !imported.insert(file) { continue }
             let f = s.file(file)
             let path = std.text.from_utf8_lossy(s.file_path(file))
             for id in f.lo..f.hi { pending.push(id) }
-            importing(s, path, mut modules)
-            let _ = found.files.insert(path)
+            importing(s, path, mut next)
+            reach(mut found.files, path, steps)
         }
-        if pending.len() == 0 { break }
-        let id = pending.pop() ?? 0
-        if !seen.insert(id) { continue }
-        let n = s.node(id)
-        if listed(n.flags) {
-            let name = qualified(std.text.from_utf8_lossy(s.file_path(n.file)), std.text.from_utf8_lossy(s.str(n.qual)))
-            if n.flags & rgraphd.facts.IS_TEST != 0 { let _ = found.targets.insert(name.clone()) }
-            if !found.changed.contains(name) { let _ = found.impacted.insert(name) }
-        }
-        if reached.insert(n.file) {
+        while pending.len() > 0 {
+            let id = pending.pop() ?? 0
+            if !seen.insert(id) { continue }
+            let n = s.node(id)
             let path = std.text.from_utf8_lossy(s.file_path(n.file))
-            importing(s, path, mut modules)
-            let _ = found.files.insert(path)
+            if listed(n.flags) {
+                let name = qualified(path, std.text.from_utf8_lossy(s.str(n.qual)))
+                if n.flags & rgraphd.facts.IS_TEST != 0 { let _ = found.tests.insert(path.clone()) }
+                if !found.changed.contains(name) { reach(mut found.impacted, name, steps) }
+            }
+            if reached.insert(n.file) {
+                importing(s, path, mut next)
+                reach(mut found.files, path, steps)
+            }
+            // Nobody imports a field, but something else with its name.
+            if !by_file(s.file(n.file).lang) && n.kind != rgraphd.facts.FIELD && n.kind != rgraphd.facts.VARIANT {
+                next.append_cloned(s.importers(s.file_path(n.file), s.str(n.name)))
+            }
+            let (lo, hi) = s.edge_range(id, true)
+            for i in lo..hi {
+                let e = s.edge(i, true)
+                if e.kind == rgraphd.facts.CALLS || e.kind == rgraphd.facts.REFERENCES || e.kind == rgraphd.facts.IMPORTS { later.push(e.target) }
+            }
         }
-        // Nobody imports a field, but something else with its name.
-        if !by_file(s.file(n.file).lang) && n.kind != rgraphd.facts.FIELD && n.kind != rgraphd.facts.VARIANT {
-            for file in s.importers(s.str(n.name)) { if file != n.file { modules.push(file) } }
+        modules.clear()
+        for file in next { if !imported.contains(file) { modules.push(file) } }
+        for id in later { if !seen.contains(id) { pending.push(id) } }
+        next.clear()
+        later.clear()
+        if modules.len() == 0 && pending.len() == 0 { break }
+        if steps == depth {
+            found.more = true
+            break
         }
-        let (lo, hi) = s.edge_range(id, true)
-        for i in lo..hi {
-            let e = s.edge(i, true)
-            if e.kind == rgraphd.facts.CALLS || e.kind == rgraphd.facts.REFERENCES || e.kind == rgraphd.facts.IMPORTS { pending.push(e.target) }
-        }
+        steps += 1
     }
 }
 
-/// What to run for the affected files: test files, and the packages of Rust files.
-priv fn targets(mut r: Repo, head: git.Oid, mut found: Found) needs { std.sys.Fs } fails { Refused } {
-    let asked: Set<str> = Set.new()
-    for path in found.files.items() {
-        if path.starts_with("tests/") || path.contains("/tests/") || path.ends_with(".test.ts") || path.ends_with(".test.tsx")
-            || path.ends_with(".test.js") || path.ends_with(".test.jsx") {
-            let _ = found.targets.insert(path.clone())
-        }
-        if !path.ends_with(".rs") { continue }
-        let end = path.len()
-        while end > 0 {
-            end -= 1
-            while end > 0 && path.byte(end) != '/' { end -= 1 }
-            let manifest = if end == 0 { "Cargo.toml" } else { "${path[0..end]}/Cargo.toml" }
-            if !asked.insert(manifest.clone()) { break }
-            let .Some(text) = r.blob(head, manifest)? else { continue }
-            if package_name(text) is .Some(name) {
-                let _ = found.targets.insert(name)
-                break
-            }
+/// What to run for the affected files: the packages of Rust files, and test files that are in none.
+priv fn targets(mut r: Repo, head: git.Oid, found: Found) -> Vec<str> needs { std.sys.Fs } fails { Refused } {
+    let known: Map<str, Option<str>> = Map.new()
+    let all: Set<str> = Set.new()
+    for (path, _steps) in found.files.entries() {
+        if path.ends_with(".rs") && package_of(mut r, head, path, mut known)? is .Some(name) {
+            let _ = all.insert(name)
+        } else if found.tests.contains(path) || path.starts_with("tests/") || path.contains("/tests/") || path.ends_with(".test.ts")
+            || path.ends_with(".test.tsx") || path.ends_with(".test.js") || path.ends_with(".test.jsx") {
+            let _ = all.insert(path.clone())
         }
     }
+    let out = all.items()
+    out.sort()
+    out
+}
+
+/// The package of the nearest `Cargo.toml` above a file that names one. `known` has the answer for
+/// each manifest that was looked for.
+priv fn package_of(mut r: Repo, head: git.Oid, path: str, mut known: Map<str, Option<str>>) -> Option<str> needs { std.sys.Fs } fails { Refused } {
+    let asked: Vec<str> = []
+    let found: Option<str> = .None
+    let end = path.len()
+    while end > 0 {
+        end -= 1
+        while end > 0 && path.byte(end) != '/' { end -= 1 }
+        let manifest = if end == 0 { "Cargo.toml" } else { "${path[0..end]}/Cargo.toml" }
+        if known.get_view(manifest) is .Some(answer) {
+            found = answer.to_owned()
+            break
+        }
+        asked.push(manifest.clone())
+        if r.blob(head, manifest)? is .Some(text) && package_name(text) is .Some(name) {
+            found = .Some(name)
+            break
+        }
+    }
+    for manifest in asked { let _ = known.insert(manifest.clone(), found.clone()) }
+    found
 }
 
 /// `package.name` of a `Cargo.toml`.
@@ -585,15 +660,6 @@ pub fn package_name(text: [u8]) -> Option<str> {
 
 /// At most `MOST_BYTES` of a text, without half a character at the end.
 priv fn short(s: str) -> str { if s.len() <= MOST_BYTES { s.clone() } else { s[0..s.floor_char_boundary(MOST_BYTES)].clone() } }
-
-priv fn push_capped(mut out: std.bytes.Bytes, key: str, items: Set<str>) {
-    let all = items.items()
-    all.sort()
-    let some: Vec<str> = []
-    for i in 0..std.num.min(all.len(), MOST_ITEMS) { some.push(short(all[i])) }
-    out.push_str("\"$key\":")
-    push_list(mut out, some)
-}
 
 /// Fields of the answer about a commit's graph.
 pub fn index(st: Store, mut r: Repo, commit: str) -> str

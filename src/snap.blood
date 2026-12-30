@@ -261,8 +261,8 @@ pub fn Snapshot.named(s: Snapshot, name: [u8]) -> Vec<u32> {
     out
 }
 
-/// The files that import `name`.
-pub fn Snapshot.importers(s: Snapshot, name: [u8]) -> Vec<u32> { s.importers_at(rgraphd.graph.fnv(rgraphd.graph.FNV_START, name)) }
+/// The files that import `name` from the file at `path`.
+pub fn Snapshot.importers(s: Snapshot, path: [u8], name: [u8]) -> Vec<u32> { s.importers_at(rgraphd.graph.name_hash(path, name)) }
 
 /// The files that import the file at `path`.
 pub fn Snapshot.importing(s: Snapshot, path: [u8]) -> Vec<u32> { s.importers_at(rgraphd.graph.module_hash(path)) }
