@@ -2,10 +2,17 @@
 // What src/residency.blood has to know about a descriptor and Blood's library can't tell it.
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdint.h>
-#ifdef __linux__
+#include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
+#ifdef __linux__
+#include <sys/syscall.h>
 #include <sys/vfs.h>
+#endif
+#ifndef O_PATH
+#define O_PATH 0
 #endif
 
 // 1 on a file system whose locks no other host can bypass, 0 on any other, -1 with errno on an error.
@@ -38,7 +45,11 @@ int32_t rg_is_local_fs(int32_t fd) {
 int32_t rg_mount_id(int32_t fd, uint64_t *out) {
 #if defined(__linux__) && defined(STATX_MNT_ID)
   struct statx s;
-  if (statx(fd, "", AT_EMPTY_PATH, STATX_MNT_ID, &s) != 0) return -1;
+  if (statx(fd, "", AT_EMPTY_PATH, STATX_MNT_ID, &s) != 0) {
+    // Where the kernel or a container's filter doesn't know the call.
+    if (errno == ENOSYS || errno == EPERM) errno = ENOTSUP;
+    return -1;
+  }
   if (s.stx_mask & STATX_MNT_ID) {
     *out = s.stx_mnt_id;
     return 0;
@@ -49,4 +60,76 @@ int32_t rg_mount_id(int32_t fd, uint64_t *out) {
 #endif
   errno = ENOTSUP;
   return -1;
+}
+
+// Paths come with their length. 0, or -1 with errno for one that C can't take.
+static int text_of(const uint8_t *path, size_t len, char out[PATH_MAX]) {
+  if (len >= PATH_MAX) errno = ENAMETOOLONG;
+  else if (len == 0 || memchr(path, 0, len)) errno = EINVAL;
+  else {
+    memcpy(out, path, len);
+    out[len] = 0;
+    return 0;
+  }
+  return -1;
+}
+
+static int same_mount(int32_t a, int32_t b) {
+  uint64_t m, n;
+  if (rg_mount_id(a, &m) == 0 && rg_mount_id(b, &n) == 0) return m == n;
+  struct stat s, t;
+  return fstat(a, &s) == 0 && fstat(b, &t) == 0 && s.st_dev == t.st_dev;
+}
+
+// Opens the path in bytes beneath dir to read it. No part of it may be a link, and unless cross is 1 none may be on
+// another mount. It is relative, without "..". The descriptor, or -1 with errno: ELOOP or ENOTDIR for a
+// link, EXDEV for a mount.
+int32_t rg_open_beneath(int32_t dir, const uint8_t *bytes, size_t len, int32_t flags, int32_t cross) {
+  char whole[PATH_MAX];
+  if (text_of(bytes, len, whole) != 0) return -1;
+  const char *path = whole;
+  flags |= O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+#ifdef __linux__
+  // openat2(2) and its struct open_how, which older headers don't have. The kernel checks every part itself.
+  struct { uint64_t flags, mode, resolve; } how = {(uint32_t)flags, 0, 0x08 /* BENEATH */ | 0x04 /* NO_SYMLINKS */ | 0x02 /* NO_MAGICLINKS */};
+  if (!cross) how.resolve |= 0x01; // NO_XDEV
+  long got;
+  do got = syscall(437, dir, path, &how, sizeof how);
+  while (got < 0 && errno == EINTR);
+  if (got >= 0 || (errno != ENOSYS && errno != EPERM)) return (int32_t)got;
+#endif
+  // The same by hand, one part at a time, where that call doesn't exist or a container's filter refuses it.
+  for (int32_t at = dir;;) {
+    char name[NAME_MAX + 1];
+    size_t n = strcspn(path, "/");
+    int last = path[n] == 0, next = -1;
+    if (n == 0 || n > NAME_MAX) {
+      errno = n == 0 ? EINVAL : ENAMETOOLONG;
+    } else {
+      memcpy(name, path, n);
+      name[n] = 0;
+      if (strcmp(name, "..") == 0) errno = EXDEV;
+      else next = openat(at, name, last ? flags : O_PATH | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    }
+    if (next >= 0 && !cross && !same_mount(dir, next)) {
+      close(next);
+      next = -1;
+      errno = EXDEV;
+    }
+    int e = errno;
+    if (at != dir) close(at);
+    errno = e;
+    if (next < 0 || last) return next;
+    at = next;
+    path += n + 1;
+  }
+}
+
+// 1 if the name in bytes in dir is the very file that is open as fd, 0 if it is another one by now, -1 with errno.
+int32_t rg_is_entry(int32_t dir, const uint8_t *bytes, size_t len, int32_t fd) {
+  char name[PATH_MAX];
+  if (text_of(bytes, len, name) != 0) return -1;
+  struct stat s, t;
+  if (fstatat(dir, name, &s, AT_SYMLINK_NOFOLLOW) != 0 || fstat(fd, &t) != 0) return -1;
+  return s.st_dev == t.st_dev && s.st_ino == t.st_ino;
 }

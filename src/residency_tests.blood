@@ -1,4 +1,5 @@
-/// What Kizuna writes and sends, read to the byte. The locks themselves are tested by `tools/serve.py`.
+/// What Kizuna writes and sends, read to the byte, and files that are swapped at the worst moment. The
+/// locks themselves are tested by `tools/serve.py`.
 namespace rgraphd.residency_tests
 
 priv const ROOT: str = "0f8fad5b-d9cb-469f-a165-70867728950e"
@@ -31,6 +32,18 @@ test "a marker is what Kizuna writes and nothing else" {
     }
     assert marker(HOT.replace(":7,", ":9223372036854775807,")) is .Some(_)
     assert marker("") is .None
+}
+
+test "characters of several bytes around the epoch are no marker, and stop nothing" {
+    for c in ["\u{80}", "é", "€", "\u{FFFF}", "😀"] {
+        for number in ["${c}7,", ":7$c", "${c}7$c", "$c", "$c$c", "$c$c$c", ":$c,", ":7$c,", ":${c}7,", "$c,", ":$c", ":7,$c", "$c:7,"] {
+            let text = HOT.replace(":7,", number)
+            assert text != HOT && marker(text) is .None
+        }
+    }
+    for number in ["", ":", ",", ":,", "::", ":,7,", ":+7,", ": 7,", ":7 ,", ":0x7,", ":00,", ":18446744073709551616,", ":99999999999999999999999999999999999999999,"] {
+        assert marker(HOT.replace(":7,", number)) is .None
+    }
 }
 
 test "property: a marker that is read has the same text again, whatever is done to it" {
@@ -101,5 +114,203 @@ test "places that Kizuna gives to repositories" {
     assert rgraphd.bare.movable("7c/$REPO.git") is .Some(id) && id == REPO
     for path in ["$REPO.git", "7c/${REPO.upper()}.git", "7c/$REPO", "7c/$REPO.gix", "a/b/$REPO.git", "team/app.git", ""] {
         assert rgraphd.bare.movable(path) is .None
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Files that are swapped
+// ---------------------------------------------------------------------------------------------
+
+priv const PLACE: str = "7c/7c9e6679-7425-40de-944b-e07fc1f90ae7.git"
+
+priv fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let c = std.sys.command("git")
+    c.cwd = dir.clone()
+    c.args = ["-c", "user.name=test", "-c", "user.email=test@example.com"]
+    c.args.append_cloned(args)
+    std.text.from_utf8_lossy(std.sys.Process.run(c)?.stdout).trim().clone()
+}
+
+/// A repository with one file. Gives its commit.
+priv fn repository(dir: str, text: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all("$dir/src")?
+    std.sys.Fs.write("$dir/src/a.ts", std.bytes.of_str(text))?
+    let all: Vec<Vec<str>> = [["init", "-q"], ["add", "."], ["commit", "-qmone"]]
+    for args in all { let _ = git(dir, args)? }
+    git(dir, ["rev-parse", "HEAD"])?
+}
+
+priv fn private_directory(path: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(path, 0x1C0)? }
+
+/// `.repo-residency/<name>` with a lock.
+priv fn locked(marks: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    private_directory("$marks/$name")?
+    std.sys.Fs.write("$marks/$name/pin.lock", [])?
+    std.sys.Fs.write("$marks/$name/generation", std.bytes.of_str(text))?
+}
+
+/// Kizuna's data directory with one repository at `PLACE`, and another one beside it. Gives the first one's commit.
+priv fn data(top: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let commit = repository("$top/one", "export function one() {}\n")?
+    let _ = repository("$top/two", "export function two() {}\n")?
+    std.sys.Fs.make_dir_all("$top/data/repos/7c")?
+    let _ = git(top, ["clone", "-q", "--bare", "one", "data/repos/$PLACE"])?
+    let _ = git(top, ["clone", "-q", "--bare", "two", "data/repos/two.git"])?
+    private_directory("$top/data/.repo-residency")?
+    locked("$top/data/.repo-residency", REPO, HOT)?
+    commit
+}
+
+/// The real file system, on which `from` becomes `to` and `other` becomes `from` right after a lock was taken.
+priv layer SwappingFs(from: str, to: str, other: str): std.sys.Fs needs { std.sys.Fs } {
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        std.sys.Fs.lock(fd, how)?
+        std.sys.Fs.rename(from, to)?
+        std.sys.Fs.rename(other, from)?
+    }
+    ..
+}
+
+/// Whether the repository's lock can be taken: `ok`, or why not.
+priv fn taken(r: rgraphd.residency.Residency) -> str needs { std.sys.Fs, std.os.Libc, rgraphd.residency.C } {
+    let pass = r.unpinned(.Some(REPO.clone()), PLACE) catch { e => return e.why }
+    r.leave(move pass)
+    "ok"
+}
+
+test "a lock whose name leads to another file by now is none, though it still has a name" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host, std.os.Libc, rgraphd.residency.C } {
+        let top = "${std.sys.Fs.resolve(rgraphd.link_tests.temp())?}/rgraphd-swap-${std.sys.Process.pid()}"
+        defer std.sys.Fs.remove_tree(top) catch { _ => () }
+        let _ = data(top)?
+        let r = rgraphd.residency.Residency.new("$top/data/repos")?
+        let marks = "$top/data/.repo-residency"
+        assert taken(r) == "ok"
+        // Each is replaced by one that is just as good, so that nothing but the swap is wrong.
+        std.sys.Fs.write("$top/pin.lock", [])?
+        for n in ["1", "2"] {
+            private_directory("$top/spare$n")?
+            locked("$top/spare$n", REPO, HOT)?
+        }
+        for (n, from, other) in [("0", "$marks/$REPO/pin.lock", "$top/pin.lock"), ("1", "$marks/$REPO", "$top/spare1/$REPO"), ("2", marks, "$top/spare2")] {
+            let why = provide { SwappingFs(from.clone(), "$top/gone$n", other.clone()) } { taken(r) }
+            assert why == "the lock was replaced"
+            assert taken(r) == "ok"
+        }
+    }
+}
+
+priv fn has_one(answer: std.bytes.Bytes) -> bool { std.text.from_utf8_lossy(answer.view_of()).contains("src::a::one") }
+
+/// Opens the repository, does `swap` before or after that, and tells whether its file can still be read.
+priv fn reads(st: rgraphd.bare.Store, commit: str, early: str, late: str, dir: str) -> bool
+    needs { std.sys.Fs, std.os.Libc, rgraphd.residency.C, rgraphd.ts.C, rgraphd.ts.Mem } fails { std.sys.IoError } {
+    let visit = st.enter("x", PLACE, .None) catch { _ => return false }
+    defer st.leave(move visit)
+    swap(dir, early)?
+    let r = rgraphd.bare.open(visit) catch { _ => return false }
+    swap(dir, late)?
+    let out = rgraphd.bare.hunk_symbols(mut r, commit, "src/a.ts", [rgraphd.bare.Hunk { start_line: 1, end_line: 1 }]) catch { _ => return false }
+    has_one(out)
+}
+
+/// Puts a link in the place of `name`: to the other repository for a whole one, else to the same files.
+priv fn swap(dir: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if name.is_empty() { return }
+    std.sys.Fs.rename("$dir/$name", "$dir/$name.away")?
+    std.sys.Fs.symlink(if name == PLACE { "$dir/two.git" } else { "$dir/$name.away" }, "$dir/$name")?
+}
+
+priv fn swap_back(dir: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove("$dir/$name")?
+    std.sys.Fs.rename("$dir/$name.away", "$dir/$name")?
+}
+
+/// Whether a repository opens that gets alternates after it was checked.
+priv fn borrows(st: rgraphd.bare.Store, dir: str) -> bool needs { std.sys.Fs, std.os.Libc, rgraphd.residency.C } fails { std.sys.IoError, rgraphd.bare.Refused } {
+    std.sys.Fs.make_dir_all("$dir/objects/info")?
+    let visit = st.enter("x", PLACE, .None)?
+    defer st.leave(move visit)
+    std.sys.Fs.write("$dir/objects/info/alternates", std.bytes.of_str("/nowhere\n"))?
+    let _ = rgraphd.bare.open(visit) catch { _ => return false }
+    true
+}
+
+test "a request reads the directory that was checked, whatever is swapped after that" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host, std.os.Libc, rgraphd.residency.C, rgraphd.ts.C, rgraphd.ts.Mem } {
+        let top = "${std.sys.Fs.resolve(rgraphd.link_tests.temp())?}/rgraphd-reads-${std.sys.Process.pid()}"
+        defer std.sys.Fs.remove_tree(top) catch { _ => () }
+        let commit = data(top)?
+        let repos = "$top/data/repos"
+        let dir = "$repos/$PLACE"
+        std.sys.Fs.make_dir_all("$top/cache")?
+        let disk = rgraphd.disk.open("$top/cache", 1048576, rgraphd.bare.version())?
+        let residency = rgraphd.residency.Residency.new(repos)?
+        let st = rgraphd.bare.Store.new(repos, move residency, move disk, 1, 1)
+        defer rgraphd.bare.Store.close(move st)
+        assert reads(st, commit, "", "", dir)?
+
+        // The whole repository: the open one is read, not what is there now.
+        for (early, late) in [("$PLACE", ""), ("", "$PLACE")] {
+            assert reads(st, commit, early, late, repos)?
+            // Now it is a link before the check.
+            assert !reads(st, commit, "", "", repos)?
+            swap_back(repos, PLACE)?
+            assert reads(st, commit, "", "", repos)?
+        }
+
+        // What is in it, with loose objects and then with a pack: never through a link.
+        let fanout = "objects/${commit[0..2]}"
+        for name in ["objects", fanout.clone(), "$fanout/${commit[2..40]}", "config"] {
+            assert !reads(st, commit, name, "", dir)?
+            swap_back(dir, name)?
+        }
+        for name in ["objects", fanout] {
+            assert !reads(st, commit, "", name, dir)?
+            swap_back(dir, name)?
+        }
+        let _ = git(dir, ["repack", "-adq"])?
+        assert reads(st, commit, "", "", dir)?
+        let pack = ""
+        for e in std.sys.Fs.list("$dir/objects/pack")? { if e.name.ends_with(".pack") { pack = "objects/pack/${e.name}" } }
+        assert !pack.is_empty()
+        for name in ["objects", "objects/pack", pack] {
+            assert !reads(st, commit, name, "", dir)?
+            swap_back(dir, name)?
+            assert !reads(st, commit, "", name, dir)?
+            swap_back(dir, name)?
+        }
+
+        // Alternates that come after the check.
+        assert !borrows(st, dir)?
+        assert !reads(st, commit, "", "", dir)?
+        std.sys.Fs.remove("$dir/objects/info/alternates")?
+        assert reads(st, commit, "", "", dir)?
+    }
+}
+
+priv fn opens(path: str, how: std.sys.OpenHow) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, how) catch { _ => return false }
+    std.sys.Fs.close_quiet(move fd)
+    true
+}
+
+test "paths that leave the repository's directory" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host, std.os.Libc, rgraphd.residency.C } {
+        let fd = std.os.open("/proc/self", std.os.O_RDONLY | std.os.o_directory(), 0)?
+        defer std.sys.Fs.close_quiet(move fd)
+        provide { rgraphd.residency.Within(fd.borrow().raw_fd()) } {
+            assert std.sys.Fs.stat("/repository/status")?.kind is .File
+            assert std.sys.Fs.stat("/repository")?.kind is .Dir
+            for path in ["/etc/passwd", "/", "", "/repository/", "/repository/../self/status", "/repositorystatus", "status", "/repository/exe", "/repository/cwd/x", "/repository/fd/0"] {
+                assert (try std.sys.Fs.stat(path)) is .Err(_)
+                assert !opens(path, .Read)
+            }
+            assert opens("/repository/comm", .Read) && !opens("/repository/comm", .ReadWrite)
+            assert (try std.sys.Fs.read("/repository/status")) is .Err(_)
+        }
     }
 }

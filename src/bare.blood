@@ -12,8 +12,8 @@ pub const MOST_ITEMS: u64 = 512
 priv const MOST_BYTES: u64 = 512
 priv const TURNS: u64 = 64
 
-/// Says which program and version wrote the cache directory.
-pub fn version() -> str { "blood-${rgraphd.facts.VERSION}-${rgraphd.graph.SCHEMA}" }
+/// Says which program and version wrote the cache directory. `r2`: names with `p_` belong to pinned generations.
+pub fn version() -> str { "blood-${rgraphd.facts.VERSION}-${rgraphd.graph.SCHEMA}-r2" }
 
 /// What all requests share.
 pub struct Store {
@@ -39,11 +39,11 @@ pub fn Store.close(move st: Store) {
 }
 
 /// The right to read a repository, held for one request: `leave` gives it back. `id` is its directory
-/// in the cache, `path` where it is.
+/// in the cache, `path` where it is among the repositories.
 pub linear struct Visit { id: str, path: str, pass: rgraphd.residency.Pass }
 
-/// A repository that is open for one request.
-pub struct Repo { id: str, repo: git.Repo, format: git.ObjectFormat, objects: git.object.Store }
+/// A repository that is open for one request. `dir` is the descriptor that its `Visit` holds.
+pub struct Repo { id: str, dir: i32, repo: git.Repo, format: git.ObjectFormat, objects: git.object.Store }
 
 /// A graph that is being read.
 linear struct Held { s: rgraphd.snap.Snapshot, pin: u64 }
@@ -84,15 +84,9 @@ pub fn Store.enter(st: Store, id: str, storage: str, pins: Option<rgraphd.reside
     needs { std.sys.Fs, std.os.Libc, rgraphd.residency.C } fails { Refused } {
     let name = cache_name(id, pins)?
     if !valid_path(storage) { fail refuse("invalid relative path") }
+    // The lock comes first: only then is the path worth a look.
+    if pins is .Some(p) { return Visit { id: name, path: storage.clone(), pass: st.residency.pinned(p, id, .Some(storage.clone()))? } }
     let base = if st.root.ends_with("/") { st.root.clone() } else { "${st.root}/" }
-    if pins is .Some(p) {
-        // The lock comes first: only then is the path worth a look.
-        let pass = st.residency.pinned(p, id, .Some(storage.clone()))?
-        errdefer st.residency.leave(move pass)
-        let path = "$base$storage"
-        if (std.sys.Fs.resolve(path) catch { _ => "" }) != path { fail Refused { why: "a link leads to the repository", status: .Conflict } }
-        return Visit { id: name, path: path, pass: move pass }
-    }
     let path = std.sys.Fs.resolve("$base$storage") catch { _ => fail refuse("no such repository") }
     if !path.starts_with(base) || path.len() == base.len() { fail refuse("repository outside root") }
     // A link may lead to a repository that has a lock, or from the place of one to another.
@@ -100,8 +94,8 @@ pub fn Store.enter(st: Store, id: str, storage: str, pins: Option<rgraphd.reside
     let asked = movable(storage)
     let found = movable(real)
     if asked is .Some(a) && found is .Some(f) && a != f { fail refuse("a link leads to another repository") }
-    let pass = st.residency.unpinned(if found is .Some(_) { found } else { asked }, real, borrows(path))?
-    Visit { id: name, path: path, pass: move pass }
+    let pass = st.residency.unpinned(if found is .Some(_) { found } else { asked }, real)?
+    Visit { id: name, path: real, pass: move pass }
 }
 
 /// The same for a request that only stores something about a repository.
@@ -117,23 +111,17 @@ pub fn Store.leave(st: Store, move v: Visit) needs { std.sys.Fs } {
     st.residency.leave(move pass)
 }
 
-/// Whether a repository may use the objects of others.
-priv fn borrows(path: str) -> bool needs { std.sys.Fs } {
-    let r = try std.sys.Fs.lstat("$path/objects/info/alternates")
-    match r {
-        .Ok(_) => true,
-        .Err(e) => !(e.kind is .NotFound | .NotDir),
+/// Opens the repository of a visit. All of `git` runs in `Within` the directory that the visit holds.
+pub fn open(v: Visit) -> Repo needs { std.sys.Fs, std.os.Libc, rgraphd.residency.C } fails { Refused } {
+    if v.path == ".git" || v.path.ends_with("/.git") { fail refuse("expected bare repository") }
+    let .Some(dir) = v.pass.dir() else { fail refuse("no repository") }
+    provide { rgraphd.residency.Within(dir) } {
+        let repo = git.open_bare(rgraphd.residency.INSIDE) catch { _ => fail refuse("expected bare repository") }
+        if repo.common_dir != repo.git_dir { fail refuse("expected bare repository") }
+        let format = repo.object_format() catch { _ => fail refuse("unreadable repository configuration") }
+        let objects = git.object.Store.open(repo) catch { _ => fail refuse("unreadable object store") }
+        Repo { id: v.id.clone(), dir: dir, repo: repo, format: format, objects: objects }
     }
-}
-
-pub fn open(v: Visit) -> Repo needs { std.sys.Fs } fails { Refused } {
-    let path = v.path.clone()
-    if path.ends_with("/.git") { fail refuse("expected bare repository") }
-    let repo = git.open_bare(path) catch { _ => fail refuse("expected bare repository") }
-    if repo.common_dir != repo.git_dir { fail refuse("expected bare repository") }
-    let format = repo.object_format() catch { _ => fail refuse("unreadable repository configuration") }
-    let objects = git.object.Store.open(repo) catch { _ => fail refuse("unreadable object store") }
-    Repo { id: v.id.clone(), repo: repo, format: format, objects: objects }
 }
 
 /// The id that `hex` stands for, in the repository's own format.
@@ -145,19 +133,23 @@ priv fn Repo.oid(r: Repo, hex: str) -> git.Oid fails { Refused } {
 }
 
 /// The tree of a commit.
-priv fn Repo.tree(mut r: Repo, commit: git.Oid) -> git.Oid needs { std.sys.Fs } fails { Refused } {
-    let c = r.objects.read_commit(commit) catch { _ => fail refuse("no such commit") }
-    c.tree
+priv fn Repo.tree(mut r: Repo, commit: git.Oid) -> git.Oid needs { std.sys.Fs, std.os.Libc, rgraphd.residency.C } fails { Refused } {
+    provide { rgraphd.residency.Within(r.dir) } {
+        let c = r.objects.read_commit(commit) catch { _ => fail refuse("no such commit") }
+        c.tree
+    }
 }
 
 /// A file's content in a tree, if it is there and a file.
-priv fn Repo.blob(mut r: Repo, tree: git.Oid, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Refused } {
-    let e = r.objects.read_tree_path(tree, path) catch {
-        git.Error.PathNotFound => return .None,
-        _ => fail refuse("unreadable tree"),
+priv fn Repo.blob(mut r: Repo, tree: git.Oid, path: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.os.Libc, rgraphd.residency.C } fails { Refused } {
+    provide { rgraphd.residency.Within(r.dir) } {
+        let e = r.objects.read_tree_path(tree, path) catch {
+            git.Error.PathNotFound => return .None,
+            _ => fail refuse("unreadable tree"),
+        }
+        if !e.is_file() { return .None }
+        .Some(r.objects.read_blob(e.oid) catch { _ => fail refuse("unreadable file content") })
     }
-    if !e.is_file() { return .None }
-    .Some(r.objects.read_blob(e.oid) catch { _ => fail refuse("unreadable file content") })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -166,7 +158,7 @@ priv fn Repo.blob(mut r: Repo, tree: git.Oid, path: str) -> Option<Vec<u8>> need
 
 /// The graph of a commit, from the cache or built now.
 priv fn Store.graph(st: Store, mut r: Repo, commit: git.Oid) -> Held
-    needs { std.sys.Fs, std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem } fails { Refused } {
+    needs { std.sys.Fs, std.tasks.Tasks, std.os.Libc, rgraphd.residency.C, rgraphd.ts.C, rgraphd.ts.Mem } fails { Refused } {
     let tree = r.tree(commit)?
     let path = "${st.disk.with { mut d => d.root.clone() }}/${r.id}/${commit.to_hex()}.csr"
     let turn = std.hash.wyhash(std.bytes.of_str(r.id), 0) % TURNS
@@ -175,7 +167,7 @@ priv fn Store.graph(st: Store, mut r: Repo, commit: git.Oid) -> Held
 }
 
 priv fn Store.graph_now(st: Store, mut r: Repo, commit: git.Oid, tree: git.Oid, path: str) -> Held
-    needs { std.sys.Fs, std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem } fails { Refused } {
+    needs { std.sys.Fs, std.tasks.Tasks, std.os.Libc, rgraphd.residency.C, rgraphd.ts.C, rgraphd.ts.Mem } fails { Refused } {
     if st.read(path, r.id) is .Some(h) { return move h }
     let done = st.builds.with_permit(1) { try st.build(mut r, commit, tree, path) }
     rgraphd.ts.Mem.trim()
@@ -211,8 +203,8 @@ struct Part { of: Vec<u32>, facts: Vec<rgraphd.facts.Facts>, records: std.bytes.
 
 /// Builds and stores a graph, and pins its file.
 priv fn Store.build(st: Store, mut r: Repo, commit: git.Oid, tree: git.Oid, path: str) -> u64
-    needs { std.sys.Fs, std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem } fails { Refused } {
-    let (entries, ids) = rgraphd.index.list_code(mut r.objects, tree) catch { _ => fail refuse("unreadable tree") }
+    needs { std.sys.Fs, std.tasks.Tasks, std.os.Libc, rgraphd.residency.C, rgraphd.ts.C, rgraphd.ts.Mem } fails { Refused } {
+    let (entries, ids) = provide { rgraphd.residency.Within(r.dir) } { rgraphd.index.list_code(mut r.objects, tree) catch { _ => fail refuse("unreadable tree") } }
     // Identical files share one entry in `keys`.
     let keys: Vec<(git.Oid, u8)> = []
     let first: Vec<u32> = []
@@ -246,7 +238,9 @@ priv fn Store.build(st: Store, mut r: Repo, commit: git.Oid, tree: git.Oid, path
     }
     if todo.len() > 0 {
         let next = std.sync.Atomic.new(0u64)
-        let parts = std.tasks.run_workers(std.num.min(st.workers, todo.len())) { _w => read_files(r.repo, ids, keys, first, todo, next) }
+        let parts = provide { rgraphd.residency.Within(r.dir) } {
+            std.tasks.run_workers(std.num.min(st.workers, todo.len())) { _w => read_files(r.repo, ids, keys, first, todo, next) }
+        }
         let records = std.bytes.Bytes.new()
         for p in move parts {
             if p.unreadable { fail refuse("unreadable file content") }
@@ -379,7 +373,7 @@ pub struct Hunk { pub start_line: u32, pub end_line: u32 }
 /// For each range of lines the symbols it touches, and a hash of their code and of its own lines,
 /// as a JSON array. The hash stays the same as long as none of that changes, whatever moves.
 pub fn hunk_symbols(mut r: Repo, commit: str, path: str, hunks: [Hunk]) -> std.bytes.Bytes
-    needs { std.sys.Fs, rgraphd.ts.C, rgraphd.ts.Mem } fails { Refused } {
+    needs { std.sys.Fs, std.os.Libc, rgraphd.residency.C, rgraphd.ts.C, rgraphd.ts.Mem } fails { Refused } {
     if !valid_path(path) { fail refuse("invalid relative path") }
     let lang = rgraphd.grammar.lang_of(path)
     if lang == 0 { fail refuse("unsupported source file") }
@@ -497,7 +491,7 @@ priv fn is_empty_tree(o: git.Oid) -> bool { o == git.Oid.hash_object(o.format(),
 /// imports from what changed, at most `depth` steps. Gives the fields of the answer, without braces,
 /// and at most `limit` entries of each list.
 pub fn impact(st: Store, mut r: Repo, base: str, head: str, paths: [str], depth: u32, limit: u64) -> std.bytes.Bytes
-    needs { std.sys.Fs, std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem } fails { Refused } {
+    needs { std.sys.Fs, std.tasks.Tasks, std.os.Libc, rgraphd.residency.C, rgraphd.ts.C, rgraphd.ts.Mem } fails { Refused } {
     let head_id = r.oid(head)?
     let base_id = r.oid(base)?
     let head_tree = r.tree(head_id)?
@@ -571,7 +565,7 @@ priv fn nearest(m: Map<str, u32>) -> Vec<str> {
 
 priv fn compare(
     mut w: rgraphd.parse.Walker, mut r: Repo, base: Option<git.Oid>, head: git.Oid, paths: [str], mut found: Found, mut gone: Vec<Gone>, mut differ: Vec<(str, Set<str>, bool)>,
-) needs { std.sys.Fs, rgraphd.ts.C, rgraphd.ts.Mem } fails { Refused } {
+) needs { std.sys.Fs, std.os.Libc, rgraphd.residency.C, rgraphd.ts.C, rgraphd.ts.Mem } fails { Refused } {
     for path in paths {
         let before: Option<Vec<u8>> = if base is .Some(t) { r.blob(t, path)? } else { .None }
         let after = r.blob(head, path)?
@@ -674,7 +668,7 @@ priv fn follow(s: rgraphd.snap.Snapshot, from: Vec<u32>, by: Vec<u32>, depth: u3
 }
 
 /// What to run for the affected files: the packages of Rust files, and test files that are in none.
-priv fn targets(mut r: Repo, head: git.Oid, found: Found) -> Vec<str> needs { std.sys.Fs } fails { Refused } {
+priv fn targets(mut r: Repo, head: git.Oid, found: Found) -> Vec<str> needs { std.sys.Fs, std.os.Libc, rgraphd.residency.C } fails { Refused } {
     let known: Map<str, Option<str>> = Map.new()
     let all: Set<str> = Set.new()
     for (path, _steps) in found.files.entries() {
@@ -692,7 +686,7 @@ priv fn targets(mut r: Repo, head: git.Oid, found: Found) -> Vec<str> needs { st
 
 /// The package of the nearest `Cargo.toml` above a file that names one. `known` has the answer for
 /// each manifest that was looked for.
-priv fn package_of(mut r: Repo, head: git.Oid, path: str, mut known: Map<str, Option<str>>) -> Option<str> needs { std.sys.Fs } fails { Refused } {
+priv fn package_of(mut r: Repo, head: git.Oid, path: str, mut known: Map<str, Option<str>>) -> Option<str> needs { std.sys.Fs, std.os.Libc, rgraphd.residency.C } fails { Refused } {
     let asked: Vec<str> = []
     let found: Option<str> = .None
     let end = path.len()
@@ -726,7 +720,7 @@ priv fn short(s: str) -> str { if s.len() <= MOST_BYTES { s.clone() } else { s[0
 
 /// Fields of the answer about a commit's graph.
 pub fn index(st: Store, mut r: Repo, commit: str) -> str
-    needs { std.sys.Fs, std.tasks.Tasks, rgraphd.ts.C, rgraphd.ts.Mem } fails { Refused } {
+    needs { std.sys.Fs, std.tasks.Tasks, std.os.Libc, rgraphd.residency.C, rgraphd.ts.C, rgraphd.ts.Mem } fails { Refused } {
     let h = st.graph(mut r, r.oid(commit)?)?
     let out = "\"nodes\":${h.s.nodes()},\"edges\":${h.s.edges()},\"files_indexed\":${h.s.files()}"
     let_go(st, move h)

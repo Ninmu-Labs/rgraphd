@@ -51,8 +51,8 @@ pub fn Disk.new(root: str, limit: u64) -> Disk {
     Disk { root: root.clone(), limit: limit, used: 0, next: 0, files: Map.new(), readers: Map.new(), ghosts: Map.new() }
 }
 
-/// Takes stock of what an earlier run left in `root`. Files of another `version` are deleted, as
-/// are those that a crash left half written.
+/// Takes stock of what an earlier run left in `root`. Files of another `version` are deleted, except for the
+/// uploads of repositories that requests name, as are those that a crash left half written.
 pub fn open(root: str, limit: u64, version: str) -> Disk needs { std.sys.Fs } fails { std.sys.IoError } {
     let d = Disk.new(root, limit)
     let stamp = "$root/.extractor-version"
@@ -73,6 +73,8 @@ pub fn open(root: str, limit: u64, version: str) -> Disk needs { std.sys.Fs } fa
             match kind_of(e.name) {
                 ".csr.tmp" | ".scip.tmp" => std.sys.Fs.remove(path)?,
                 ".csr" if old => std.sys.Fs.remove(path)?,
+                // Older versions let requests choose names with `p_`, so these may be anybody's.
+                ".scip" if old && r.name.starts_with("p_") => std.sys.Fs.remove(path)?,
                 ".csr" | ".scip" => found.push((st.modified.ns, path, st.len)),
                 _ => {
                     if old && (e.name == "store.redb" || e.name == "facts.log") {

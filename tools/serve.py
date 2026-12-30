@@ -841,6 +841,7 @@ def pinned():
             "another version": good.replace('"v":1', '"v":2'), "a longer epoch": good.replace(":1,\"state", ":01,\"state"), "epoch 0": good.replace(":1,\"state", ":0,\"state"), "nothing in it": "", "no text": b"\xff" * 50,
             "an unknown field": good[:-1] + ',"x":1}', "too much of it": good + " " * 9000, "another repository": good.replace(f'"repository_id":"{id}"', f'"repository_id":"{uuid.uuid4()}"'),
             "another place": d.marker(id, path="ab/other.git"), "an escaped place": d.marker(id, path="a\\/b"),
+            **{f"{c!r} {where} the epoch": good.replace(":1,\"state", f"{number}\"state") for c in "é€😀" for where, number in [("before", c + "1,"), ("after", ":1" + c), ("around", c + "1" + c), ("instead of", c)]},
         }.items():
             broken(f"a marker with {name}", [409], lambda: d.put(own + "/generation", text), lambda: d.mark(id))
         for p, mode, wants in [(own, 0o700, [503]), (own + "/pin.lock", 0o600, [503]), (own + "/generation", 0o600, [409])]:
@@ -853,14 +854,15 @@ def pinned():
             broken(f"a second name for the {p}", [409, 503], lambda: os.link(f"{own}/{p}", f"{own}/more"), lambda: os.remove(f"{own}/more"))
             broken(f"a pipe for the {p}", [409, 503], lambda: (away(f"{own}/{p}"), os.mkfifo(f"{own}/{p}", 0o600)), lambda: back(f"{own}/{p}"))
         shard = os.path.dirname(here)
-        for name, p in [("repository", here), ("directory above it", shard), ("object directory", here + "/objects")]:
+        os.makedirs(here + "/objects/info", exist_ok=True)
+        for name, p in [("repository", here), ("directory above it", shard), *inner(here)]:
             broken(f"a link for the {name}", [409], lambda: (away(p), os.symlink(p + ".away", p)), lambda: back(p))
         broken("no repository", [409], lambda: away(here), lambda: back(here))
-        os.makedirs(here + "/objects/info", exist_ok=True)
         alternates = here + "/objects/info/alternates"
         broken("alternates", [409], lambda: write(d.dir, {"repos/" + d.path(id) + "/objects/info/alternates": f.repos + "/fixture.git/objects\n"}), lambda: os.remove(alternates))
         broken("empty alternates", [409], lambda: open(alternates, "w").close(), lambda: os.remove(alternates))
         broken("a link for the alternates", [409], lambda: os.symlink("/nowhere", alternates), lambda: os.remove(alternates))
+        broken("alternates over HTTP", [409], lambda: write(here, {"objects/info/http-alternates": "http://localhost/x\n"}), lambda: os.remove(here + "/objects/info/http-alternates"))
         broken("a link of the name of another repository", [409], lambda: os.symlink(here, d.repos + "/alias.git"), lambda: os.remove(d.repos + "/alias.git"), {**q, "storage_path": "alias.git"})
         os.symlink(d.dir, f.dir + "/link")
         for p in ("../x", "/etc", "", "a//b"):
@@ -896,11 +898,37 @@ def pinned():
     r = s.post("/v1/index-ref", {**q, **d.pins(s, 2)})
     check("but uses its cache", r[0] == 200 and os.stat(graph).st_mtime_ns == was, r)
     s.stop()
+
+    # Before there were pins, any request could name a directory `p_…` and put an upload there.
+    new = open(s.cache + "/.extractor-version").read()
+    check("the version says that names with p_ are taken", new.endswith("-r2"), new)
+    mine = f"{cached(2)}/{f.head}.scip"
+    for version, left in [(new, True), (new[:-3], False)]:
+        write(s.cache, {".extractor-version": version, mine: "planted", f"p_x/{f.head}.scip": "planted", f"px/{f.head}.scip": "upload", f"fixture/{f.head}.scip": "upload"})
+        s = Server(f.dir, d.repos)
+        s.stop()
+        there = [os.path.exists(f"{s.cache}/{x}") for x in (mine, f"p_x/{f.head}.scip", f"px/{f.head}.scip", f"fixture/{f.head}.scip")]
+        check(f"uploads of pinned generations after {'a restart stay' if left else 'an upgrade go, others stay'}", there == [left, left, True, True], (there, os.listdir(s.cache)))
+        check("and the version is written", open(s.cache + "/.extractor-version").read() == new)
+    write(s.cache, {f"{cached(1)}/{f.head}.scip": "x"})
     s = Server(f.dir, d.repos, "--max-disk-cache-mb", "1")
     big = {**requests(d, id, f.base, f.base, **d.pins(s, 2))["/v1/ingest-scip"], "scip_base64": base64.b64encode(b"\x22\xfc\xff\x3f" + bytes(1048572)).decode()}
     r = s.post("/v1/ingest-scip", big)
     check("the cache's budget counts directories of generations too", r[0] == 200 and not os.path.exists(f"{s.cache}/{cached(1)}") and not os.path.exists(graph), (r, os.listdir(s.cache)))
     s.stop()
+
+
+def inner(repo):
+    """What a repository's objects are read from: a directory of loose ones, and a pack."""
+    if not [x for x in os.listdir(repo + "/objects/pack") if x.endswith(".pack")]:
+        git(repo, "repack", "-dq")
+        blob = sp.run(["git", "-C", repo, "hash-object", "-w", "--stdin"], input="loose", text=True, check=True, capture_output=True).stdout
+        assert os.path.exists(f"{repo}/objects/{blob[:2]}")
+    objects = repo + "/objects"
+    loose = next(x for x in sorted(os.listdir(objects)) if len(x) == 2)
+    pack = next(x for x in os.listdir(objects + "/pack") if x.endswith(".pack"))
+    return [("object directory", objects), ("directory of packs", objects + "/pack"), ("directory with facts about objects", objects + "/info"),
+            ("directory of loose objects", f"{objects}/{loose}"), ("pack", f"{objects}/pack/{pack}")]
 
 
 def unpinned():
@@ -925,6 +953,44 @@ def unpinned():
             r = s.post("/v1/index-ref", q)
             check(f"{name}: not when it is elsewhere", r[0] == 409, r)
             d.mark(known)
+        # Reading another repository's objects would need its lock.
+        native = f"{d.repos}/{d.path(known)}"
+        for name, borrower, id in [("a repository of its own", "borrower.git", "borrower"), ("one that Kizuna moves", d.path(new), new)]:
+            repo = f"{d.repos}/{borrower}"
+            if not os.path.exists(repo):
+                git(TOP, "init", "-q", "--bare", repo)
+            write(repo, {"objects/info/alternates": native + "/objects\n"})
+            check(f"{name} with alternates: Git itself reads it", git(repo, "cat-file", "-t", f.head) == "commit")
+            for path, q in requests(d, id, f.head, f.base, storage_path=borrower).items():
+                if path != "/v1/ingest-scip":
+                    r = s.post(path, q)
+                    check(f"{name} with alternates: {path}: 409", r[0] == 409 and d.lock(known), r)
+            d.nonce()
+            held = d.lock(known)
+            r = s.post("/v1/index-ref", commit(f.head, id, borrower))
+            check(f"{name} with alternates: also while Kizuna moves the other one", r[0] == 409, r)
+            held.close()
+            os.rename(repo + "/objects/info/alternates", repo + "/objects/info/http-alternates")
+            r = s.post("/v1/index-ref", commit(f.head, id, borrower))
+            check(f"{name} with alternates over HTTP: 409", r[0] == 409, r)
+            os.remove(repo + "/objects/info/http-alternates")
+        check("without alternates it is read", s.post("/v1/index-ref", commit(f.head, new, d.path(new)))[0] == 200)
+        r = capabilities(s)
+        check("and refused ones are no obstacle to a proof", r[0] == 200 and r[1]["probe"]["result"] == "held", r)
+        until(lambda: d.lock(".probe"))
+
+        for name, place in [("with a lock", d.path(known)), ("without one", d.path(new)), ("that Kizuna doesn't move", "plain.git")]:
+            repo = f"{d.repos}/{place}"
+            os.makedirs(repo + "/objects/info", exist_ok=True)
+            for what, p in inner(repo):
+                os.rename(p, p + ".away")
+                os.symlink(p + ".away", p)
+                r = s.post("/v1/index-ref", commit(f.head, "links", place))
+                os.remove(p)
+                os.rename(p + ".away", p)
+                check(f"a repository {name}, a link for the {what}: 409", r[0] == 409, r)
+            check(f"a repository {name}: read", s.post("/v1/index-ref", commit(f.head, "links", place))[0] == 200)
+
         os.chmod(d.marks, 0o755)
         check("nor when nobody can tell", s.post("/v1/index-ref", commit(f.head, known, d.path(known)))[0] == 503 and s.post("/v1/index-ref", commit(f.head, "p", "plain.git"))[0] == 200)
         os.chmod(d.marks, 0o700)
@@ -959,6 +1025,17 @@ def unpinned():
         check("a repository that Kizuna doesn't move is no obstacle", running and r[0] == 200 and r[1]["probe"]["result"] == "held", (running, r))
         check("and is read", status(everything(c)) == 200)
         until(lambda: d.lock(".probe"))
+        # Under another name than `repos`, Kizuna's locks are about other files.
+        shutil.copytree(d.repos, d.dir + "/copy", symlinks=True)
+        o = Server(f.dir, d.dir + "/copy", cache=f.dir + "/other")
+        d.nonce()
+        r = capabilities(o)
+        check("no proof about a directory that isn't called repos", r[0] == 503 and d.lock(".probe"), r)
+        r = o.post("/v1/index-ref", commit(f.head, known, d.path(known)))
+        check("nor is a repository in it read that has a lock", r[0] == 503, r)
+        r = o.post("/v1/index-ref", {**commit(f.head, known, d.path(known)), "root_id": d.root, "instance": str(uuid.uuid4()), "residency_epoch": 1, "residency_version": 1})
+        check("nor pinned", r[0] in (409, 503), r)
+        o.stop()
         check("failed requests count no longer", s.post("/v1/index-ref", commit("1" * 40, "b", d.path(new)))[0] == 400 and capabilities(s)[0] == 200)
     finally:
         s.stop()
@@ -968,25 +1045,35 @@ def mounts():
     """The same files through another mount: the same device, but not a directory that anybody could move as one."""
     d = Data("mounts")
     f = d.fixture
-    id = d.add()
+    id, loose = d.add(), d.add()
+    os.makedirs(f"{d.repos}/{d.path(id)}/objects/info", exist_ok=True)
+    d.nonce()
     alone = lambda what: ["unshare", "-rm", "sh", "-c", what + ' && exec "$@"', "sh"]
     try:
         sp.run([*alone(f"mount --bind {d.repos} {d.repos}"), "true"], check=True, capture_output=True)
     except (OSError, sp.CalledProcessError):
         print("skip mounts: not allowed on this machine")
         return
-    for name, at, proof, pinned in [("nothing", None, 200, 200), ("the repositories", d.repos, 503, 409), ("the locks", d.marks, 503, 409), ("one repository", f"{d.repos}/{id[:2]}", 200, 409)]:
+    for name, at, proof, pinned in [("nothing", None, 200, 200), ("the repositories", d.repos, 503, 409), ("the locks", d.marks, 503, 409), ("one repository", f"{d.repos}/{id[:2]}", 200, 409),
+                                    ("the probe", d.marks + "/.probe", 503, 409), ("the probe's lock", d.marks + "/.probe/pin.lock", 503, 409), ("the probe's marker", d.marks + "/.probe/generation", 503, 409),
+                                    ("the lock's directory", f"{d.marks}/{id}", 200, 503), ("the lock", f"{d.marks}/{id}/pin.lock", 200, 503), ("the marker", f"{d.marks}/{id}/generation", 200, 409),
+                                    *((f"the {what}", p, 200, 409) for what, p in inner(f"{d.repos}/{d.path(id)}") if "loose" not in what),
+                                    ("loose objects", f"{d.repos}/{d.path(loose)}/objects/{f.head[:2]}", 200, 400)]:
+        id = loose if name == "loose objects" else id
         s = Server(f.dir, d.repos, under=alone(f"mount --bind {at} {at}" if at else "true"))
         try:
             pins = d.pins(s) if proof == 200 else {"root_id": d.root, "instance": str(uuid.uuid4()), "residency_epoch": 1, "residency_version": 1}
-            d.nonce()
+            if proof == 200:
+                d.nonce()
             check(f"mounted apart: {name}: proof {proof}", capabilities(s)[0] == proof)
             r = s.post("/v1/index-ref", {**commit(f.head, id, d.path(id)), **pins})
             # Nobody can learn the instance without a proof.
-            check(f"mounted apart: {name}: pinned", r[0] == pinned, r)
-            if proof != 200:
-                r = s.post("/v1/index-ref", commit(f.head, id, d.path(id)))
-                check(f"mounted apart: {name}: not pinned", r[0] == 503, r)
+            # Files are looked at only when Git opens them.
+            wants = {400 if name == "the pack" else pinned}
+            check(f"mounted apart: {name}: pinned", r[0] in wants, r)
+            r = s.post("/v1/index-ref", commit(f.head, id, d.path(id)))
+            wants = {200} if "probe" in name else {503} if proof != 200 else wants
+            check(f"mounted apart: {name}: not pinned", r[0] in wants, r)
         finally:
             s.stop()
 

@@ -80,11 +80,17 @@ Errors are `{"error": …}`; the server's log says more:
 | 400 | the request is wrong, or asks for something that isn't there |
 | 401 | no token, or the wrong one |
 | 404 | no such endpoint |
-| 409 | the repository isn't in the state that the request needs: ask for the state again |
+| 409 | the repository isn't in the state that the request needs: ask for the state again. Also for one with links, other mounts or alternates in it |
 | 413 | the body is too long |
 | 503 | not now: `--threads` requests are at work and as many wait, or a repository is being moved |
 
 Requests at work never keep `GET` waiting, as it has threads of its own.
+
+A repository has to have all of its objects itself. With `objects/info/alternates` or `http-alternates` the
+answer is 409, for every repository and also without the locks below: its objects may be in a repository
+that is being moved, and no lock of its own says so. The answer is 409 too when `objects`, or something in it that
+is read, is a link or on another mount; 400 if that only turns up while Git reads. The repository's directory is
+opened once for each request, and everything is read from there, even if its path leads elsewhere meanwhile.
 
 ### Repositories that move
 
@@ -93,7 +99,7 @@ it keeps locks beside them, which `serve-bare` holds while it reads:
 
 ```
 data/                             the same mount for all of this, on a local file system
-  repos/7c/7c9e6679-….git         --repos-root is data/repos
+  repos/7c/7c9e6679-….git         --repos-root is data/repos; the name has to be `repos`
   .repo-residency/                mode 0700, like all directories in it
     7c9e6679-…/pin.lock           locked shared by who reads, exclusively by Kizuna
     7c9e6679-…/generation         where the repository is, its epoch, and whether it is `hot`
@@ -107,17 +113,22 @@ that needs a lock gets a 503. Mounting it read-only is fine.
 A `POST` may name the generation that it is about with all four of `root_id`, `instance`, `residency_epoch` and
 `residency_version` (1); some of them, or a null, is a 400. `repo_id` then is the repository's UUID.
 The answer is 409 if the repository isn't `hot`, has another epoch, isn't at `storage_path`, is reached
-through a link or borrows objects from another one, or if the server was started again since `instance` was learned.
+through a link or on another mount, or if the server was started again since `instance` was learned.
 It is 503 while Kizuna has the lock. The lock is held until the answer is ready, also when the client
 has left. Each generation has its own directory in the cache; its name starts with `p_`, which a `repo_id` can't.
 
-Without these fields, a request for `xx/UUID.git` takes the lock too, if there is one.
+Without these fields, a request for `xx/UUID.git` takes the lock too, if there is one. A lock counts only if
+`pin.lock` still is the name of the locked file afterwards, and it is on the mount of the repositories, like
+everything else in `.repo-residency`; otherwise the answer is 503.
+
+The first start of this version deletes the uploads in cache directories with `p_` in front, since
+requests could choose such names before.
 
 `GET /v1/capabilities` proves that both sides see the same locks. While Kizuna holds the probe's lock,
 `probe` is `{"result":"busy"}`. Otherwise it is `{"result":"held","nonce":…}` with the nonce from the probe's
 `generation`, and the server holds that lock for 5 seconds. It is 503 while the last one is still held, while some
-request reads a repository without a lock that Kizuna could move or whose objects are in part another
-one's, and always without `--token-file`.
+request reads a repository without a lock that Kizuna could move, when `--repos-root` has another name than `repos`,
+and always without `--token-file`.
 
 On two of the private repositories below, a first `index-ref` takes 1.9 s and 2.0 s (Rust version:
 4.8 s and 5.6 s), and memory peaks at 79 MB and 134 MB (97 MB and 241 MB). Medians of three runs.
@@ -294,5 +305,5 @@ the same questions and reports any field that only the Rust version's answers ha
 | `src/files` | reading files without hanging on them |
 | `src/daemon`, `client`, `mcp`, `main` | the service and the command line |
 | `src/serve`, `http`, `bare`, `disk`, `scip`, `residency` | the HTTP server: connections, requests, answers, its files, uploads, locks |
-| `c/` | memory loads for `src/ts`, two Linux calls for `src/residency`, and tree-sitter's build |
+| `c/` | memory loads for `src/ts`, a few system calls for `src/residency`, and tree-sitter's build |
 | `vendor-blood/` | the Blood grammar |

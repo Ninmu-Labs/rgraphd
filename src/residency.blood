@@ -12,11 +12,16 @@ namespace rgraphd.residency
 pub shareable extern service C {
     fn is_local_fs(fd: i32) -> i32 fails { std.os.Errno } = "rg_is_local_fs"
     fn mount_id(fd: i32, @ptr mut out: [u64]) -> i32 fails { std.os.Errno } = "rg_mount_id"
+    fn open_beneath(dir: i32, path: [u8], flags: i32, cross: i32) -> i32 fails { std.os.Errno } = "rg_open_beneath"
+    fn is_entry(dir: i32, name: [u8], fd: i32) -> i32 fails { std.os.Errno } = "rg_is_entry"
 }
 
 /// How long a probe's lock is held. Kizuna gives up on it after six seconds.
 priv const LEASE_NS: u64 = 5000000000
 priv const MOST_MARKER: u64 = 8192
+/// Kizuna's names beside each other in its data directory.
+priv const REPOS: str = "repos"
+priv const MARKS: str = ".repo-residency"
 /// `S_IFDIR` and `S_IFREG`.
 priv const DIRECTORY: u16 = 0x4000
 priv const REGULAR: u16 = 0x8000
@@ -57,9 +62,9 @@ priv fn invalid(why: str) -> rgraphd.bare.Refused { rgraphd.bare.Refused { why: 
 // Files
 // ---------------------------------------------------------------------------------------------
 
-/// Opens one name, never through a link, and without hanging on a pipe.
-priv fn open_at(dir: std.os.Fd, name: str, flags: i32) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
-    std.os.openat(dir, name, std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow() | flags, 0)?
+/// Opens a path in `dir` to read it, without ever leaving `dir`, following a link or entering another mount.
+priv fn open_beneath(dir: std.os.Fd, path: str, flags: i32) -> std.os.Fd needs { C } fails { std.os.Errno } {
+    std.os.from_raw(C.open_beneath(dir.borrow().raw_fd(), std.bytes.of_str(path), flags, 0)?)
 }
 
 /// Whether an open file is ours alone. It asks the descriptor, as the name may lead elsewhere by now.
@@ -70,76 +75,112 @@ priv fn is_own(fd: std.os.Fd, kind: u16, mode: u16) -> bool needs { std.os.Libc 
     m & 0xF000 == kind && m & 0xFFF == mode && std.sys.stat_uid(st) == user && (kind == DIRECTORY || std.sys.stat_nlink(st) == 1)
 }
 
+/// Whether `name` in `dir` still is the file that is open as `fd`, rather than one that took its place.
+priv fn is_entry(dir: std.os.Fd, name: str, fd: std.os.Fd) -> bool needs { C } {
+    (C.is_entry(dir.borrow().raw_fd(), std.bytes.of_str(name), fd.borrow().raw_fd()) catch { _ => 0 }) == 1
+}
+
+/// The device and the mount, as a bind mount has the device of what it shows.
+priv fn mount(fd: std.os.BorrowedFd) -> (u64, u64) needs { std.os.Libc, C } fails { std.os.Errno } {
+    let id: [u64; 1] = [0]
+    let _ = C.mount_id(fd.raw_fd(), mut id)?
+    (std.sys.stat_dev(fd.fstat()?), id[0])
+}
+
+/// The same where nothing depends on locks: a system that doesn't number its mounts is good enough there.
+priv fn place(fd: std.os.BorrowedFd) -> (u64, u64) needs { std.os.Libc, C } fails { rgraphd.bare.Refused } {
+    try { mount(fd)? } catch {
+        std.os.Errno { code } if code == std.os.ENOTSUP => try { (std.sys.stat_dev(fd.fstat()?), 0) } catch { std.os.Errno { code } => fail unavailable("cannot tell the device: error $code") },
+        std.os.Errno { code } => fail unavailable("cannot tell the mount: error $code"),
+    }
+}
+
+priv fn is_local(fd: std.os.Fd) -> bool needs { C } { (C.is_local_fs(fd.borrow().raw_fd()) catch { _ => 0 }) == 1 }
+
+/// The data directory and the repositories' directory in it, open, and where they are. Everything that a request
+/// reads or locks is opened from these two.
+priv linear struct Roots { priv parent: std.os.Fd, priv repos: std.os.Fd, priv at: (u64, u64) }
+
+priv fn Roots.close(move a: Roots) needs { std.sys.Fs } {
+    let Roots { parent, repos, .. } = move a
+    std.sys.Fs.close_quiet(move repos)
+    std.sys.Fs.close_quiet(move parent)
+}
+
+priv fn Residency.roots(r: Residency) -> Roots needs { std.sys.Fs, std.os.Libc, C } fails { rgraphd.bare.Refused } {
+    let top = std.os.open("/", std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_directory(), 0) catch { std.os.Errno { code } => fail unavailable("cannot open /: error $code") }
+    defer std.sys.Fs.close_quiet(move top)
+    // Mounts may only be on the way to these two.
+    let path = if r.parent == "/" { "." } else { r.parent[1..r.parent.len()].clone() }
+    let parent = crossing(top, path) catch { std.os.Errno { code } => fail unavailable("cannot open the data directory: error $code") }
+    errdefer std.sys.Fs.close_quiet(move parent)
+    let repos = crossing(parent, if r.name.is_empty() { "." } else { r.name.clone() }) catch { std.os.Errno { code } => fail unavailable("cannot open the repositories: error $code") }
+    errdefer std.sys.Fs.close_quiet(move repos)
+    let at = place(repos.borrow())?
+    Roots { parent: move parent, repos: move repos, at: at }
+}
+
+priv fn crossing(dir: std.os.Fd, path: str) -> std.os.Fd needs { C } fails { std.os.Errno } {
+    std.os.from_raw(C.open_beneath(dir.borrow().raw_fd(), std.bytes.of_str(path), std.os.o_directory(), 1)?)
+}
+
+/// Opens `.repo-residency`; `.None` without one. It has to be where Kizuna looks for it, and on the same mount as the
+/// repositories: locks of another copy of the files would say nothing about these.
+priv fn Residency.marks(r: Residency, a: Roots) -> Option<std.os.Fd> needs { std.sys.Fs, std.os.Libc, C } fails { rgraphd.bare.Refused } {
+    let .Some(marks) = a.own_directory(a.parent, MARKS)? else { return .None }
+    errdefer std.sys.Fs.close_quiet(move marks)
+    if r.name != REPOS { fail unavailable("the repositories beside .repo-residency have to be in a directory called repos") }
+    let same = (try { mount(a.parent.borrow())? == a.at && mount(a.repos.borrow())? == a.at } catch { std.os.Errno { code } => fail unavailable("cannot tell the mount: error $code") })
+    if !same { fail unavailable("the repositories and .repo-residency are on different mounts") }
+    if !is_local(a.repos) || !is_local(marks) { fail unavailable("the file system isn't known to lock locally") }
+    .Some(move marks)
+}
+
 /// Opens a directory that only we may use; `.None` when there is none.
-priv fn own_directory(dir: std.os.Fd, name: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.os.Libc } fails { rgraphd.bare.Refused } {
-    let fd = open_at(dir, name, std.os.o_directory()) catch {
+priv fn Roots.own_directory(a: Roots, dir: std.os.Fd, name: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.os.Libc, C } fails { rgraphd.bare.Refused } {
+    let fd = open_beneath(dir, name, std.os.o_directory()) catch {
         std.os.Errno { code } if code == std.os.ENOENT => return .None,
         std.os.Errno { code } => fail unavailable("cannot open $name: error $code"),
     }
-    if is_own(fd, DIRECTORY, OWN_DIRECTORY) { return .Some(move fd) }
-    std.sys.Fs.close_quiet(move fd)
-    fail unavailable("$name isn't a private directory")
+    errdefer std.sys.Fs.close_quiet(move fd)
+    if place(fd.borrow())? != a.at { fail unavailable("$name is on another mount than the repositories") }
+    if !is_own(fd, DIRECTORY, OWN_DIRECTORY) { fail unavailable("$name isn't a private directory") }
+    .Some(move fd)
 }
 
-/// Takes the lock in a directory of `.repo-residency`; `.None` while Kizuna has it.
-priv fn take(dir: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Fs, std.os.Libc } fails { rgraphd.bare.Refused } {
-    let fd = open_at(dir, "pin.lock", 0) catch { std.os.Errno { code } => fail unavailable("cannot open the lock: error $code") }
+/// Takes the lock in `dir`, which is `name` in `marks`; `.None` while Kizuna has it.
+priv fn Roots.take(a: Roots, marks: std.os.Fd, name: str, dir: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Fs, std.os.Libc, C } fails { rgraphd.bare.Refused } {
+    let fd = open_beneath(dir, "pin.lock", 0) catch { std.os.Errno { code } => fail unavailable("cannot open the lock: error $code") }
+    errdefer std.sys.Fs.close_quiet(move fd)
     let got = try std.sys.Fs.lock(fd, .SharedNonBlocking)
     if got is .Err(e) {
-        std.sys.Fs.close_quiet(move fd)
-        if e.kind is .WouldBlock { return .None }
+        if e.kind is .WouldBlock {
+            std.sys.Fs.close_quiet(move fd)
+            return .None
+        }
         fail unavailable("cannot lock: $e")
     }
-    // Only now: a file that was deleted before it was locked protects nothing.
-    if is_own(fd, REGULAR, OWN_FILE) { return .Some(move fd) }
-    std.sys.Fs.close_quiet(move fd)
-    fail unavailable("the lock isn't a private file")
+    // Only now: a file that was deleted or got another name before it was locked protects nothing, as Kizuna
+    // locks the one that it finds under this name.
+    if place(fd.borrow())? != a.at { fail unavailable("the lock is on another mount than the repositories") }
+    if !is_own(fd, REGULAR, OWN_FILE) { fail unavailable("the lock isn't a private file") }
+    if !is_entry(dir, "pin.lock", fd) || !is_entry(marks, name, dir) || !is_entry(a.parent, MARKS, marks) || !is_entry(a.parent, REPOS, a.repos) {
+        fail unavailable("the lock was replaced")
+    }
+    .Some(move fd)
 }
 
 /// The whole `generation` file of a directory.
-priv fn generation(dir: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Fs, std.os.Libc } fails { rgraphd.bare.Refused } {
-    let fd = open_at(dir, "generation", 0) catch { std.os.Errno { code } => fail conflict("cannot open the marker: error $code") }
+priv fn Roots.generation(a: Roots, dir: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Fs, std.os.Libc, C } fails { rgraphd.bare.Refused } {
+    let fd = open_beneath(dir, "generation", 0) catch { std.os.Errno { code } => fail conflict("cannot open the marker: error $code") }
     defer std.sys.Fs.close_quiet(move fd)
+    if place(fd.borrow())? != a.at { fail conflict("the marker is on another mount than the repositories") }
     if !is_own(fd, REGULAR, OWN_FILE) { fail conflict("the marker isn't a private file") }
     let out = std.bytes.Bytes.new()
     while (std.sys.Fs.read_some(fd, mut out) catch { e => fail conflict("cannot read the marker: $e") }) > 0 {
         if out.len() > MOST_MARKER { fail conflict("the marker is too long") }
     }
     out
-}
-
-/// The device and the mount, as a bind mount has the device of what it shows.
-priv fn mount(fd: std.os.Fd) -> (u64, u64) needs { std.os.Libc, C } fails { std.os.Errno } {
-    let id: [u64; 1] = [0]
-    let _ = C.mount_id(fd.borrow().raw_fd(), mut id)?
-    (std.sys.stat_dev(fd.fstat()?), id[0])
-}
-
-priv fn is_local(fd: std.os.Fd) -> bool needs { C } { (C.is_local_fs(fd.borrow().raw_fd()) catch { _ => 0 }) == 1 }
-
-/// The repositories' directory and `.repo-residency`, open.
-priv linear struct Anchor { priv repos: std.os.Fd, priv marks: std.os.Fd }
-
-priv fn Anchor.close(move a: Anchor) needs { std.sys.Fs } {
-    let Anchor { repos, marks } = move a
-    std.sys.Fs.close_quiet(move repos)
-    std.sys.Fs.close_quiet(move marks)
-}
-
-/// Opens both from the one directory that has them, and makes sure that they are on the same mount: locks
-/// of another copy of the files would say nothing about these. `.None` without a `.repo-residency`.
-priv fn Residency.anchor(r: Residency) -> Option<Anchor> needs { std.sys.Fs, std.os.Libc, C } fails { rgraphd.bare.Refused } {
-    let flags = std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.o_directory()
-    let parent = std.os.open(r.parent, flags, 0) catch { std.os.Errno { code } => fail unavailable("cannot open the data directory: error $code") }
-    defer std.sys.Fs.close_quiet(move parent)
-    let .Some(marks) = own_directory(parent, ".repo-residency")? else { return .None }
-    errdefer std.sys.Fs.close_quiet(move marks)
-    let repos = open_at(parent, r.name, std.os.o_directory()) catch { std.os.Errno { code } => fail unavailable("cannot open the repositories: error $code") }
-    errdefer std.sys.Fs.close_quiet(move repos)
-    let same = (try { mount(repos)? == mount(marks)? } catch { std.os.Errno { code } => fail unavailable("cannot tell the mount: error $code") })
-    if !same { fail unavailable("the repositories and .repo-residency are on different mounts") }
-    if !is_local(repos) || !is_local(marks) { fail unavailable("the file system isn't known to lock locally") }
-    .Some(Anchor { repos: move repos, marks: move marks })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -175,13 +216,24 @@ pub fn marker(b: [u8]) -> Option<Marker> {
     let text = std.bytes.to_str(b) catch { _ => return .None }
     let parts = text.split("\"")
     if parts.len() != 21 { return .None }
-    let number = parts[16].clone()
-    if number.len() < 3 { return .None }
-    let epoch = std.num.parse_u64(number[1..number.len() - 1].clone()) catch { _ => return .None }
+    let .Some(epoch) = epoch_of(std.bytes.of_str(parts[16])) else { return .None }
     let m = Marker { root_id: parts[5].clone(), repository_id: parts[9].clone(), storage_path: parts[13].clone(), epoch: epoch, state: parts[19].clone() }
     let known = m.state == "hot" || m.state == "blocked" || m.state == "cold" || m.state == "purged"
-    if !known || epoch == 0 || epoch > MOST_EPOCH || !is_uuid(m.root_id) || !is_uuid(m.repository_id) || !is_plain(m.storage_path) { return .None }
+    if !known || !is_uuid(m.root_id) || !is_uuid(m.repository_id) || !is_plain(m.storage_path) { return .None }
     if m.text() == text { .Some(m) } else { .None }
+}
+
+/// The number in `:7,`. It works on bytes, as cutting text within a character stops the whole server.
+priv fn epoch_of(b: [u8]) -> Option<u64> {
+    if b.len < 3 || b[0] != ':' || b[1] == '0' || b[b.len - 1] != ',' { return .None }
+    let n: u64 = 0
+    for c in b[1..b.len - 1] {
+        if c < '0' || c > '9' { return .None }
+        let digit = (c - '0').to_u64()
+        if n > (MOST_EPOCH - digit) / 10 { return .None }
+        n = n * 10 + digit
+    }
+    .Some(n)
 }
 
 /// Epochs are signed in Kizuna's database.
@@ -259,11 +311,21 @@ pub fn cache_name(p: Pins, repo: str) -> str {
     "p_${sum[0..32]}"
 }
 
-/// What a request holds for as long as it reads a repository.
-pub linear struct Pass { priv lock: Option<std.os.Fd>, priv raw: bool }
+/// What a request holds for as long as it reads a repository: the lock, if there is one, and the repository's
+/// directory, which stays the one that was checked whatever its path leads to later.
+pub linear struct Pass { priv lock: Option<std.os.Fd>, priv repo: Option<std.os.Fd>, priv raw: bool }
 
+/// The number of the descriptor of the repository's directory, for `Within`: good until `leave` closes it.
+pub fn Pass.dir(p: Pass) -> Option<i32> { if p.repo is .Some(fd) { .Some(fd.borrow().raw_fd()) } else { .None } }
+
+/// Only when nothing reads the repository any more.
 pub fn Residency.leave(r: Residency, move p: Pass) needs { std.sys.Fs } {
-    let Pass { lock, raw } = move p
+    let Pass { lock, repo, raw } = move p
+    // The lock last, as it protects the other one.
+    match move repo {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd),
+        .None => (),
+    }
     match move lock {
         .Some(fd) => std.sys.Fs.close_quiet(move fd),
         .None => (),
@@ -272,7 +334,7 @@ pub fn Residency.leave(r: Residency, move p: Pass) needs { std.sys.Fs } {
 }
 
 /// For a request that reads no repository.
-pub fn free() -> Pass { Pass { lock: .None, raw: false } }
+pub fn free() -> Pass { Pass { lock: .None, repo: .None, raw: false } }
 
 /// Holds the generation that `p` names, or fails. `storage` is where the request says the repository is, if it
 /// reads it.
@@ -281,82 +343,158 @@ pub fn Residency.pinned(r: Residency, p: Pins, repo: str, storage: Option<str>) 
     if storage is .Some(s) && !rgraphd.bare.valid_path(s) { fail invalid("invalid relative path") }
     if p.instance != r.instance { fail conflict("pinned to another run of the server") }
     if p.version != 1 { fail conflict("unknown residency version") }
-    let .Some(a) = r.anchor()? else { fail unavailable("no .repo-residency") }
-    defer Anchor.close(move a)
-    let .Some(dir) = own_directory(a.marks, repo)? else { fail conflict("the repository has no generation") }
+    let a = r.roots()?
+    defer Roots.close(move a)
+    let .Some(marks) = r.marks(a)? else { fail unavailable("no .repo-residency") }
+    defer std.sys.Fs.close_quiet(move marks)
+    let .Some(dir) = a.own_directory(marks, repo)? else { fail conflict("the repository has no generation") }
     defer std.sys.Fs.close_quiet(move dir)
-    let .Some(lock) = take(dir)? else { fail unavailable("the repository is being moved") }
+    let .Some(lock) = a.take(marks, repo, dir)? else { fail unavailable("the repository is being moved") }
     errdefer std.sys.Fs.close_quiet(move lock)
-    let m = hot(dir, repo)?
+    let m = a.hot(dir, repo)?
     if m.root_id != p.root_id || m.epoch != p.epoch { fail conflict("another generation than the request's") }
-    if storage is .Some(s) {
-        if m.storage_path != s { fail conflict("the repository is elsewhere") }
-        check_tree(a.repos, s)?
-    }
-    Pass { lock: .Some(move lock), raw: false }
+    let .Some(s) = storage else { return Pass { lock: .Some(move lock), repo: .None, raw: false } }
+    if m.storage_path != s { fail conflict("the repository is elsewhere") }
+    let tree = a.tree(s, true)?
+    Pass { lock: .Some(move lock), repo: .Some(move tree), raw: false }
 }
 
 /// Holds whatever generation there is of the repository at `path`, relative to the repositories' directory and
-/// without links. `repo` is its id if Kizuna could move it. `borrows` says that it also reads objects
-/// that no lock of its own covers.
-pub fn Residency.unpinned(r: Residency, repo: Option<str>, path: str, borrows: bool) -> Pass needs { std.sys.Fs, std.os.Libc, C } fails { rgraphd.bare.Refused } {
-    if repo is .None && !borrows { return free() }
+/// without links. `repo` is its id if Kizuna could move it.
+pub fn Residency.unpinned(r: Residency, repo: Option<str>, path: str) -> Pass needs { std.sys.Fs, std.os.Libc, C } fails { rgraphd.bare.Refused } {
+    let .Some(id) = repo else {
+        let a = r.roots()?
+        defer Roots.close(move a)
+        let tree = a.tree(path, false)?
+        return Pass { lock: .None, repo: .Some(move tree), raw: false }
+    }
     // Before looking for the lock: Kizuna makes it first and asks for a proof then, so either this finds
     // the lock or the proof finds this.
     let _ = r.raw.fetch_add(1, .SeqCst)
     errdefer { let _ = r.raw.fetch_sub(1, .SeqCst) }
-    let .Some(id) = repo else { return Pass { lock: .None, raw: true } }
-    let .Some(a) = r.anchor()? else { return Pass { lock: .None, raw: true } }
-    defer Anchor.close(move a)
-    let .Some(dir) = own_directory(a.marks, id)? else { return Pass { lock: .None, raw: true } }
-    defer std.sys.Fs.close_quiet(move dir)
-    let .Some(lock) = take(dir)? else { fail unavailable("the repository is being moved") }
+    let a = r.roots()?
+    defer Roots.close(move a)
+    let found = r.found(a, id, path)?
+    let .Some(lock) = move found else {
+        let tree = a.tree(path, false)?
+        return Pass { lock: .None, repo: .Some(move tree), raw: true }
+    }
     errdefer std.sys.Fs.close_quiet(move lock)
-    if hot(dir, id)?.storage_path != path { fail conflict("the repository is elsewhere") }
-    if !borrows { let _ = r.raw.fetch_sub(1, .SeqCst) }
-    Pass { lock: .Some(move lock), raw: borrows }
+    let tree = a.tree(path, false)?
+    let _ = r.raw.fetch_sub(1, .SeqCst)
+    Pass { lock: .Some(move lock), repo: .Some(move tree), raw: false }
+}
+
+/// The lock of the repository at `path`, taken; `.None` if there is none.
+priv fn Residency.found(r: Residency, a: Roots, id: str, path: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.os.Libc, C } fails { rgraphd.bare.Refused } {
+    let .Some(marks) = r.marks(a)? else { return .None }
+    defer std.sys.Fs.close_quiet(move marks)
+    let .Some(dir) = a.own_directory(marks, id)? else { return .None }
+    defer std.sys.Fs.close_quiet(move dir)
+    let .Some(lock) = a.take(marks, id, dir)? else { fail unavailable("the repository is being moved") }
+    errdefer std.sys.Fs.close_quiet(move lock)
+    if a.hot(dir, id)?.storage_path != path { fail conflict("the repository is elsewhere") }
+    .Some(move lock)
 }
 
 /// The marker of a repository that may be read.
-priv fn hot(dir: std.os.Fd, repo: str) -> Marker needs { std.sys.Fs, std.os.Libc } fails { rgraphd.bare.Refused } {
-    let .Some(m) = marker(generation(dir)?) else { fail conflict("the marker isn't one") }
+priv fn Roots.hot(a: Roots, dir: std.os.Fd, repo: str) -> Marker needs { std.sys.Fs, std.os.Libc, C } fails { rgraphd.bare.Refused } {
+    let .Some(m) = marker(a.generation(dir)?) else { fail conflict("the marker isn't one") }
     if m.repository_id != repo { fail conflict("the marker of another repository") }
     if m.state != "hot" { fail conflict("the repository is ${m.state}") }
     m
 }
 
-/// Makes sure that a pinned repository is where its path says, without links or other mounts on the way, and
-/// has all of its objects itself: the lock covers nothing else.
-priv fn check_tree(repos: std.os.Fd, storage: str) needs { std.sys.Fs, std.os.Libc, C } fails { rgraphd.bare.Refused } {
-    let root = mount(repos) catch { std.os.Errno { code } => fail unavailable("cannot tell the mount: error $code") }
-    let names = storage.split("/")
-    names.push("objects")
-    let dir = step(repos, names[0], root)?
-    for i in 1..names.len() {
-        let next = try step(dir, names[i], root)
-        std.sys.Fs.close_quiet(move dir)
-        dir = (move next)?
+/// Opens a repository's directory and makes sure that it is where its path says, without links or other mounts on
+/// the way or in it, and has all of its objects itself: a lock covers nothing else, whether it is the lock of this
+/// repository or of the one that it would borrow from. `Within` checks again whatever is opened later.
+priv fn Roots.tree(a: Roots, storage: str, pinned: bool) -> std.os.Fd needs { std.sys.Fs, std.os.Libc, C } fails { rgraphd.bare.Refused } {
+    let repo = open_beneath(a.repos, storage, std.os.o_directory()) catch { std.os.Errno { code } => fail no_directory("the repository", code, pinned) }
+    errdefer std.sys.Fs.close_quiet(move repo)
+    if place(repo.borrow())? != a.at { fail conflict("the repository is on another mount") }
+    for name in ["objects", "objects/info", "objects/pack"] {
+        let raw = C.open_beneath(repo.borrow().raw_fd(), std.bytes.of_str(name), std.os.o_directory(), 0) catch {
+            std.os.Errno { code } if code == std.os.ENOENT && name != "objects" => continue,
+            std.os.Errno { code } => fail no_directory(name, code, pinned),
+        }
+        let dir = std.os.DirFd.from_raw(raw)
+        defer std.os.DirFd.close_quiet(move dir)
+        if place(dir.borrow())? != a.at { fail conflict("$name is on another mount") }
+        let entries = dir.list_dir() catch { std.os.Errno { code } => fail unavailable("cannot list $name: error $code") }
+        for e in entries {
+            if e.kind is .Symlink { fail conflict("$name/${e.name} is a link") }
+            if name == "objects/info" && (e.name == "alternates" || e.name == "http-alternates") { fail conflict("the repository has alternates") }
+        }
     }
-    defer std.sys.Fs.close_quiet(move dir)
-    let info = open_at(dir, "info", std.os.o_directory()) catch {
-        std.os.Errno { code } if code == std.os.ENOENT => return,
-        std.os.Errno { code } => fail conflict("cannot open objects/info: error $code"),
-    }
-    defer std.sys.Fs.close_quiet(move info)
-    let found = open_at(info, "alternates", 0) catch {
-        std.os.Errno { code } if code == std.os.ENOENT => return,
-        std.os.Errno { code } => fail conflict("cannot tell whether there are alternates: error $code"),
-    }
-    std.sys.Fs.close_quiet(move found)
-    fail conflict("the repository has alternates")
+    move repo
 }
 
-priv fn step(dir: std.os.Fd, name: str, root: (u64, u64)) -> std.os.Fd needs { std.sys.Fs, std.os.Libc, C } fails { rgraphd.bare.Refused } {
-    let fd = open_at(dir, name, std.os.o_directory()) catch { std.os.Errno { code } => fail conflict("no directory $name: error $code") }
-    errdefer std.sys.Fs.close_quiet(move fd)
-    let at = mount(fd) catch { std.os.Errno { code } => fail unavailable("cannot tell the mount: error $code") }
-    if at != root { fail conflict("$name is on another mount") }
-    fd
+/// Pins say that there is a repository; without them the path is just wrong. `ENOTDIR` for `objects` is a link.
+priv fn no_directory(name: str, code: i32, pinned: bool) -> rgraphd.bare.Refused {
+    let why = "cannot open $name: error $code"
+    if !pinned && (code == std.os.ENOENT || (code == std.os.ENOTDIR && name != "objects")) { invalid(why) } else { conflict(why) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reading
+// ---------------------------------------------------------------------------------------------
+
+/// The path of a repository's directory under `Within`. Nothing may be there really: then a read
+/// that goes around `Within` finds nothing.
+pub const INSIDE: str = "/repository"
+
+/// The file system for the Git package, which opens files by their paths, each time anew. Here all paths begin in the
+/// one directory `dir`, however it is called by now, and the kernel refuses links and other mounts at each step.
+/// So nothing that is swapped after `Roots.tree` has looked leads elsewhere.
+pub layer Within(dir: i32): std.sys.Fs needs { std.sys.Fs, std.os.Libc, C } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if !(how is .Read | .ReadNonBlock | .ReadNonBlockNoFollow) { fail std.sys.io(.Denied, path) }
+        std.os.from_raw(inside(dir, path, 0)?)
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let fd = std.os.from_raw(inside(dir, path, 0)?)
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.stat_fd(fd)?
+    }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        let text = std.bytes.to_str(path.view_of()) catch { _ => fail std.sys.io(.Denied, INSIDE) }
+        let fd = std.os.from_raw(inside(dir, text, 0)?)
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.stat_fd(fd)?
+    }
+    fn list(path: str) -> std.Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        let fd = std.os.DirFd.from_raw(inside(dir, path, std.os.o_directory())?)
+        defer std.os.DirFd.close_quiet(move fd)
+        let out = fd.list_dir() catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+        out.sort_by { a, b => a.name.cmp(b.name) }
+        out
+    }
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        let _ = relative(path)?
+        path.clone()
+    }
+    ..
+}
+
+priv fn relative(path: str) -> str fails { std.sys.IoError } {
+    if path == INSIDE { return "." }
+    if path.starts_with("$INSIDE/") {
+        let rest = path[INSIDE.len() + 1..path.len()].clone()
+        if rgraphd.bare.valid_path(rest) { return rest }
+    }
+    fail std.sys.io(.Denied, path)
+}
+
+/// A new descriptor for a path in `dir`.
+priv fn inside(dir: i32, path: str, flags: i32) -> i32 needs { std.sys.Fs, C } fails { std.sys.IoError } {
+    let rest = relative(path)?
+    let raw = C.open_beneath(dir, std.bytes.of_str(rest), flags, 0) catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+    if rest == "objects/info/alternates" {
+        // `Roots.tree` found none. The Git package would go on with the objects of another repository.
+        std.sys.Fs.close_quiet(std.os.from_raw(raw))
+        fail std.sys.io(.Denied, path)
+    }
+    raw
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -368,16 +506,18 @@ priv fn step(dir: std.os.Fd, name: str, root: (u64, u64)) -> std.os.Fd needs { s
 /// repeats the number that Kizuna wrote down beside it, and holds on for five seconds: `leases` hands the lock
 /// and the end of that time to `keep`.
 pub fn Residency.capabilities(r: Residency, leases: std.sync.Channel<(std.os.Fd, u64)>) -> str needs { std.sys.Fs, std.sys.Clock, std.os.Libc, C } fails { rgraphd.bare.Refused } {
-    let .Some(a) = r.anchor()? else { fail unavailable("no .repo-residency") }
-    defer Anchor.close(move a)
-    let .Some(dir) = own_directory(a.marks, ".probe")? else { fail unavailable("no .probe") }
+    let a = r.roots()?
+    defer Roots.close(move a)
+    let .Some(marks) = r.marks(a)? else { fail unavailable("no .repo-residency") }
+    defer std.sys.Fs.close_quiet(move marks)
+    let .Some(dir) = a.own_directory(marks, ".probe")? else { fail unavailable("no .probe") }
     defer std.sys.Fs.close_quiet(move dir)
-    let got = take(dir)?
+    let got = a.take(marks, ".probe", dir)?
     let end = std.sys.Clock.now() + LEASE_NS
     match move got {
-        .None => r.describe(read_nonce(dir)?.root_id, "{\"result\":\"busy\"}"),
+        .None => r.describe(a.read_nonce(dir)?.root_id, "{\"result\":\"busy\"}"),
         .Some(lock) => {
-            let n = read_nonce(dir) catch { e => {
+            let n = a.read_nonce(dir) catch { e => {
                 std.sys.Fs.close_quiet(move lock)
                 fail e
             } }
@@ -400,8 +540,8 @@ pub fn Residency.capabilities(r: Residency, leases: std.sync.Channel<(std.os.Fd,
     }
 }
 
-priv fn read_nonce(dir: std.os.Fd) -> Nonce needs { std.sys.Fs, std.os.Libc } fails { rgraphd.bare.Refused } {
-    let b = generation(dir) catch { e => fail unavailable(e.why) }
+priv fn Roots.read_nonce(a: Roots, dir: std.os.Fd) -> Nonce needs { std.sys.Fs, std.os.Libc, C } fails { rgraphd.bare.Refused } {
+    let b = a.generation(dir) catch { e => fail unavailable(e.why) }
     let .Some(n) = nonce(b) else { fail unavailable("the probe's marker isn't one") }
     n
 }
