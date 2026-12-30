@@ -1,0 +1,443 @@
+/// Repositories that Kizuna may move away: when the HTTP server may read them, and the proof that it asks.
+///
+/// Beside the repositories, `.repo-residency/<uuid>/` has a lock file and a marker that says where the
+/// repository of that id is, and in which epoch. Whoever reads the repository holds the lock shared.
+/// Kizuna takes it exclusively before it moves anything, so a lock that is held here keeps the
+/// files in place. A lock is only ever given back by closing its file.
+///
+/// Kizuna's side is `kizuna-git/src/residency.rs` and `kizuna-server/src/repo_residency/rgraph_probe.rs`.
+/// Names, modes, encodings and file systems here have to be the same as there.
+namespace rgraphd.residency
+
+pub shareable extern service C {
+    fn is_local_fs(fd: i32) -> i32 fails { std.os.Errno } = "rg_is_local_fs"
+    fn mount_id(fd: i32, @ptr mut out: [u64]) -> i32 fails { std.os.Errno } = "rg_mount_id"
+}
+
+/// How long a probe's lock is held. Kizuna gives up on it after six seconds.
+priv const LEASE_NS: u64 = 5000000000
+priv const MOST_MARKER: u64 = 8192
+/// `S_IFDIR` and `S_IFREG`.
+priv const DIRECTORY: u16 = 0x4000
+priv const REGULAR: u16 = 0x8000
+/// `0700` and `0600`.
+priv const OWN_DIRECTORY: u16 = 0x1C0
+priv const OWN_FILE: u16 = 0x180
+
+pub struct Residency {
+    /// The directory that has the repositories' directory and `.repo-residency` in it, and the first one's name.
+    priv parent: str
+    priv name: str
+    /// Tells this run of the server from any other.
+    priv instance: str
+    /// Requests that read a repository which Kizuna could move, without a lock.
+    priv raw: std.sync.Atomic<u64>
+    /// 1 while a probe's lock is held or about to be.
+    priv leased: std.sync.Atomic<u64>
+    /// 1 once somebody is there to give the locks back.
+    priv kept: std.sync.Atomic<u64>
+}
+
+/// `root` has to be a path without links.
+pub fn Residency.new(root: str) -> Residency needs { std.sys.Random } fails { std.os.Errno } {
+    let cut = root.len()
+    while cut > 0 && root.byte(cut - 1) != '/' { cut -= 1 }
+    let id = std.Uuid.v4()?
+    Residency {
+        parent: if cut <= 1 { "/" } else { root[0..cut - 1].clone() }, name: root[cut..root.len()].clone(), instance: id.text(),
+        raw: std.sync.Atomic.new(0u64), leased: std.sync.Atomic.new(0u64), kept: std.sync.Atomic.new(0u64),
+    }
+}
+
+priv fn conflict(why: str) -> rgraphd.bare.Refused { rgraphd.bare.Refused { why: why.clone(), status: .Conflict } }
+priv fn unavailable(why: str) -> rgraphd.bare.Refused { rgraphd.bare.Refused { why: why.clone(), status: .Unavailable } }
+priv fn invalid(why: str) -> rgraphd.bare.Refused { rgraphd.bare.Refused { why: why.clone() } }
+
+// ---------------------------------------------------------------------------------------------
+// Files
+// ---------------------------------------------------------------------------------------------
+
+/// Opens one name, never through a link, and without hanging on a pipe.
+priv fn open_at(dir: std.os.Fd, name: str, flags: i32) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.openat(dir, name, std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow() | flags, 0)?
+}
+
+/// Whether an open file is ours alone. It asks the descriptor, as the name may lead elsewhere by now.
+priv fn is_own(fd: std.os.Fd, kind: u16, mode: u16) -> bool needs { std.os.Libc } {
+    let st = fd.fstat() catch { _ => return false }
+    let m = std.sys.stat_mode(st)
+    let .Some(user) = std.os.current_euid() else { return false }
+    m & 0xF000 == kind && m & 0xFFF == mode && std.sys.stat_uid(st) == user && (kind == DIRECTORY || std.sys.stat_nlink(st) == 1)
+}
+
+/// Opens a directory that only we may use; `.None` when there is none.
+priv fn own_directory(dir: std.os.Fd, name: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.os.Libc } fails { rgraphd.bare.Refused } {
+    let fd = open_at(dir, name, std.os.o_directory()) catch {
+        std.os.Errno { code } if code == std.os.ENOENT => return .None,
+        std.os.Errno { code } => fail unavailable("cannot open $name: error $code"),
+    }
+    if is_own(fd, DIRECTORY, OWN_DIRECTORY) { return .Some(move fd) }
+    std.sys.Fs.close_quiet(move fd)
+    fail unavailable("$name isn't a private directory")
+}
+
+/// Takes the lock in a directory of `.repo-residency`; `.None` while Kizuna has it.
+priv fn take(dir: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Fs, std.os.Libc } fails { rgraphd.bare.Refused } {
+    let fd = open_at(dir, "pin.lock", 0) catch { std.os.Errno { code } => fail unavailable("cannot open the lock: error $code") }
+    let got = try std.sys.Fs.lock(fd, .SharedNonBlocking)
+    if got is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        if e.kind is .WouldBlock { return .None }
+        fail unavailable("cannot lock: $e")
+    }
+    // Only now: a file that was deleted before it was locked protects nothing.
+    if is_own(fd, REGULAR, OWN_FILE) { return .Some(move fd) }
+    std.sys.Fs.close_quiet(move fd)
+    fail unavailable("the lock isn't a private file")
+}
+
+/// The whole `generation` file of a directory.
+priv fn generation(dir: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Fs, std.os.Libc } fails { rgraphd.bare.Refused } {
+    let fd = open_at(dir, "generation", 0) catch { std.os.Errno { code } => fail conflict("cannot open the marker: error $code") }
+    defer std.sys.Fs.close_quiet(move fd)
+    if !is_own(fd, REGULAR, OWN_FILE) { fail conflict("the marker isn't a private file") }
+    let out = std.bytes.Bytes.new()
+    while (std.sys.Fs.read_some(fd, mut out) catch { e => fail conflict("cannot read the marker: $e") }) > 0 {
+        if out.len() > MOST_MARKER { fail conflict("the marker is too long") }
+    }
+    out
+}
+
+/// The device and the mount, as a bind mount has the device of what it shows.
+priv fn mount(fd: std.os.Fd) -> (u64, u64) needs { std.os.Libc, C } fails { std.os.Errno } {
+    let id: [u64; 1] = [0]
+    let _ = C.mount_id(fd.borrow().raw_fd(), mut id)?
+    (std.sys.stat_dev(fd.fstat()?), id[0])
+}
+
+priv fn is_local(fd: std.os.Fd) -> bool needs { C } { (C.is_local_fs(fd.borrow().raw_fd()) catch { _ => 0 }) == 1 }
+
+/// The repositories' directory and `.repo-residency`, open.
+priv linear struct Anchor { priv repos: std.os.Fd, priv marks: std.os.Fd }
+
+priv fn Anchor.close(move a: Anchor) needs { std.sys.Fs } {
+    let Anchor { repos, marks } = move a
+    std.sys.Fs.close_quiet(move repos)
+    std.sys.Fs.close_quiet(move marks)
+}
+
+/// Opens both from the one directory that has them, and makes sure that they are on the same mount: locks
+/// of another copy of the files would say nothing about these. `.None` without a `.repo-residency`.
+priv fn Residency.anchor(r: Residency) -> Option<Anchor> needs { std.sys.Fs, std.os.Libc, C } fails { rgraphd.bare.Refused } {
+    let flags = std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.o_directory()
+    let parent = std.os.open(r.parent, flags, 0) catch { std.os.Errno { code } => fail unavailable("cannot open the data directory: error $code") }
+    defer std.sys.Fs.close_quiet(move parent)
+    let .Some(marks) = own_directory(parent, ".repo-residency")? else { return .None }
+    errdefer std.sys.Fs.close_quiet(move marks)
+    let repos = open_at(parent, r.name, std.os.o_directory()) catch { std.os.Errno { code } => fail unavailable("cannot open the repositories: error $code") }
+    errdefer std.sys.Fs.close_quiet(move repos)
+    let same = (try { mount(repos)? == mount(marks)? } catch { std.os.Errno { code } => fail unavailable("cannot tell the mount: error $code") })
+    if !same { fail unavailable("the repositories and .repo-residency are on different mounts") }
+    if !is_local(repos) || !is_local(marks) { fail unavailable("the file system isn't known to lock locally") }
+    .Some(Anchor { repos: move repos, marks: move marks })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Markers
+// ---------------------------------------------------------------------------------------------
+
+/// What `.repo-residency/<uuid>/generation` says.
+pub struct Marker { pub root_id: str, pub repository_id: str, pub storage_path: str, pub epoch: u64, pub state: str }
+
+/// In lower case with hyphens, the one way in which Kizuna writes ids.
+pub fn is_uuid(s: str) -> bool {
+    let id = std.Uuid.parse(s) catch { _ => return false }
+    id.text() == s
+}
+
+/// Whether a path needs no escapes in JSON; Kizuna has no others.
+priv fn is_plain(path: str) -> bool {
+    let before: u8 = 0
+    for c in std.bytes.of_str(path) {
+        // U+0080 to U+009F are control characters too.
+        if c < 0x20 || c == 0x7F || c == '"' || (before == 0xC2 && c < 0xA0) { return false }
+        before = c
+    }
+    path.len() <= 4095 && rgraphd.bare.valid_path(path)
+}
+
+pub fn Marker.text(m: Marker) -> str {
+    "{\"v\":1,\"root_id\":\"${m.root_id}\",\"repository_id\":\"${m.repository_id}\",\"storage_path\":\"${m.storage_path}\",\"residency_epoch\":${m.epoch},\"state\":\"${m.state}\"}"
+}
+
+/// Reads a marker that is exactly as Kizuna writes it, to the byte.
+pub fn marker(b: [u8]) -> Option<Marker> {
+    let text = std.bytes.to_str(b) catch { _ => return .None }
+    let parts = text.split("\"")
+    if parts.len() != 21 { return .None }
+    let number = parts[16].clone()
+    if number.len() < 3 { return .None }
+    let epoch = std.num.parse_u64(number[1..number.len() - 1].clone()) catch { _ => return .None }
+    let m = Marker { root_id: parts[5].clone(), repository_id: parts[9].clone(), storage_path: parts[13].clone(), epoch: epoch, state: parts[19].clone() }
+    let known = m.state == "hot" || m.state == "blocked" || m.state == "cold" || m.state == "purged"
+    if !known || epoch == 0 || epoch > MOST_EPOCH || !is_uuid(m.root_id) || !is_uuid(m.repository_id) || !is_plain(m.storage_path) { return .None }
+    if m.text() == text { .Some(m) } else { .None }
+}
+
+/// Epochs are signed in Kizuna's database.
+priv const MOST_EPOCH: u64 = 9223372036854775807
+
+/// What `.repo-residency/.probe/generation` says. Kizuna writes the two in any order.
+@derive(std.Json) @std.Json(deny_unknown_fields)
+pub struct Nonce { pub root_id: str, pub nonce: str }
+
+pub fn nonce(b: [u8]) -> Option<Nonce> {
+    if b.len == 0 || b[0] != '{' || b[b.len - 1] != '}' { return .None }
+    let n = std.json.decode_bytes<Nonce>(b) catch { _ => return .None }
+    let nil = std.Uuid.nil().text()
+    if is_uuid(n.root_id) && is_uuid(n.nonce) && n.root_id != nil && n.nonce != nil { .Some(n) } else { .None }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------------------------
+
+/// The generation of a repository that a request is about.
+pub struct Pins { pub root_id: str, pub instance: str, pub epoch: u64, pub version: u64 }
+
+/// The pins of a request's body, if it has any: all four or none.
+pub fn pins(body: [u8]) -> Option<Pins> fails { rgraphd.bare.Refused } {
+    let p = Pins { root_id: "", instance: "", epoch: 0, version: 0 }
+    let seen: [bool; 4] = [false; 4]
+    let count: u64 = 0
+    try {
+        let c = std.json.Cursor.new(body)
+        while c.next_field()? is .Some(f) {
+            let at = pin_of(f.key_raw)
+            if at == 4 { continue }
+            if seen[at] { fail invalid("a pin comes twice") }
+            seen[at] = true
+            count += 1
+            // A null is none of these.
+            match at {
+                0 => p.root_id = f.value.as_str()?,
+                1 => p.instance = f.value.as_str()?,
+                2 => p.epoch = f.value.as_u64()?,
+                _ => p.version = f.value.as_u64()?,
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => fail invalid("the body isn't what this endpoint takes"),
+        rgraphd.bare.Refused { why, status } => fail rgraphd.bare.Refused { why: why, status: status },
+    }
+    if count == 0 { return .None }
+    if count < 4 { fail invalid("some pins are missing") }
+    if p.epoch == 0 || p.epoch > MOST_EPOCH { fail invalid("residency_epoch out of range") }
+    .Some(p)
+}
+
+/// Which pin a key is, or 4.
+priv fn pin_of(raw: [u8]) -> u64 {
+    let key = raw.to_vec()
+    if std.bytes.find_byte(raw, 0, raw.len, '\\') < raw.len {
+        let quoted = std.bytes.Bytes.new()
+        quoted.push_byte('"')
+        quoted.push_bytes(raw)
+        quoted.push_byte('"')
+        key = std.bytes.of_str(std.json.Cursor.new(quoted).as_str() catch { _ => return 4 })
+    }
+    if std.bytes.eq(key, b"root_id") { return 0 }
+    if std.bytes.eq(key, b"instance") { return 1 }
+    if std.bytes.eq(key, b"residency_epoch") { return 2 }
+    if std.bytes.eq(key, b"residency_version") { return 3 }
+    4
+}
+
+/// The name under which the cache keeps what belongs to one generation. Unpinned requests can't name it.
+pub fn cache_name(p: Pins, repo: str) -> str {
+    let sum = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("${p.root_id}\0$repo\0${p.epoch}\0${p.version}")))
+    "p_${sum[0..32]}"
+}
+
+/// What a request holds for as long as it reads a repository.
+pub linear struct Pass { priv lock: Option<std.os.Fd>, priv raw: bool }
+
+pub fn Residency.leave(r: Residency, move p: Pass) needs { std.sys.Fs } {
+    let Pass { lock, raw } = move p
+    match move lock {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd),
+        .None => (),
+    }
+    if raw { let _ = r.raw.fetch_sub(1, .SeqCst) }
+}
+
+/// For a request that reads no repository.
+pub fn free() -> Pass { Pass { lock: .None, raw: false } }
+
+/// Holds the generation that `p` names, or fails. `storage` is where the request says the repository is, if it
+/// reads it.
+pub fn Residency.pinned(r: Residency, p: Pins, repo: str, storage: Option<str>) -> Pass needs { std.sys.Fs, std.os.Libc, C } fails { rgraphd.bare.Refused } {
+    if !is_uuid(repo) { fail invalid("a pinned repository ID has to be a UUID") }
+    if storage is .Some(s) && !rgraphd.bare.valid_path(s) { fail invalid("invalid relative path") }
+    if p.instance != r.instance { fail conflict("pinned to another run of the server") }
+    if p.version != 1 { fail conflict("unknown residency version") }
+    let .Some(a) = r.anchor()? else { fail unavailable("no .repo-residency") }
+    defer Anchor.close(move a)
+    let .Some(dir) = own_directory(a.marks, repo)? else { fail conflict("the repository has no generation") }
+    defer std.sys.Fs.close_quiet(move dir)
+    let .Some(lock) = take(dir)? else { fail unavailable("the repository is being moved") }
+    errdefer std.sys.Fs.close_quiet(move lock)
+    let m = hot(dir, repo)?
+    if m.root_id != p.root_id || m.epoch != p.epoch { fail conflict("another generation than the request's") }
+    if storage is .Some(s) {
+        if m.storage_path != s { fail conflict("the repository is elsewhere") }
+        check_tree(a.repos, s)?
+    }
+    Pass { lock: .Some(move lock), raw: false }
+}
+
+/// Holds whatever generation there is of the repository at `path`, relative to the repositories' directory and
+/// without links. `repo` is its id if Kizuna could move it. `borrows` says that it also reads objects
+/// that no lock of its own covers.
+pub fn Residency.unpinned(r: Residency, repo: Option<str>, path: str, borrows: bool) -> Pass needs { std.sys.Fs, std.os.Libc, C } fails { rgraphd.bare.Refused } {
+    if repo is .None && !borrows { return free() }
+    // Before looking for the lock: Kizuna makes it first and asks for a proof then, so either this finds
+    // the lock or the proof finds this.
+    let _ = r.raw.fetch_add(1, .SeqCst)
+    errdefer { let _ = r.raw.fetch_sub(1, .SeqCst) }
+    let .Some(id) = repo else { return Pass { lock: .None, raw: true } }
+    let .Some(a) = r.anchor()? else { return Pass { lock: .None, raw: true } }
+    defer Anchor.close(move a)
+    let .Some(dir) = own_directory(a.marks, id)? else { return Pass { lock: .None, raw: true } }
+    defer std.sys.Fs.close_quiet(move dir)
+    let .Some(lock) = take(dir)? else { fail unavailable("the repository is being moved") }
+    errdefer std.sys.Fs.close_quiet(move lock)
+    if hot(dir, id)?.storage_path != path { fail conflict("the repository is elsewhere") }
+    if !borrows { let _ = r.raw.fetch_sub(1, .SeqCst) }
+    Pass { lock: .Some(move lock), raw: borrows }
+}
+
+/// The marker of a repository that may be read.
+priv fn hot(dir: std.os.Fd, repo: str) -> Marker needs { std.sys.Fs, std.os.Libc } fails { rgraphd.bare.Refused } {
+    let .Some(m) = marker(generation(dir)?) else { fail conflict("the marker isn't one") }
+    if m.repository_id != repo { fail conflict("the marker of another repository") }
+    if m.state != "hot" { fail conflict("the repository is ${m.state}") }
+    m
+}
+
+/// Makes sure that a pinned repository is where its path says, without links or other mounts on the way, and
+/// has all of its objects itself: the lock covers nothing else.
+priv fn check_tree(repos: std.os.Fd, storage: str) needs { std.sys.Fs, std.os.Libc, C } fails { rgraphd.bare.Refused } {
+    let root = mount(repos) catch { std.os.Errno { code } => fail unavailable("cannot tell the mount: error $code") }
+    let names = storage.split("/")
+    names.push("objects")
+    let dir = step(repos, names[0], root)?
+    for i in 1..names.len() {
+        let next = try step(dir, names[i], root)
+        std.sys.Fs.close_quiet(move dir)
+        dir = (move next)?
+    }
+    defer std.sys.Fs.close_quiet(move dir)
+    let info = open_at(dir, "info", std.os.o_directory()) catch {
+        std.os.Errno { code } if code == std.os.ENOENT => return,
+        std.os.Errno { code } => fail conflict("cannot open objects/info: error $code"),
+    }
+    defer std.sys.Fs.close_quiet(move info)
+    let found = open_at(info, "alternates", 0) catch {
+        std.os.Errno { code } if code == std.os.ENOENT => return,
+        std.os.Errno { code } => fail conflict("cannot tell whether there are alternates: error $code"),
+    }
+    std.sys.Fs.close_quiet(move found)
+    fail conflict("the repository has alternates")
+}
+
+priv fn step(dir: std.os.Fd, name: str, root: (u64, u64)) -> std.os.Fd needs { std.sys.Fs, std.os.Libc, C } fails { rgraphd.bare.Refused } {
+    let fd = open_at(dir, name, std.os.o_directory()) catch { std.os.Errno { code } => fail conflict("no directory $name: error $code") }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let at = mount(fd) catch { std.os.Errno { code } => fail unavailable("cannot tell the mount: error $code") }
+    if at != root { fail conflict("$name is on another mount") }
+    fd
+}
+
+// ---------------------------------------------------------------------------------------------
+// The proof
+// ---------------------------------------------------------------------------------------------
+
+/// Shows Kizuna that this server sees its locks and that its own are seen: the answer to `GET
+/// /v1/capabilities`. While Kizuna has the probe's lock that is all it says. Otherwise it takes the lock,
+/// repeats the number that Kizuna wrote down beside it, and holds on for five seconds: `leases` hands the lock
+/// and the end of that time to `keep`.
+pub fn Residency.capabilities(r: Residency, leases: std.sync.Channel<(std.os.Fd, u64)>) -> str needs { std.sys.Fs, std.sys.Clock, std.os.Libc, C } fails { rgraphd.bare.Refused } {
+    let .Some(a) = r.anchor()? else { fail unavailable("no .repo-residency") }
+    defer Anchor.close(move a)
+    let .Some(dir) = own_directory(a.marks, ".probe")? else { fail unavailable("no .probe") }
+    defer std.sys.Fs.close_quiet(move dir)
+    let got = take(dir)?
+    let end = std.sys.Clock.now() + LEASE_NS
+    match move got {
+        .None => r.describe(read_nonce(dir)?.root_id, "{\"result\":\"busy\"}"),
+        .Some(lock) => {
+            let n = read_nonce(dir) catch { e => {
+                std.sys.Fs.close_quiet(move lock)
+                fail e
+            } }
+            if r.raw.load(.SeqCst) != 0 || r.kept.load(.SeqCst) == 0 || !r.leased.compare_exchange(0, 1, .SeqCst, .SeqCst).1 {
+                std.sys.Fs.close_quiet(move lock)
+                fail unavailable("a repository is read without a lock, or the last probe isn't over")
+            }
+            let sent = leases.try_send((move lock, end))
+            match move sent {
+                .Ok(_) => (),
+                .Err(.Full { item }) | .Err(.Closed { item }) => {
+                    let (fd, _end) = move item
+                    std.sys.Fs.close_quiet(move fd)
+                    r.leased.store(0, .SeqCst)
+                    fail unavailable("nobody can hold the lock")
+                },
+            }
+            r.describe(n.root_id, "{\"result\":\"held\",\"nonce\":\"${n.nonce}\"}")
+        },
+    }
+}
+
+priv fn read_nonce(dir: std.os.Fd) -> Nonce needs { std.sys.Fs, std.os.Libc } fails { rgraphd.bare.Refused } {
+    let b = generation(dir) catch { e => fail unavailable(e.why) }
+    let .Some(n) = nonce(b) else { fail unavailable("the probe's marker isn't one") }
+    n
+}
+
+/// `through_reap` says that nothing outlives a lock. This server has no child processes.
+priv fn Residency.describe(r: Residency, root_id: str, probe: str) -> str {
+    let features = "{\"lock\":\"linux-flock-sh-v1\",\"marker\":\"kizuna-generation-v1\",\"all_bare_access\":true,\"through_reap\":true}"
+    "{\"version\":1,\"instance\":\"${r.instance}\",\"root_id\":\"$root_id\",\"residency\":$features,\"probe\":$probe}"
+}
+
+/// Waits until `keep` runs, though not forever: without it there are no proofs, but answers.
+pub fn Residency.wait_for_keeper(r: Residency) needs { std.sys.Clock } {
+    for _ in 0..1000u64 {
+        if r.kept.load(.SeqCst) != 0 { return }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// Gives the probes' locks back, each when its time is over. Runs until `leases` is closed.
+pub fn Residency.keep(r: Residency, leases: std.sync.Channel<(std.os.Fd, u64)>) needs { std.sys.Fs, std.sys.Clock } {
+    r.kept.store(1, .SeqCst)
+    while true {
+        let next = try leases.recv()
+        match move next {
+            .Err(_) => break,
+            .Ok(lease) => {
+                let (fd, end) = move lease
+                while true {
+                    let now = std.sys.Clock.now()
+                    if now >= end { break }
+                    std.sys.Clock.sleep(std.time.nanos(end - now))
+                }
+                std.sys.Fs.close_quiet(move fd)
+                r.leased.store(0, .SeqCst)
+            },
+        }
+    }
+    r.kept.store(0, .SeqCst)
+}

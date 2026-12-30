@@ -3,7 +3,7 @@
 
 usage: serve.py RGRAPHD   (the binary; works in a temporary directory; needs git)
 """
-import base64, hashlib, json, os, random, shutil, socket, subprocess as sp, sys, tempfile, threading, time
+import base64, fcntl, hashlib, json, os, random, shutil, socket, subprocess as sp, sys, tempfile, threading, time, uuid
 
 B = os.path.abspath(sys.argv[1])
 TOP = tempfile.mkdtemp(prefix="rgraphd-serve-")
@@ -80,12 +80,12 @@ class Fixture:
 
 
 class Server:
-    def __init__(self, dir, repos, *options, listen="127.0.0.1:0", cache=None):
+    def __init__(self, dir, repos, *options, listen="127.0.0.1:0", cache=None, token=True, env={}, under=()):
         self.cache = cache or dir + "/cache"
         write(dir, {"token": "test-token\n"})
         self.log = open(dir + "/log", "ab")
-        self.p = sp.Popen([B, "serve-bare", "--repos-root", repos, "--listen", listen, "--cache-dir", self.cache, "--token-file", dir + "/token", *options],
-                          stdout=sp.PIPE, stderr=self.log, text=True, env=ENV)
+        self.p = sp.Popen([*under, B, "serve-bare", "--repos-root", repos, "--listen", listen, "--cache-dir", self.cache,
+                           *(["--token-file", dir + "/token"] if token else []), *options], stdout=sp.PIPE, stderr=self.log, text=True, env={**ENV, **env})
         line = self.p.stdout.readline()
         assert line.startswith("Listening on "), line
         self.host, port = line[len("Listening on "):].strip().rsplit(":", 1)
@@ -115,6 +115,13 @@ class Server:
 
     def alive(self):
         return self.p.poll() is None and self.call("GET", "/healthz", b"", None) == (200, {"status": "ok"})
+
+    def files(self):
+        return len(os.listdir(f"/proc/{self.p.pid}/fd"))
+
+    def cpu(self):
+        """Seconds that it has worked."""
+        return sum(map(int, open(f"/proc/{self.p.pid}/stat").read().rsplit(")", 1)[1].split()[11:13])) / os.sysconf("SC_CLK_TCK")
 
     def rss(self):
         return next(int(x.split()[1]) // 1024 for x in open(f"/proc/{self.p.pid}/status") if x.startswith("VmRSS"))
@@ -367,7 +374,7 @@ def budget():
     d = s.cache + "/fixture"
     size = lambda: sum(os.path.getsize(os.path.join(a, x)) for a, _, b in os.walk(s.cache) for x in b)
     s.post("/v1/index-ref", commit(f.base))
-    check("a graph and the facts behind it are stored", sorted(os.listdir(d)) == [f.base + ".csr", "facts.log"], os.listdir(d))
+    check("a graph and the facts behind it are stored", sorted(os.listdir(d)) == sorted([f.base + ".csr", "facts.log"]), os.listdir(d))
     big = b"\x22\x80\x80\x98\x02" + bytes(4587520)
     check("two large uploads", scip(s, f.base, big)[0] == 200 and scip(s, f.head, big)[0] == 200)
     check("push everything older out", os.listdir(d) == [f.head + ".scip"] and size() <= 8 << 20, os.listdir(d))
@@ -457,17 +464,36 @@ def clients():
     c.close()
     check("alive after clients that left", s.alive())
 
-    # Two threads: two silent clients and two that wait fill it up.
+    # Two threads: two clients that don't send their body and two that wait fill it up.
     t = time.time()
-    idle = [s.connect() for _ in range(2)]
-    time.sleep(0.2)
-    idle += [s.connect() for _ in range(2)]
-    time.sleep(0.2)
-    r = s.raw(b"GET /healthz HTTP/1.1\r\n\r\n")
-    check("a full server says so at once", status(r) == 503 and time.time() - t < 2, r)
-    for c in idle[2:]:
-        c.sendall(b"GET /healthz HTTP/1.1\r\n\r\n")
+    idle = []
+    for data in [post + n + auth + b"\r\n" + body[:5]] * 2 + [post + n + auth + b"\r\n" + body] * 2:
+        idle.append(s.connect())
+        idle[-1].sendall(data)
+        time.sleep(0.2)
+    r = [s.raw(post + n + auth + b"\r\n" + body) for _ in range(5)]
+    check("a full server says so at once", [status(x) for x in r] == [503] * 5 and time.time() - t < 3, r)
+    check("and still answers what is no work", all(s.alive() for _ in range(20)) and time.time() - t < 3, time.time() - t)
     check("those who waited get their answer when the silent ones time out", [status(everything(c)) for c in idle[2:]] == [200, 200] and 4 < time.time() - t < 8, time.time() - t)
+    check("the silent ones get none", [everything(c) for c in idle[:2]] == [b"", b""])
+    check("and there is room again", status(s.raw(post + n + auth + b"\r\n" + body)) == 200)
+    burst = [s.connect() for _ in range(8)]
+    for c in burst:
+        c.sendall(b"GET /healthz HTTP/1.1\r\n\r\n")
+    check("as many clients at once as there are threads", [status(everything(c)) for c in burst] == [200] * 8)
+    # Clients that send nothing at all: four that could work or wait, four on the free threads, eight that nobody took yet.
+    t = time.time()
+    idle = []
+    for _ in range(16):
+        idle.append(s.connect())
+        time.sleep(0.02)
+    time.sleep(0.3)
+    r = s.raw(b"GET /healthz HTTP/1.1\r\n\r\n")
+    check("a server without any thread left says so at once too", status(r) == 503 and time.time() - t < 2, r)
+    idle[15].sendall(b"GET /healthz HTTP/1.1\r\n\r\n")
+    check("and is back when they time out", status(everything(idle[15])) == 200 and 4 < time.time() - t < 8, time.time() - t)
+    for c in idle:
+        c.close()
     c = s.connect()
     t = time.time()
     try:
@@ -554,9 +580,495 @@ def together():
     check("no errors in the log", not logs, logs)
 
 
+PINS = ["root_id", "instance", "residency_epoch", "residency_version"]
+
+
+class Data:
+    """Kizuna's side: a data directory with repositories, and beside them `.repo-residency` with locks and markers."""
+
+    def __init__(self, name):
+        self.fixture = Fixture(name)
+        self.dir = self.fixture.dir + "/data"
+        self.repos, self.marks = self.dir + "/repos", self.dir + "/.repo-residency"
+        os.makedirs(self.repos)
+        for d in (self.marks, self.marks + "/.probe"):
+            os.mkdir(d, 0o700)
+        self.root = str(uuid.uuid4())
+        self.put(self.marks + "/.probe/pin.lock", "")
+
+    def put(self, path, text):
+        with open(path + ".tmp", "wb") as out:
+            os.fchmod(out.fileno(), 0o600)
+            out.write(text if isinstance(text, bytes) else text.encode())
+        os.rename(path + ".tmp", path)
+
+    def add(self, source=None, marked=True):
+        """A repository where Kizuna puts it. Gives its id."""
+        id = str(uuid.uuid4())
+        git(TOP, "clone", "-q", "--bare", source or self.fixture.work, self.repos + "/" + self.path(id))
+        if marked:
+            self.bootstrap(id)
+        return id
+
+    def bootstrap(self, id):
+        os.mkdir(f"{self.marks}/{id}", 0o700)
+        for f in ("pin.lock", "writers.lock"):
+            self.put(f"{self.marks}/{id}/{f}", "")
+        self.mark(id)
+
+    def path(self, id):
+        return f"{id[:2]}/{id}.git"
+
+    def marker(self, id, epoch=1, state="hot", path=None, root=None):
+        return f'{{"v":1,"root_id":"{root or self.root}","repository_id":"{id}","storage_path":"{path or self.path(id)}","residency_epoch":{epoch},"state":"{state}"}}'
+
+    def mark(self, id, *a, **k):
+        self.put(f"{self.marks}/{id}/generation", self.marker(id, *a, **k))
+
+    def lock(self, id):
+        """The exclusive lock, or `None` while somebody has a shared one."""
+        f = open(f"{self.marks}/{id}/pin.lock")
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return f
+        except BlockingIOError:
+            f.close()
+
+    def is_shared(self, id):
+        """Whether somebody has the shared lock. Trying the exclusive one would get in the way of who is about to."""
+        node = os.stat(f"{self.marks}/{id}/pin.lock").st_ino
+        return any(x[1:4] == ["FLOCK", "ADVISORY", "READ"] and x[5].endswith(f":{node}") for x in map(str.split, open("/proc/locks")))
+
+    def nonce(self, order=("nonce", "root_id")):
+        """Kizuna's JSON has its keys in alphabetical order."""
+        n = str(uuid.uuid4())
+        self.put(self.marks + "/.probe/generation", json.dumps({k: {"nonce": n, "root_id": self.root}[k] for k in order}, separators=(",", ":")))
+        return n
+
+    def pins(self, s, epoch=1, **more):
+        return {"root_id": self.root, "instance": self.instance(s), "residency_epoch": epoch, "residency_version": 1, **more}
+
+    def instance(self, s):
+        """As Kizuna learns it. A probe while its lock is taken leaves no lease behind."""
+        with self.lock(".probe"):
+            self.nonce()
+            return capabilities(s)[1]["instance"]
+
+
+def capabilities(s, token="test-token"):
+    return s.call("GET", "/v1/capabilities", b"", token)
+
+
+def requests(d, id, head, base, **more):
+    """One for each route."""
+    q = {"repo_id": id, "storage_path": d.path(id), **more}
+    return {
+        "/v1/index-ref": {**q, "commit_oid": head},
+        "/v1/impact": {**q, "base_oid": base, "head_oid": head, "changed_files": ["src/lib.rs"]},
+        "/v1/hunk-symbols": {**q, "commit_oid": head, "file_path": "src/lib.rs", "hunks": [{"start_line": 1, "end_line": 1}]},
+        "/v1/ingest-scip": {**{k: v for k, v in q.items() if k != "storage_path"}, "commit_oid": head, "scip_base64": ""},
+    }
+
+
+def slow(f, name="slow", size=2500):
+    """A commit that takes a while to index."""
+    write(f.work, {f"src/{name}{i}.ts": "".join(f"export function {name}{i}_{k}(a: number) {{ const b = {name}{i}_{k + 1}(a); return b + {k} }}\n" for k in range(120)) for i in range(size)})
+    return f.commit(name)
+
+
+def later(s, path, body):
+    """Sends a request and doesn't wait for the answer."""
+    b = json.dumps(body).encode()
+    c = s.connect(60)
+    c.sendall(f"POST {path} HTTP/1.1\r\nContent-Length: {len(b)}\r\nAuthorization: Bearer test-token\r\n\r\n".encode() + b)
+    return c
+
+
+def at_work(s, path, body):
+    """Sends a request as `later` does, and waits until the server is busy with it."""
+    before = s.cpu()
+    c = later(s, path, body)
+    assert until(lambda: s.cpu() > before + 0.05)
+    return c
+
+
+def until(f, most=10):
+    end = time.time() + most
+    while time.time() < end:
+        r = f()
+        if r:
+            return r
+        time.sleep(0.01)
+
+
+def proofs():
+    """`GET /v1/capabilities`, asked as Kizuna's rgraph_probe.rs does."""
+    d = Data("proofs")
+    f = d.fixture
+    s = Server(f.dir, d.repos, token=False)
+    d.nonce()
+    r = s.raw(b"GET /v1/capabilities HTTP/1.1\r\nAuthorization: Bearer test-token\r\n\r\n")
+    check("no proofs without a token to ask for", status(r) == 503 and b"\r\nCache-Control: no-store\r\n" in r and d.lock(".probe"), r)
+    s.stop()
+
+    s = Server(f.dir, d.repos)
+    try:
+        check("a proof needs the token", all(capabilities(s, t)[0] == 401 for t in (None, "wrong", "test-toke")))
+        held = d.lock(".probe")
+        d.nonce()
+        code, busy = capabilities(s)
+        want = {"version": 1, "instance": busy.get("instance"), "root_id": d.root, "probe": {"result": "busy"},
+                "residency": {"lock": "linux-flock-sh-v1", "marker": "kizuna-generation-v1", "all_bare_access": True, "through_reap": True}}
+        check("busy while Kizuna has the lock, and nothing else", code == 200 and busy == want, busy)
+        check("the instance is a UUID, written as usual", str(uuid.UUID(busy["instance"])) == busy["instance"] and uuid.UUID(busy["instance"]).version == 4, busy)
+        for order in [("nonce", "root_id"), ("root_id", "nonce")]:
+            n = d.nonce(order)
+            held.close()
+            before = s.files()
+            t = time.time()
+            r = s.raw(b"GET /v1/capabilities HTTP/1.1\r\nAuthorization: Bearer test-token\r\nCache-Control: no-store\r\n\r\n")
+            head, _, text = r.partition(b"\r\n\r\n")
+            check(f"held, with {order[0]} first", status(r) == 200 and json.loads(text) == {**want, "probe": {"result": "held", "nonce": n}} and b"\r\nCache-Control: no-store" in head, r)
+            check("the lock is held when the answer is there", d.lock(".probe") is None)
+            r = capabilities(s)
+            check("there is one lease at a time", r[0] == 503 and d.lock(".probe") is None, r)
+            held = until(lambda: d.lock(".probe"))
+            check("and it ends after five seconds", held and 4.9 < time.time() - t < 5.6, time.time() - t)
+            check("its file is closed", until(lambda: s.files() <= before, 2), (before, s.files()))
+            check("the same instance again", capabilities(s)[1] == want)
+        held.close()
+
+        g = d.marks + "/.probe/generation"
+        good = {"nonce": str(uuid.uuid4()), "root_id": d.root}
+        n = good["nonce"]
+        before = s.files()
+        for name, text in {
+            "no JSON": "x", "empty": "", "one key": json.dumps({"nonce": n}), "a third key": json.dumps({**good, "x": 1}), "a key twice": json.dumps(good)[:-1] + f', "nonce": "{n}"}}',
+            "a line end": json.dumps(good) + "\n", "a space first": " " + json.dumps(good), "two of them": json.dumps(good) * 2, "a null": json.dumps({**good, "nonce": None}),
+            "a nil nonce": json.dumps({**good, "nonce": str(uuid.UUID(int=0))}), "a nil root": json.dumps({**good, "root_id": str(uuid.UUID(int=0))}),
+            "capitals": json.dumps({**good, "nonce": "ABCDEF00-0000-4000-8000-000000000000"}), "no hyphens": json.dumps({**good, "nonce": n.replace("-", "")}),
+            "too long": json.dumps(good)[:-1] + " " * 9000 + "}",
+        }.items():
+            d.put(g, text)
+            r = capabilities(s)
+            check(f"no proof from a marker with {name}", r[0] == 503 and d.lock(".probe"), r)
+        d.nonce()
+
+        def broken(name, change, back):
+            change()
+            r = capabilities(s)
+            free = until(lambda: s.files() <= before, 2)
+            back()
+            check(f"no proof with {name}", r[0] == 503 and free, (r, before, s.files()))
+
+        lock = d.marks + "/.probe/pin.lock"
+        for path, mode in [(d.marks, 0o700), (d.marks + "/.probe", 0o700), (lock, 0o600), (g, 0o600)]:
+            what = path[len(d.dir) + 1:]
+            for odd in (mode | 0o040, mode | 0o1000):
+                broken(f"{what} in mode {odd:o}", lambda: os.chmod(path, odd), lambda: os.chmod(path, mode))
+            broken(f"no {what}", lambda: os.rename(path, path + ".away"), lambda: os.rename(path + ".away", path))
+            broken(f"a link for {what}", lambda: (os.rename(path, path + ".away"), os.symlink(path + ".away", path)), lambda: (os.remove(path), os.rename(path + ".away", path)))
+        for path in (lock, g):
+            broken(f"a second name for {path[len(d.dir) + 1:]}", lambda: os.link(path, path + ".more"), lambda: os.remove(path + ".more"))
+            broken(f"a pipe for {path[len(d.dir) + 1:]}", lambda: (os.rename(path, path + ".away"), os.mkfifo(path, 0o600)), lambda: (os.remove(path), os.rename(path + ".away", path)))
+        for _ in range(60):
+            d.put(g, "x")
+            capabilities(s)
+        check("60 failed proofs leave no files open", until(lambda: s.files() <= before, 2), (before, s.files()))
+        d.nonce()
+        check("and the next proof works", capabilities(s)[1]["probe"]["result"] == "held")
+        check("POST is not a proof", s.post("/v1/capabilities", {})[0] == 404)
+    finally:
+        s.stop()
+    s = Server(f.dir, d.repos)
+    check("another run is another instance", d.instance(s) != busy["instance"])
+    s.stop()
+
+
+def pinned():
+    d = Data("pinned")
+    f = d.fixture
+    s = Server(f.dir, d.repos)
+    try:
+        id = d.add()
+        pins = d.pins(s)
+        for path, q in requests(d, id, f.head, f.base, **pins).items():
+            r = s.post(path, q)
+            check(f"{path}: a pinned request", r[0] == 200 and r[1]["repo_id"] == id, r)
+            check(f"{path}: the lock is free afterwards", d.lock(id))
+            plain = {k: v for k, v in q.items() if k not in PINS}
+            for name, change, want in [
+                ("no root", {"root_id": ...}, 400), ("no instance", {"instance": ...}, 400), ("no epoch", {"residency_epoch": ...}, 400), ("no version", {"residency_version": ...}, 400),
+                ("a null root", {"root_id": None}, 400), ("a null instance", {"instance": None}, 400), ("a null epoch", {"residency_epoch": None}, 400), ("a null version", {"residency_version": None}, 400),
+                ("a misspelled version", {"residency_version": ..., "residency_versoin": 1}, 400), ("an epoch as text", {"residency_epoch": "1"}, 400), ("epoch 1.0", {"residency_epoch": 1.0}, 400),
+                ("epoch 0", {"residency_epoch": 0}, 400), ("epoch -1", {"residency_epoch": -1}, 400), ("epoch 2^63", {"residency_epoch": 1 << 63}, 400), ("epoch 2^64", {"residency_epoch": 1 << 64}, 400),
+                ("the largest epoch", {"residency_epoch": (1 << 63) - 1}, 409), ("a later epoch", {"residency_epoch": 2}, 409), ("another instance", {"instance": str(uuid.uuid4())}, 409),
+                ("another root", {"root_id": str(uuid.uuid4())}, 409), ("another version", {"residency_version": 2}, 409), ("an id that is no UUID", {"repo_id": "fixture"}, 400),
+                ("an id in capitals", {"repo_id": id.upper() if id.upper() != id else "A" + id[1:]}, 400), ("an id without generation", {"repo_id": str(uuid.uuid4())}, 409),
+            ]:
+                r = s.post(path, {k: v for k, v in {**q, **change}.items() if v is not ...})
+                check(f"{path}: {name}: {want}", r[0] == want and d.lock(id), r)
+            twice = json.dumps(q)[:-1] + ', "\\u0072oot_id": "x"}'
+            check(f"{path}: a pin twice, once with an escape: 400", s.call("POST", path, twice.encode())[0] == 400)
+            check(f"{path}: one pin with an escape: 400", s.call("POST", path, (json.dumps(plain)[:-1] + ', "\\u0072oot_id": "x"}').encode())[0] == 400)
+            check(f"{path}: pins further down don't count", s.post(path, {**plain, "new": pins})[0] == 200)
+            for state in ("cold", "blocked", "purged"):
+                d.mark(id, state=state)
+                r = s.post(path, q)
+                check(f"{path}: a {state} repository: 409", r[0] == 409, r)
+            d.mark(id)
+            with d.lock(id):
+                r = s.post(path, q)
+                check(f"{path}: while Kizuna has the lock: 503", r[0] == 503, r)
+            check(f"{path}: works again", s.post(path, q)[0] == 200)
+
+        path, q = "/v1/index-ref", requests(d, id, f.head, f.base, **pins)["/v1/index-ref"]
+        here, own = f"{d.repos}/{d.path(id)}", f"{d.marks}/{id}"
+        before = s.files()
+
+        def broken(name, wants, change, back, q=q):
+            change()
+            r = s.post(path, q)
+            free = until(lambda: s.files() <= before, 2)
+            back()
+            check(f"{name}: {r[0]}", r[0] in wants and free, (r, before, s.files()))
+
+        away = lambda p: os.rename(p, p + ".away")
+        back = lambda p: (shutil.rmtree(p) if os.path.isdir(p) and not os.path.islink(p) else os.path.lexists(p) and os.remove(p), os.rename(p + ".away", p))
+        good = d.marker(id)
+        for name, text in {
+            "a space in the marker": good.replace(",", ", ", 1), "a line end": good + "\n", "another order": '{"root_id"' + good[7:-1] + ',"v":1}', "an unknown state": good.replace("hot", "warm"),
+            "another version": good.replace('"v":1', '"v":2'), "a longer epoch": good.replace(":1,\"state", ":01,\"state"), "epoch 0": good.replace(":1,\"state", ":0,\"state"), "nothing in it": "", "no text": b"\xff" * 50,
+            "an unknown field": good[:-1] + ',"x":1}', "too much of it": good + " " * 9000, "another repository": good.replace(f'"repository_id":"{id}"', f'"repository_id":"{uuid.uuid4()}"'),
+            "another place": d.marker(id, path="ab/other.git"), "an escaped place": d.marker(id, path="a\\/b"),
+        }.items():
+            broken(f"a marker with {name}", [409], lambda: d.put(own + "/generation", text), lambda: d.mark(id))
+        for p, mode, wants in [(own, 0o700, [503]), (own + "/pin.lock", 0o600, [503]), (own + "/generation", 0o600, [409])]:
+            what = os.path.basename(p) if p != own else "directory"
+            for odd in (mode | 0o004, mode | 0o4000):
+                broken(f"the {what} in mode {odd:o}", wants, lambda: os.chmod(p, odd), lambda: os.chmod(p, mode))
+            broken(f"no {what}", [409, 503], lambda: away(p), lambda: back(p))
+            broken(f"a link for the {what}", [409, 503], lambda: (away(p), os.symlink(p + ".away", p)), lambda: back(p))
+        for p in ("pin.lock", "generation"):
+            broken(f"a second name for the {p}", [409, 503], lambda: os.link(f"{own}/{p}", f"{own}/more"), lambda: os.remove(f"{own}/more"))
+            broken(f"a pipe for the {p}", [409, 503], lambda: (away(f"{own}/{p}"), os.mkfifo(f"{own}/{p}", 0o600)), lambda: back(f"{own}/{p}"))
+        shard = os.path.dirname(here)
+        for name, p in [("repository", here), ("directory above it", shard), ("object directory", here + "/objects")]:
+            broken(f"a link for the {name}", [409], lambda: (away(p), os.symlink(p + ".away", p)), lambda: back(p))
+        broken("no repository", [409], lambda: away(here), lambda: back(here))
+        os.makedirs(here + "/objects/info", exist_ok=True)
+        alternates = here + "/objects/info/alternates"
+        broken("alternates", [409], lambda: write(d.dir, {"repos/" + d.path(id) + "/objects/info/alternates": f.repos + "/fixture.git/objects\n"}), lambda: os.remove(alternates))
+        broken("empty alternates", [409], lambda: open(alternates, "w").close(), lambda: os.remove(alternates))
+        broken("a link for the alternates", [409], lambda: os.symlink("/nowhere", alternates), lambda: os.remove(alternates))
+        broken("a link of the name of another repository", [409], lambda: os.symlink(here, d.repos + "/alias.git"), lambda: os.remove(d.repos + "/alias.git"), {**q, "storage_path": "alias.git"})
+        os.symlink(d.dir, f.dir + "/link")
+        for p in ("../x", "/etc", "", "a//b"):
+            check(f"pinned to {p!r}: 400", s.post(path, {**q, "storage_path": p})[0] == 400)
+        for _ in range(60):
+            s.post(path, {**q, "residency_epoch": 7})
+            s.post(path, {**q, "commit_oid": "1" * 40})
+        check("120 failed requests leave no files open", until(lambda: s.files() <= before, 2), (before, s.files()))
+        r = s.post(path, q)
+        check("and pinned requests work", r[0] == 200, r)
+        check("no name may look like a pinned one", all(s.post(p, {**{k: v for k, v in x.items() if k not in PINS}, "repo_id": "p_" + "0" * 32})[0] == 400
+                                                       for p, x in requests(d, id, f.head, f.base).items()))
+
+        # What the cache keeps belongs to one generation.
+        shutil.rmtree(s.cache + "/" + id, ignore_errors=True)
+        cached = lambda epoch: "p_" + hashlib.sha256(f"{d.root}\0{id}\0{epoch}\0001".encode()).hexdigest()[:32]
+        files = sorted([f.head + ".csr", f.head + ".scip", "facts.log"])
+        check("the cache has a directory for the generation", sorted(os.listdir(f"{s.cache}/{cached(1)}")) == files, os.listdir(s.cache))
+        check("and none for the id", not os.path.exists(f"{s.cache}/{id}"), os.listdir(s.cache))
+        old = {x: os.stat(f"{s.cache}/{cached(1)}/{x}").st_mtime_ns for x in files}
+        d.mark(id, 2)
+        for p, x in requests(d, id, f.head, f.base, **{**pins, "residency_epoch": 2}).items():
+            check(f"{p}: the next generation", s.post(p, x)[0] == 200 and s.post(p, {**x, "residency_epoch": 1})[0] == 409)
+        check("it has a directory of its own", sorted(os.listdir(f"{s.cache}/{cached(2)}")) == files, os.listdir(s.cache))
+        check("and leaves the other one alone", old == {x: os.stat(f"{s.cache}/{cached(1)}/{x}").st_mtime_ns for x in files})
+    finally:
+        s.stop()
+    s = Server(f.dir, d.repos)
+    r = s.post("/v1/index-ref", {**q, "residency_epoch": 2})
+    check("another run refuses the pins of the last one", r[0] == 409, r)
+    graph = f"{s.cache}/{cached(2)}/{f.head}.csr"
+    was = os.stat(graph).st_mtime_ns
+    r = s.post("/v1/index-ref", {**q, **d.pins(s, 2)})
+    check("but uses its cache", r[0] == 200 and os.stat(graph).st_mtime_ns == was, r)
+    s.stop()
+    s = Server(f.dir, d.repos, "--max-disk-cache-mb", "1")
+    big = {**requests(d, id, f.base, f.base, **d.pins(s, 2))["/v1/ingest-scip"], "scip_base64": base64.b64encode(b"\x22\xfc\xff\x3f" + bytes(1048572)).decode()}
+    r = s.post("/v1/ingest-scip", big)
+    check("the cache's budget counts directories of generations too", r[0] == 200 and not os.path.exists(f"{s.cache}/{cached(1)}") and not os.path.exists(graph), (r, os.listdir(s.cache)))
+    s.stop()
+
+
+def unpinned():
+    """Requests without pins, as Kizuna sends them before it has a proof."""
+    d = Data("unpinned")
+    f = d.fixture
+    big = slow(f)
+    known, new = d.add(), d.add(marked=False)
+    git(TOP, "clone", "-q", "--bare", f.work, d.repos + "/plain.git")
+    os.symlink(d.repos + "/" + d.path(known), d.repos + "/alias.git")
+    s = Server(f.dir, d.repos, "--threads", "3", "--max-concurrent-indexes", "3")
+    try:
+        for name, q in [("by its place", commit(f.head, known, d.path(known))), ("by a link to it", commit(f.head, known, "alias.git")), ("under another name", commit(f.head, "x", d.path(known)))]:
+            check(f"{name}: read", s.post("/v1/index-ref", q)[0] == 200)
+            with d.lock(known):
+                r = s.post("/v1/index-ref", q)
+                check(f"{name}: not while Kizuna has the lock", r[0] == 503, r)
+            d.mark(known, state="cold")
+            r = s.post("/v1/index-ref", q)
+            check(f"{name}: not when it is cold", r[0] == 409, r)
+            d.mark(known, path="ab/other.git")
+            r = s.post("/v1/index-ref", q)
+            check(f"{name}: not when it is elsewhere", r[0] == 409, r)
+            d.mark(known)
+        os.chmod(d.marks, 0o755)
+        check("nor when nobody can tell", s.post("/v1/index-ref", commit(f.head, known, d.path(known)))[0] == 503 and s.post("/v1/index-ref", commit(f.head, "p", "plain.git"))[0] == 200)
+        os.chmod(d.marks, 0o700)
+
+        d.nonce()
+        c = later(s, "/v1/index-ref", commit(big, "a", d.path(known)))
+        check("a lock that is there is taken", until(lambda: d.is_shared(known), 5) and d.lock(known) is None)
+        r = capabilities(s)
+        check("and a proof is possible meanwhile", r[0] == 200 and r[1]["probe"]["result"] == "held" and d.lock(known) is None, r)
+        check("until the answer", status(everything(c)) == 200 and d.lock(known))
+        until(lambda: d.lock(".probe"))
+
+        c = at_work(s, "/v1/index-ref", commit(big, "b", d.path(new)))
+        r = capabilities(s)
+        check("no proof while a repository is read without a lock", r[0] == 503 and d.lock(".probe"), r)
+        d.bootstrap(new)
+        check("not even when it gets one meanwhile", capabilities(s)[0] == 503 and d.lock(new) and d.lock(".probe"))
+        with d.lock(".probe"):
+            check("Kizuna's own lock is still seen", capabilities(s)[1].get("probe") == {"result": "busy"})
+        check("the request itself works", status(everything(c)) == 200)
+        r = capabilities(s)
+        check("and then there is a proof again", r[0] == 200 and r[1]["probe"]["result"] == "held", r)
+        until(lambda: d.lock(".probe"))
+        c = at_work(s, "/v1/index-ref", commit(big, "c", "plain.git"))
+        r = capabilities(s)
+        c.setblocking(False)
+        try:
+            running = c.recv(1) is None
+        except BlockingIOError:
+            running = True
+        c.setblocking(True)
+        check("a repository that Kizuna doesn't move is no obstacle", running and r[0] == 200 and r[1]["probe"]["result"] == "held", (running, r))
+        check("and is read", status(everything(c)) == 200)
+        until(lambda: d.lock(".probe"))
+        check("failed requests count no longer", s.post("/v1/index-ref", commit("1" * 40, "b", d.path(new)))[0] == 400 and capabilities(s)[0] == 200)
+    finally:
+        s.stop()
+
+
+def mounts():
+    """The same files through another mount: the same device, but not a directory that anybody could move as one."""
+    d = Data("mounts")
+    f = d.fixture
+    id = d.add()
+    alone = lambda what: ["unshare", "-rm", "sh", "-c", what + ' && exec "$@"', "sh"]
+    try:
+        sp.run([*alone(f"mount --bind {d.repos} {d.repos}"), "true"], check=True, capture_output=True)
+    except (OSError, sp.CalledProcessError):
+        print("skip mounts: not allowed on this machine")
+        return
+    for name, at, proof, pinned in [("nothing", None, 200, 200), ("the repositories", d.repos, 503, 409), ("the locks", d.marks, 503, 409), ("one repository", f"{d.repos}/{id[:2]}", 200, 409)]:
+        s = Server(f.dir, d.repos, under=alone(f"mount --bind {at} {at}" if at else "true"))
+        try:
+            pins = d.pins(s) if proof == 200 else {"root_id": d.root, "instance": str(uuid.uuid4()), "residency_epoch": 1, "residency_version": 1}
+            d.nonce()
+            check(f"mounted apart: {name}: proof {proof}", capabilities(s)[0] == proof)
+            r = s.post("/v1/index-ref", {**commit(f.head, id, d.path(id)), **pins})
+            # Nobody can learn the instance without a proof.
+            check(f"mounted apart: {name}: pinned", r[0] == pinned, r)
+            if proof != 200:
+                r = s.post("/v1/index-ref", commit(f.head, id, d.path(id)))
+                check(f"mounted apart: {name}: not pinned", r[0] == 503, r)
+        finally:
+            s.stop()
+
+
+def moves():
+    """Kizuna's lock and proofs while the server is at work."""
+    d = Data("moves")
+    f = d.fixture
+    big = slow(f)
+    id = d.add()
+    s = Server(f.dir, d.repos, "--threads", "1")
+    q = lambda epoch: {**commit(big, id, d.path(id)), **pins, "residency_epoch": epoch}
+    try:
+        pins = d.pins(s)
+        c = later(s, "/v1/index-ref", q(1))
+        check("indexing holds the lock", until(lambda: d.is_shared(id), 5))
+        c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\1\0\0\0\0\0\0\0")
+        c.close()
+        t = time.time()
+        time.sleep(0.2)
+        check("also when the client has left", d.lock(id) is None)
+        held = until(lambda: d.lock(id), 30)
+        graph = [x for a, _, b in os.walk(s.cache) for x in b if x == big + ".csr"]
+        check("until the graph is there", held and time.time() - t > 0.2 and graph == [big + ".csr"], (time.time() - t, graph))
+        held.close()
+        check("and the server goes on", s.alive() and s.post("/v1/index-ref", q(1))[0] == 200)
+    finally:
+        s.stop()
+
+    # One processor for everything, as in a small container.
+    for name, env in [("", {}), (" on one processor", {"BLOOD_THREADS": "1"})]:
+        for k in (2, 3):
+            d.mark(id, k)
+        shutil.rmtree(s.cache)
+        s = Server(f.dir, d.repos, "--threads", "1", env=env)
+        try:
+            pins = d.pins(s)
+            full = [later(s, "/v1/index-ref", q(3))]
+            until(lambda: d.is_shared(id), 5)
+            full.append(later(s, "/v1/index-ref", q(3)))
+            time.sleep(0.05)
+            check(f"no room for more work{name}", s.post("/v1/index-ref", q(3))[0] == 503)
+            n = d.nonce()
+            t = time.time()
+            r = capabilities(s)
+            took = time.time() - t
+            check(f"but for a proof{name}", r[0] == 200 and r[1]["probe"] == {"result": "held", "nonce": n} and took < 1 and d.lock(id) is None, (took, r))
+            check(f"and a health check{name}", s.alive() and time.time() - t < 2)
+            check(f"the work gets done{name}", [status(everything(c)) for c in full] == [200, 200])
+            got = until(lambda: d.lock(".probe"))
+            check(f"and the proof ends in time{name}", got and 4.9 < time.time() - t < 5.9, time.time() - t)
+            got.close()
+        finally:
+            s.stop()
+
+    s = Server(f.dir, d.repos, "--threads", "70", cache=f.dir + "/seventy")
+    try:
+        pins = d.pins(s)
+        r = s.post("/v1/index-ref", {**q(3), "commit_oid": f.head})
+        check("70 threads: a pinned request", r[0] == 200, r)
+        n = d.nonce()
+        t = time.time()
+        check("70 threads: a proof", capabilities(s)[1]["probe"] == {"result": "held", "nonce": n})
+        # All 70 at once: each is one whose body is missing.
+        idle = [s.connect(30) for _ in range(140)]
+        for c in idle:
+            c.sendall(b"POST /v1/index-ref HTTP/1.1\r\nContent-Length: 9\r\nAuthorization: Bearer test-token\r\n\r\n")
+        time.sleep(0.5)
+        check("70 threads: as many may wait", s.post("/v1/index-ref", q(3))[0] == 503 and s.alive())
+        got = until(lambda: d.lock(".probe"))
+        check("70 threads: the proof ends in time", got and 4.9 < time.time() - t < 5.9, time.time() - t)
+        got.close()
+        for c in idle:
+            c.close()
+        check("70 threads: alive", until(lambda: s.post("/v1/index-ref", {**q(3), "commit_oid": f.head})[0] == 200, 15))
+    finally:
+        s.stop()
+
+
 try:
     parts = {"command_line": command_line, "sha1": lambda: answers("sha1"), "sha256": lambda: answers("sha256"), "changes": changes,
-             "uploads": uploads, "budget": budget, "clients": clients, "together": together}
+             "uploads": uploads, "budget": budget, "clients": clients, "together": together, "proofs": proofs, "pinned": pinned, "unpinned": unpinned, "mounts": mounts, "moves": moves}
     for name in sys.argv[2:] or parts:
         parts[name]()
 finally:

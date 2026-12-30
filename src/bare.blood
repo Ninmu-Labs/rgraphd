@@ -4,8 +4,8 @@
 /// Each commit's graph is a file in the cache directory, built when it is first asked for.
 namespace rgraphd.bare
 
-/// Why a request can't be answered. Only the server's log says it.
-pub struct Refused { pub why: str }
+/// Why a request can't be answered. Only the server's log says it; the client gets the status.
+pub struct Refused { pub why: str, pub status: rgraphd.http.Status = .BadRequest }
 
 /// Longest list in an answer, and longest text in one.
 pub const MOST_ITEMS: u64 = 512
@@ -18,6 +18,7 @@ pub fn version() -> str { "blood-${rgraphd.facts.VERSION}-${rgraphd.graph.SCHEMA
 /// What all requests share.
 pub struct Store {
     root: str
+    pub residency: rgraphd.residency.Residency
     disk: std.sync.Mutex<rgraphd.disk.Disk>
     /// Lets one request at a time look for a repository's graph, so that none is built twice.
     turns: Vec<std.sync.Semaphore>
@@ -26,16 +27,20 @@ pub struct Store {
     workers: u64
 }
 
-pub fn Store.new(root: str, move disk: rgraphd.disk.Disk, builds: u64, workers: u64) -> Store {
+pub fn Store.new(root: str, move residency: rgraphd.residency.Residency, move disk: rgraphd.disk.Disk, builds: u64, workers: u64) -> Store {
     let turns: Vec<std.sync.Semaphore> = []
     for _ in 0..TURNS { turns.push(std.sync.Semaphore.new(1)) }
-    Store { root: root.clone(), disk: std.sync.Mutex.new<rgraphd.disk.Disk>(move disk), turns: move turns, builds: std.sync.Semaphore.new(builds), workers: workers }
+    Store { root: root.clone(), residency: move residency, disk: std.sync.Mutex.new<rgraphd.disk.Disk>(move disk), turns: move turns, builds: std.sync.Semaphore.new(builds), workers: workers }
 }
 
 pub fn Store.close(move st: Store) {
     let Store { disk, .. } = move st
     let _ = std.sync.Mutex.into_inner(move disk)
 }
+
+/// The right to read a repository, held for one request: `leave` gives it back. `id` is its directory
+/// in the cache, `path` where it is.
+pub linear struct Visit { id: str, path: str, pass: rgraphd.residency.Pass }
 
 /// A repository that is open for one request.
 pub struct Repo { id: str, repo: git.Repo, format: git.ObjectFormat, objects: git.object.Store }
@@ -59,18 +64,76 @@ pub fn valid_path(p: str) -> bool {
     true
 }
 
-pub fn Store.open(st: Store, id: str, storage: str) -> Repo needs { std.sys.Fs } fails { Refused } {
-    if !rgraphd.disk.valid_name(id) { fail refuse("invalid repository ID") }
+/// The id of a repository that Kizuna keeps at `path` and could move: `xx/<uuid>.git`.
+pub fn movable(path: str) -> Option<str> {
+    let b = std.bytes.of_str(path)
+    if b.len() != 43 || b[2] != '/' || !path.ends_with(".git") { return .None }
+    for c in b { if c >= 0x80 { return .None } }
+    let id = path[3..39].clone()
+    if rgraphd.residency.is_uuid(id) { .Some(id) } else { .None }
+}
+
+/// The directory in the cache for a request about `id`.
+priv fn cache_name(id: str, pins: Option<rgraphd.residency.Pins>) -> str fails { Refused } {
+    if !rgraphd.disk.valid_id(id) { fail refuse("invalid repository ID") }
+    if pins is .Some(p) { rgraphd.residency.cache_name(p, id) } else { id.clone() }
+}
+
+/// Admits a request that reads the repository at `storage`.
+pub fn Store.enter(st: Store, id: str, storage: str, pins: Option<rgraphd.residency.Pins>) -> Visit
+    needs { std.sys.Fs, std.os.Libc, rgraphd.residency.C } fails { Refused } {
+    let name = cache_name(id, pins)?
     if !valid_path(storage) { fail refuse("invalid relative path") }
     let base = if st.root.ends_with("/") { st.root.clone() } else { "${st.root}/" }
+    if pins is .Some(p) {
+        // The lock comes first: only then is the path worth a look.
+        let pass = st.residency.pinned(p, id, .Some(storage.clone()))?
+        errdefer st.residency.leave(move pass)
+        let path = "$base$storage"
+        if (std.sys.Fs.resolve(path) catch { _ => "" }) != path { fail Refused { why: "a link leads to the repository", status: .Conflict } }
+        return Visit { id: name, path: path, pass: move pass }
+    }
     let path = std.sys.Fs.resolve("$base$storage") catch { _ => fail refuse("no such repository") }
     if !path.starts_with(base) || path.len() == base.len() { fail refuse("repository outside root") }
+    // A link may lead to a repository that has a lock, or from the place of one to another.
+    let real = path[base.len()..path.len()].clone()
+    let asked = movable(storage)
+    let found = movable(real)
+    if asked is .Some(a) && found is .Some(f) && a != f { fail refuse("a link leads to another repository") }
+    let pass = st.residency.unpinned(if found is .Some(_) { found } else { asked }, real, borrows(path))?
+    Visit { id: name, path: path, pass: move pass }
+}
+
+/// The same for a request that only stores something about a repository.
+pub fn Store.enter_upload(st: Store, id: str, pins: Option<rgraphd.residency.Pins>) -> Visit
+    needs { std.sys.Fs, std.os.Libc, rgraphd.residency.C } fails { Refused } {
+    let name = cache_name(id, pins)?
+    let pass = if pins is .Some(p) { st.residency.pinned(p, id, .None)? } else { rgraphd.residency.free() }
+    Visit { id: name, path: "", pass: move pass }
+}
+
+pub fn Store.leave(st: Store, move v: Visit) needs { std.sys.Fs } {
+    let Visit { pass, .. } = move v
+    st.residency.leave(move pass)
+}
+
+/// Whether a repository may use the objects of others.
+priv fn borrows(path: str) -> bool needs { std.sys.Fs } {
+    let r = try std.sys.Fs.lstat("$path/objects/info/alternates")
+    match r {
+        .Ok(_) => true,
+        .Err(e) => !(e.kind is .NotFound | .NotDir),
+    }
+}
+
+pub fn open(v: Visit) -> Repo needs { std.sys.Fs } fails { Refused } {
+    let path = v.path.clone()
     if path.ends_with("/.git") { fail refuse("expected bare repository") }
     let repo = git.open_bare(path) catch { _ => fail refuse("expected bare repository") }
     if repo.common_dir != repo.git_dir { fail refuse("expected bare repository") }
     let format = repo.object_format() catch { _ => fail refuse("unreadable repository configuration") }
     let objects = git.object.Store.open(repo) catch { _ => fail refuse("unreadable object store") }
-    Repo { id: id.clone(), repo: repo, format: format, objects: objects }
+    Repo { id: v.id.clone(), repo: repo, format: format, objects: objects }
 }
 
 /// The id that `hex` stands for, in the repository's own format.
@@ -671,9 +734,9 @@ pub fn index(st: Store, mut r: Repo, commit: str) -> str
 }
 
 /// Stores a SCIP index that was checked.
-pub fn Store.keep_scip(st: Store, id: str, commit: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Refused } {
+pub fn Store.keep_scip(st: Store, v: Visit, commit: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Refused } {
     let .Some(o) = git.Oid.try_from_hex(commit) else { fail refuse("invalid commit OID") }
-    let wrote = st.disk.with { mut d => try d.write("${d.root}/$id/${o.to_hex()}.scip", bytes) }
+    let wrote = st.disk.with { mut d => try d.write("${d.root}/${v.id}/${o.to_hex()}.scip", bytes) }
     let fits = wrote? catch { _ => fail refuse("cannot write to the cache directory") }
     if !fits { fail refuse("the upload exceeds the disk cache budget") }
 }

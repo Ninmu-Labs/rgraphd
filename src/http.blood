@@ -108,13 +108,31 @@ pub fn read(b: [u8]) -> Read {
     .Bad
 }
 
-/// A whole answer; the connection ends after it.
-pub fn answer(status: str, body: [u8]) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.with_capacity(body.len + 160)
-    out.push_str("HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n")
+@derive(Copy, Eq)
+pub enum Status { Ok, BadRequest, Unauthorized, NotFound, Conflict, TooLarge, Unavailable }
+
+priv fn Status.line(s: Status) -> str {
+    match s {
+        .Ok => "200 OK",
+        .BadRequest => "400 Bad Request",
+        .Unauthorized => "401 Unauthorized",
+        .NotFound => "404 Not Found",
+        .Conflict => "409 Conflict",
+        .TooLarge => "413 Payload Too Large",
+        .Unavailable => "503 Service Unavailable",
+    }
+}
+
+/// A header for `answer`: this holds only now.
+pub const NO_STORE: str = "Cache-Control: no-store\r\n"
+
+/// A whole answer; the connection ends after it. `headers` are more of them, each with its line end.
+pub fn answer(status: Status, body: [u8], headers: str = "") -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(body.len + 192)
+    out.push_str("HTTP/1.1 ${status.line()}\r\nContent-Type: application/json\r\nContent-Length: ${body.len}\r\n${headers}Connection: close\r\n\r\n")
     out.push_bytes(body)
     out
 }
 
 /// An answer with only an error message.
-pub fn refusal(status: str, message: str) -> std.bytes.Bytes { answer(status, "{\"error\":\"$message\"}") }
+pub fn refusal(status: Status, message: str, headers: str = "") -> std.bytes.Bytes { answer(status, "{\"error\":\"$message\"}", headers) }

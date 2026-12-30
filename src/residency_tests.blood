@@ -1,0 +1,105 @@
+/// What Kizuna writes and sends, read to the byte. The locks themselves are tested by `tools/serve.py`.
+namespace rgraphd.residency_tests
+
+priv const ROOT: str = "0f8fad5b-d9cb-469f-a165-70867728950e"
+priv const REPO: str = "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+priv const HOT: str = "{\"v\":1,\"root_id\":\"0f8fad5b-d9cb-469f-a165-70867728950e\",\"repository_id\":\"7c9e6679-7425-40de-944b-e07fc1f90ae7\",\"storage_path\":\"7c/7c9e6679-7425-40de-944b-e07fc1f90ae7.git\",\"residency_epoch\":7,\"state\":\"hot\"}"
+priv const PINS: str = "{\"repo_id\":\"x\",\"root_id\":\"r\",\"instance\":\"i\",\"residency_epoch\":9223372036854775807,\"residency_version\":1}"
+
+priv fn marker(s: str) -> Option<rgraphd.residency.Marker> { rgraphd.residency.marker(std.bytes.of_str(s)) }
+
+priv fn is_nonce(s: str) -> bool { rgraphd.residency.nonce(std.bytes.of_str(s)) is .Some(n) && n.root_id == ROOT && n.nonce == REPO }
+
+/// `none`, `bad`, or the pins.
+priv fn pins(s: str) -> str {
+    let p = rgraphd.residency.pins(std.bytes.of_str(s)) catch { _ => return "bad" }
+    if p is .Some(p) { "${p.root_id} ${p.instance} ${p.epoch} ${p.version}" } else { "none" }
+}
+
+test "a marker is what Kizuna writes and nothing else" {
+    let .Some(m) = marker(HOT) else {
+        assert false
+        return
+    }
+    assert m.root_id == ROOT && m.repository_id == REPO && m.epoch == 7 && m.state == "hot" && m.storage_path == "7c/$REPO.git"
+    for (from, to) in [
+        ("\"v\":1", "\"v\":2"), ("\"v\":1", "\"v\": 1"), (":7,", ":07,"), (":7,", ":0,"), (":7,", ":-7,"), (":7,", ":7.0,"), (":7,", ":9223372036854775808,"),
+        ("\"hot\"", "\"Hot\""), ("\"hot\"", "\"\""), ("\"hot\"}", "\"hot\"}\n"), ("\"hot\"}", "\"hot\""), ("\"hot\"}", "\"hot\",\"x\":\"\"}"),
+        ("0f8fad5b", "0F8FAD5B"), ("root_id", "rootid"), ("7c/7c9e", "../7c9e"), ("7c/7c9e", "/7c9e"), ("7c/7c9e", "7c\\/7c9e"), ("7c/7c9e", "7c/\t7c9e"),
+    ] {
+        assert marker(HOT.replace(from, to)) is .None
+    }
+    assert marker(HOT.replace(":7,", ":9223372036854775807,")) is .Some(_)
+    assert marker("") is .None
+}
+
+test "property: a marker that is read has the same text again, whatever is done to it" {
+    verify.property(seed: 1, trials: 4000) { mut t =>
+        let b: Vec<u8> = []
+        for c in std.bytes.of_str(HOT) { b.push(c) }
+        for _ in 0..t.pick(3) {
+            let at = t.pick(b.len())
+            b[at] = if t.pick(2) == 0 { b[t.pick(b.len())] } else { t.pick(256).to_u8() }
+        }
+        match rgraphd.residency.marker(b) {
+            .Some(m) => std.bytes.eq(std.bytes.of_str(m.text()), b),
+            .None => true,
+        }
+    }
+}
+
+test "the probe's marker has two ids in any order" {
+    assert is_nonce("{\"nonce\":\"$REPO\",\"root_id\":\"$ROOT\"}")
+    assert is_nonce("{\"root_id\":\"$ROOT\",\"nonce\":\"$REPO\"}")
+    for s in [
+        "", "{}", "[]", "{\"root_id\":\"$ROOT\"}", "{\"root_id\":\"$ROOT\",\"nonce\":null}", "{\"root_id\":\"$ROOT\",\"nonce\":\"$REPO\",\"x\":1}",
+        "{\"root_id\":\"$ROOT\",\"nonce\":\"$REPO\"}\n", "{\"root_id\":\"$ROOT\",\"nonce\":\"$REPO\"}{}", "{\"root_id\":\"$ROOT\",\"nonce\":\"$REPO\",\"nonce\":\"$REPO\"}",
+        "{\"root_id\":\"$ROOT\",\"nonce\":\"${REPO.upper()}\"}", "{\"root_id\":\"$ROOT\",\"nonce\":\"00000000-0000-0000-0000-000000000000\"}",
+    ] {
+        assert !is_nonce(s)
+    }
+}
+
+test "pins come all together or not at all" {
+    assert pins(PINS) == "r i 9223372036854775807 1"
+    assert pins(PINS.replace("root_id", "root\\u005fid")) == "r i 9223372036854775807 1"
+    assert pins("{}") == "none"
+    assert pins("{\"repo_id\":\"x\",\"a\":{\"root_id\":null}}") == "none"
+    for (from, to) in [
+        ("\"root_id\":\"r\"", "\"root_id\":null"), ("\"root_id\"", "\"rootid\""), ("\"instance\":\"i\",", ""), ("\"instance\":\"i\"", "\"instance\":5"),
+        ("\"instance\":\"i\"", "\"instance\":\"i\",\"instance\":\"i\""), ("9223372036854775807", "9223372036854775808"), ("9223372036854775807", "0"),
+        ("9223372036854775807", "-1"), ("9223372036854775807", "1.5"), ("9223372036854775807", "\"1\""), ("version\":1}", "version\":null}"),
+    ] {
+        assert pins(PINS.replace(from, to)) == "bad"
+    }
+}
+
+test "property: no bytes make the search for pins fail" {
+    verify.property(seed: 2, trials: 4000) { mut t =>
+        let b: Vec<u8> = []
+        for c in std.bytes.of_str(PINS) { b.push(c) }
+        for _ in 0..1 + t.pick(4) { b[t.pick(b.len())] = t.pick(256).to_u8() }
+        let found = rgraphd.residency.pins(b[0..t.pick(b.len() + 1)]) catch { _ => return true }
+        if found is .Some(p) { p.epoch > 0 && p.epoch <= 9223372036854775807 } else { true }
+    }
+}
+
+priv fn generation(instance: str, epoch: u64) -> rgraphd.residency.Pins {
+    rgraphd.residency.Pins { root_id: ROOT.clone(), instance: instance.clone(), epoch: epoch, version: 1 }
+}
+
+test "names of cached generations" {
+    let name = rgraphd.residency.cache_name(generation("i", 1), REPO)
+    assert name.len() == 34 && rgraphd.disk.valid_name(name) && !rgraphd.disk.valid_id(name)
+    // Another run of the server finds the same files, another epoch doesn't.
+    assert rgraphd.residency.cache_name(generation("j", 1), REPO) == name
+    assert rgraphd.residency.cache_name(generation("i", 2), REPO) != name
+    assert rgraphd.residency.cache_name(generation("i", 1), ROOT) != name
+}
+
+test "places that Kizuna gives to repositories" {
+    assert rgraphd.bare.movable("7c/$REPO.git") is .Some(id) && id == REPO
+    for path in ["$REPO.git", "7c/${REPO.upper()}.git", "7c/$REPO", "7c/$REPO.gix", "a/b/$REPO.git", "team/app.git", ""] {
+        assert rgraphd.bare.movable(path) is .None
+    }
+}

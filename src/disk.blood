@@ -32,6 +32,9 @@ pub fn valid_name(s: str) -> bool {
     true
 }
 
+/// Names that a request may give. Those with `p_` in front are made here, for pinned generations.
+pub fn valid_id(s: str) -> bool { valid_name(s) && !s.starts_with("p_") }
+
 /// A whole object id in hex that isn't all zeros.
 pub fn valid_oid(s: str) -> bool {
     if s.len() != 40 && s.len() != 64 { return false }
