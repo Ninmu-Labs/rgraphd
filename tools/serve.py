@@ -214,10 +214,11 @@ def answers(fmt):
             "impacted_symbols": ["crate::caller::caller", "crate::tests::caller_test::caller_test", "src::math.test::adds", "crate::rust_imports::untouched", "src::imports::untouched"],
             "affected_files": ["src/lib.rs", "src/caller.rs", "tests/caller_test.rs", "src/math.ts", "src/math.test.ts", "src/rust_imports.rs",
                                "src/imports.ts", "src/module-only.ts", "src/barrel.ts", "src/barrel-user.ts"],
-            "affected_targets": ["bare-fixture", "tests/caller_test.rs", "src/math.test.ts", "crate::tests::caller_test::caller_test"],
+            "affected_targets": ["bare-fixture", "src/math.test.ts"],
         }
         for k, v in want.items():
-            check(f"{fmt}: {k}", sorted(v) == r[k], r)
+            check(f"{fmt}: {k}", sorted(v) == sorted(r[k]), r)
+            check(f"{fmt}: {k} are counted", r["totals"][k] == len(v) and r["truncated"][k] is False, r)
         upper = s.post("/v1/index-ref", commit(f.head.upper()))
         check(f"{fmt}: an id in capitals is the same commit", upper[0] == 200 and os.listdir(s.cache + "/fixture").count(f.head + ".csr") == 1, upper)
         code, r = s.post("/v1/impact", ask(f, f.base, f.head, "src/lib.rs", id="cold"))
@@ -271,6 +272,9 @@ def changes():
         oid = f.push({"src/many.ts": many, "src/long.ts": long})
         code, r = s.post("/v1/impact", ask(f, last, oid, "src/many.ts"))
         check("lists end at 512", code == 200 and len(r["changed_symbols"]) == 512 and r["changed_symbols"][0] == "src::many::f0000", r)
+        check("and say so", r["truncated"] == {"changed_symbols": True, "impacted_symbols": False, "affected_files": False, "affected_targets": False}
+              and r["totals"] == {"changed_symbols": 700, "impacted_symbols": 0, "affected_files": 1, "affected_targets": 0}, r)
+        last = distance(f, s, oid)
         code, r = s.post("/v1/impact", ask(f, last, oid, "src/long.ts"))
         check("names end at 512 bytes, between characters", code == 200 and all(500 < len(x.encode()) <= 512 for x in r["changed_symbols"]), r)
         check("refuses 4,097 files, takes 4,096", [s.post("/v1/impact", ask(f, last, oid, *["none.ts"] * n))[0] for n in (4096, 4097)] == [200, 400])
@@ -288,6 +292,41 @@ def changes():
         check("alive after odd files", s.alive())
     finally:
         s.stop()
+
+
+def distance(f, s, last):
+    """Nearest first, limits, and imports of something else with the same name."""
+    chain = "\n".join(f"pub fn {a}() {{ {b}(); }}" for a, b in [("z1", "z0"), ("y2", "z1"), ("x3", "y2"), ("w4", "x3")])
+    files = {
+        "Cargo.toml": '[package]\nname = "root"\n', "src/lib.rs": "pub mod chain;\npub mod user;\npub mod renamed;\npub mod other;\n",
+        "src/chain.rs": "pub fn z0() { }\n" + chain + "\n", "src/user.rs": "use crate::chain::z0;\npub fn uses() { z0(); }\n",
+        "src/renamed.rs": "use crate::chain::z0 as zero;\npub fn renames() { zero(); }\n", "src/other.rs": "use std::other::z0;\npub fn unrelated() { }\n",
+        "sub/Cargo.toml": '[package]\nname = "sub"\n', "sub/src/lib.rs": "use elsewhere::z0;\npub fn apart() { }\n",
+        "tool.go": 'package tool\n\nimport "z0"\n\nfunc Tool() { z0.Run() }\n', "tool.py": "from elsewhere import z0\n\ndef tool():\n    pass\n",
+        "good.py": "def z0():\n    return 1\n", "test_good.py": "from good import z0\n\ndef test_z0():\n    pass\n",
+    }
+    one = f.push(files)
+    two = f.push({"src/chain.rs": files["src/chain.rs"].replace("z0() { }", "z0() { let _ = 1; }")})
+    q = ask(f, one, two, "src/chain.rs")
+    near = lambda r: [x.rsplit("::", 1)[1] for x in r["impacted_symbols"]]
+    code, r = s.post("/v1/impact", q)
+    check("the nearest come first", code == 200 and near(r) == ["z1", "renames", "uses", "y2", "x3", "w4"], r)
+    check("the same name from elsewhere is something else", sorted(r["affected_files"]) == ["src/chain.rs", "src/renamed.rs", "src/user.rs"] and r["affected_targets"] == ["root"], r)
+    for depth, want in [(0, 0), (1, 3), (2, 4), (3, 5), (4, 6), (4294967295, 6)]:
+        code, r = s.post("/v1/impact", {**q, "max_depth": depth})
+        cut = want < 6
+        check(f"at most {depth} steps", code == 200 and len(near(r)) == want and r["totals"]["impacted_symbols"] == want
+              and r["truncated"] == {"changed_symbols": False, "impacted_symbols": cut, "affected_files": cut, "affected_targets": cut}, r)
+    code, r = s.post("/v1/impact", {**q, "limit": 2})
+    check("at most 2 entries", near(r) == ["z1", "renames"] and r["totals"]["impacted_symbols"] == 6 and r["truncated"]["impacted_symbols"]
+          and r["affected_files"][0] == "src/chain.rs" and not r["truncated"]["affected_targets"], r)
+    check("a limit of exactly as many cuts nothing", s.post("/v1/impact", {**q, "limit": 6})[1]["truncated"]["impacted_symbols"] is False)
+    check("refuses odd limits", all(s.post("/v1/impact", {**q, **x})[0] == 400 for x in ({"limit": 0}, {"limit": 513}, {"limit": -1}, {"limit": "2"}, {"max_depth": -1}, {"max_depth": 4294967296})))
+    check("null is no limit", s.post("/v1/impact", {**q, "limit": None, "max_depth": None})[0] == 200)
+    three = f.push({"good.py": "def z0():\n    return 2\n"})
+    code, r = s.post("/v1/impact", ask(f, two, three, "good.py"))
+    check("Python's imports, and a test file outside of packages", r["affected_files"] == ["good.py", "test_good.py"] and r["affected_targets"] == ["test_good.py"], r)
+    return three
 
 
 def uploads():

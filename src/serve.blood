@@ -317,7 +317,7 @@ priv fn allowed(want: [u8; 32], given: Option<Vec<u8>>) -> bool {
 // ---------------------------------------------------------------------------------------------
 
 @derive(std.Json) struct CommitAsk { repo_id: str, storage_path: str, commit_oid: str }
-@derive(std.Json) struct ImpactAsk { repo_id: str, storage_path: str, base_oid: str, head_oid: str, changed_files: Vec<str> }
+@derive(std.Json) struct ImpactAsk { repo_id: str, storage_path: str, base_oid: str, head_oid: str, changed_files: Vec<str>, max_depth: Option<u32>, limit: Option<u64> }
 @derive(std.Json) struct HunksAsk { repo_id: str, storage_path: str, commit_oid: str, file_path: str, hunks: Vec<rgraphd.bare.Hunk> }
 @derive(std.Json) struct ScipAsk { repo_id: str, commit_oid: str, scip_base64: str }
 
@@ -344,8 +344,10 @@ fn answer(store: rgraphd.bare.Store, path: str, body: [u8]) -> std.bytes.Bytes
         "/v1/impact" => {
             let a = decode<ImpactAsk>(body)?
             if a.changed_files.len() > 4096 { fail refused("too many changed files") }
+            let limit = a.limit ?? rgraphd.bare.MOST_ITEMS
+            if limit == 0 || limit > rgraphd.bare.MOST_ITEMS { fail refused("limit out of range") }
             let r = store.open(a.repo_id, a.storage_path)?
-            let fields = rgraphd.bare.impact(store, mut r, a.base_oid, a.head_oid, a.changed_files)?
+            let fields = rgraphd.bare.impact(store, mut r, a.base_oid, a.head_oid, a.changed_files, a.max_depth ?? 0xFFFFFFFF, limit)?
             text(mut out, "{", "repo_id", a.repo_id)
             text(mut out, ",", "head_oid", a.head_oid)
             out.push_str(",\"elapsed_ms\":${(std.sys.Clock.now() - began) / 1000000},")

@@ -1026,3 +1026,40 @@ pub fn Linker.link(mut l: Linker, facts: [rgraphd.facts.Facts], facts_of: [u32],
     }
     edges
 }
+
+/// Which names files import from which others: the name, the file that has it, and the file that
+/// imports it. What comes from another project isn't in here.
+pub fn Linker.imported(mut l: Linker, facts: [rgraphd.facts.Facts], facts_of: [u32]) -> Vec<(u32, u32, u32)> {
+    let out: Vec<(u32, u32, u32)> = []
+    for i in 0..facts_of.len {
+        if facts_of[i] == NONE { continue }
+        let f = facts[facts_of[i].to_u64()]
+        let by = i.to_u32()
+        l.enter(by, f)
+        for m in 0..f.imports.len() {
+            let import = l.first_import[i] + m.to_u32()
+            for k in f.imports[m].names_lo.to_u64()..f.imports[m].names_hi.to_u64() {
+                let id = l.id_of(f.str(f.names[k]))
+                if id == NONE { continue }
+                let to = l.import_file[import.to_u64()]
+                if l.langs[i] == rgraphd.grammar.RUST && to != NONE {
+                    let s = l.visible(to, l.pool.get(id), ANY, 4)
+                    if s == OUTSIDE { continue }
+                    if s != NONE {
+                        if l.files[s.to_u64()] != by { out.push((id, l.files[s.to_u64()], by)) }
+                        continue
+                    }
+                }
+                // Every file it can mean. When the crate's own module isn't found, that is any with the name.
+                let lost = to == NONE && l.import_near[import.to_u64()]
+                let c = l.by_name.first[id.to_u64()]
+                while c != NONE {
+                    let from = l.files[c.to_u64()]
+                    c = l.by_name.next[c.to_u64()]
+                    if from != by && related(l.langs[i], l.langs[from.to_u64()]) && (lost || l.fits(import, from) > 0) { out.push((id, from, by)) }
+                }
+            }
+        }
+    }
+    out
+}

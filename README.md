@@ -60,14 +60,19 @@ It runs as user 10001, who has to be able to read the repositories and the token
 |---|---|---|
 | `GET /healthz` | none, and no token | `status` |
 | `POST /v1/index-ref` | `repo_id`, `storage_path`, `commit_oid` | `nodes`, `edges`, `files_indexed`, `parse_ms` |
-| `POST /v1/impact` | `repo_id`, `storage_path`, `base_oid`, `head_oid`, `changed_files` | `changed_symbols`, `impacted_symbols`, `affected_files`, `affected_targets` |
+| `POST /v1/impact` | `repo_id`, `storage_path`, `base_oid`, `head_oid`, `changed_files` | `changed_symbols`, `impacted_symbols`, `affected_files`, `affected_targets`, `truncated`, `totals` |
 | `POST /v1/hunk-symbols` | `repo_id`, `storage_path`, `commit_oid`, `file_path`, `hunks` | `mappings`: for each hunk its `symbols` and `ast_hunk_sha256`, which stays the same when the code only moves |
 | `POST /v1/ingest-scip` | `repo_id`, `commit_oid`, `scip_base64` | `documents`, `symbols`; the index is checked and kept, and not used in answers yet |
 
 `storage_path` is relative to the directory of repositories and can't leave it. Commit ids are whole,
-SHA-1 or SHA-256; the empty tree works as a base. Each list in an answer ends at 512 entries, which
-an impact on code that much depends on does reach. Errors are `{"error": …}` with status 400, 401,
-404, 413, or 503 when all threads are busy and as many requests wait.
+SHA-1 or SHA-256; the empty tree works as a base.
+
+`impact` puts what is nearest to the change first. Each list ends at 512 entries, or at `limit` if the
+request has one; `truncated` says for each list whether there is more, and `totals` how many there are.
+With `max_depth` it only goes that many steps from the change, and `totals` counts what it found up to
+there. `affected_targets` has the Cargo packages of affected Rust files, and test files that are in none.
+
+Errors are `{"error": …}` with status 400, 401, 404, 413, or 503 when all threads are busy and as many requests wait.
 
 On two of the private repositories below, a first `index-ref` takes 1.9 s and 2.0 s (Rust version:
 4.8 s and 5.6 s), and memory peaks at 79 MB and 134 MB (97 MB and 241 MB). Medians of three runs.
@@ -185,9 +190,9 @@ names.
   and current instead of peak memory.
 - `find_files` uses Blood's glob rules.
 - `serve-bare` follows an import only to files that import that name from where it is defined. The
-  Rust version also names files where only something else has that name, and can list just a part of
-  a file that does import it. What changed, the hashes of hunks and the format are the same. It
-  builds its cache again once when you switch, and keeps uploads.
+  Rust version also names files where only something else has that name. The order of lists,
+  `affected_targets`, `truncated` and `totals` are new here. What changed and the hashes of hunks are the
+  same. It builds its cache again once when you switch, and keeps uploads.
 - Repositories have to be tracked again when you come from the Rust version. Its `store.redb` and
   `tantivy` in the same directory are not used and can be deleted.
 
