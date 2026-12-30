@@ -119,6 +119,13 @@ pub fn open(v: Visit) -> Repo needs { std.sys.Fs, std.os.Libc, rgraphd.residency
         let repo = git.open_bare(rgraphd.residency.INSIDE) catch { _ => fail refuse("expected bare repository") }
         if repo.common_dir != repo.git_dir { fail refuse("expected bare repository") }
         let format = repo.object_format() catch { _ => fail refuse("unreadable repository configuration") }
+        for alt in ["objects/info/alternates", "objects/info/http-alternates"] {
+            let r = try std.sys.Fs.stat("${rgraphd.residency.INSIDE}/$alt")
+            match r {
+                .Err(e) if e.kind is .NotFound => (),
+                _ => fail refuse("repository has alternates"),
+            }
+        }
         let objects = git.object.Store.open(repo) catch { _ => fail refuse("unreadable object store") }
         Repo { id: v.id.clone(), dir: dir, repo: repo, format: format, objects: objects }
     }

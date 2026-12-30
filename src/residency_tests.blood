@@ -227,12 +227,12 @@ priv fn swap_back(dir: str, name: str) needs { std.sys.Fs } fails { std.sys.IoEr
     std.sys.Fs.rename("$dir/$name.away", "$dir/$name")?
 }
 
-/// Whether a repository opens that gets alternates after it was checked.
-priv fn borrows(st: rgraphd.bare.Store, dir: str) -> bool needs { std.sys.Fs, std.os.Libc, rgraphd.residency.C } fails { std.sys.IoError, rgraphd.bare.Refused } {
+/// Whether a repository opens that gets an alternates file after it was checked.
+priv fn borrows(st: rgraphd.bare.Store, dir: str, file: str) -> bool needs { std.sys.Fs, std.os.Libc, rgraphd.residency.C } fails { std.sys.IoError, rgraphd.bare.Refused } {
     std.sys.Fs.make_dir_all("$dir/objects/info")?
     let visit = st.enter("x", PLACE, .None)?
     defer st.leave(move visit)
-    std.sys.Fs.write("$dir/objects/info/alternates", std.bytes.of_str("/nowhere\n"))?
+    std.sys.Fs.write("$dir/objects/info/$file", std.bytes.of_str("/nowhere\n"))?
     let _ = rgraphd.bare.open(visit) catch { _ => return false }
     true
 }
@@ -283,11 +283,13 @@ test "a request reads the directory that was checked, whatever is swapped after 
             swap_back(dir, name)?
         }
 
-        // Alternates that come after the check.
-        assert !borrows(st, dir)?
-        assert !reads(st, commit, "", "", dir)?
-        std.sys.Fs.remove("$dir/objects/info/alternates")?
-        assert reads(st, commit, "", "", dir)?
+        // Alternates that come after the check (both alternates and http-alternates).
+        for file in ["alternates", "http-alternates"] {
+            assert !borrows(st, dir, file)?
+            assert !reads(st, commit, "", "", dir)?
+            std.sys.Fs.remove("$dir/objects/info/$file")?
+            assert reads(st, commit, "", "", dir)?
+        }
     }
 }
 
@@ -312,5 +314,19 @@ test "paths that leave the repository's directory" {
             assert opens("/repository/comm", .Read) && !opens("/repository/comm", .ReadWrite)
             assert (try std.sys.Fs.read("/repository/status")) is .Err(_)
         }
+    }
+}
+
+test "component-walking fallback fails closed on Linux when mount IDs are unavailable" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host, std.os.Libc, rgraphd.residency.C } {
+        let fd = std.os.open("/proc/self", std.os.O_RDONLY | std.os.o_directory(), 0)?
+        defer std.sys.Fs.close_quiet(move fd)
+        // With mount IDs available, fallback walk opens same-mount entry.
+        let ok = std.os.from_raw(rgraphd.residency.C.open_beneath_walk(fd.borrow().raw_fd(), std.bytes.of_str("comm"), 0, 0, 1)?)
+        std.sys.Fs.close_quiet(move ok)
+        // Without mount IDs on Linux, fallback walk must fail closed with EXDEV.
+        let denied = try rgraphd.residency.C.open_beneath_walk(fd.borrow().raw_fd(), std.bytes.of_str("comm"), 0, 0, 0)
+        assert denied is .Err(std.os.Errno { code }) && code == std.os.EXDEV
     }
 }

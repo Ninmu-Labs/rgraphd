@@ -13,6 +13,7 @@ pub shareable extern service C {
     fn is_local_fs(fd: i32) -> i32 fails { std.os.Errno } = "rg_is_local_fs"
     fn mount_id(fd: i32, @ptr mut out: [u64]) -> i32 fails { std.os.Errno } = "rg_mount_id"
     fn open_beneath(dir: i32, path: [u8], flags: i32, cross: i32) -> i32 fails { std.os.Errno } = "rg_open_beneath"
+    fn open_beneath_walk(dir: i32, path: [u8], flags: i32, cross: i32, allow_mount_id: i32) -> i32 fails { std.os.Errno } = "rg_open_beneath_walk"
     fn is_entry(dir: i32, name: [u8], fd: i32) -> i32 fails { std.os.Errno } = "rg_is_entry"
 }
 
@@ -87,10 +88,12 @@ priv fn mount(fd: std.os.BorrowedFd) -> (u64, u64) needs { std.os.Libc, C } fail
     (std.sys.stat_dev(fd.fstat()?), id[0])
 }
 
-/// The same where nothing depends on locks: a system that doesn't number its mounts is good enough there.
+/// Device and mount identity. On Linux, fail closed if mount IDs are unavailable so a same-device
+/// bind mount can never pass as the same mount.
 priv fn place(fd: std.os.BorrowedFd) -> (u64, u64) needs { std.os.Libc, C } fails { rgraphd.bare.Refused } {
+    let is_linux = std.os.target() is .Linux
     try { mount(fd)? } catch {
-        std.os.Errno { code } if code == std.os.ENOTSUP => try { (std.sys.stat_dev(fd.fstat()?), 0) } catch { std.os.Errno { code } => fail unavailable("cannot tell the device: error $code") },
+        std.os.Errno { code } if code == std.os.ENOTSUP && !is_linux => try { (std.sys.stat_dev(fd.fstat()?), 0) } catch { std.os.Errno { code } => fail unavailable("cannot tell the device: error $code") },
         std.os.Errno { code } => fail unavailable("cannot tell the mount: error $code"),
     }
 }
@@ -489,8 +492,8 @@ priv fn relative(path: str) -> str fails { std.sys.IoError } {
 priv fn inside(dir: i32, path: str, flags: i32) -> i32 needs { std.sys.Fs, C } fails { std.sys.IoError } {
     let rest = relative(path)?
     let raw = C.open_beneath(dir, std.bytes.of_str(rest), flags, 0) catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
-    if rest == "objects/info/alternates" {
-        // `Roots.tree` found none. The Git package would go on with the objects of another repository.
+    if rest == "objects/info/alternates" || rest == "objects/info/http-alternates" {
+        // `Roots.tree` found none. Reject any late-appearing alternates file.
         std.sys.Fs.close_quiet(std.os.from_raw(raw))
         fail std.sys.io(.Denied, path)
     }

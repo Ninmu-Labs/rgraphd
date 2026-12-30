@@ -74,29 +74,37 @@ static int text_of(const uint8_t *path, size_t len, char out[PATH_MAX]) {
   return -1;
 }
 
-static int same_mount(int32_t a, int32_t b) {
-  uint64_t m, n;
-  if (rg_mount_id(a, &m) == 0 && rg_mount_id(b, &n) == 0) return m == n;
+static int same_mount(int32_t a, int32_t b, int32_t allow_mount_id) {
   struct stat s, t;
-  return fstat(a, &s) == 0 && fstat(b, &t) == 0 && s.st_dev == t.st_dev;
+  if (fstat(a, &s) != 0 || fstat(b, &t) != 0 || s.st_dev != t.st_dev) return 0;
+#ifdef __linux__
+  uint64_t m, n;
+  if (!allow_mount_id || rg_mount_id(a, &m) != 0 || rg_mount_id(b, &n) != 0) return 0;
+  return m == n;
+#else
+  (void)allow_mount_id;
+  return 1;
+#endif
 }
 
-// Opens the path in bytes beneath dir to read it. No part of it may be a link, and unless cross is 1 none may be on
-// another mount. It is relative, without "..". The descriptor, or -1 with errno: ELOOP or ENOTDIR for a
-// link, EXDEV for a mount.
-int32_t rg_open_beneath(int32_t dir, const uint8_t *bytes, size_t len, int32_t flags, int32_t cross) {
+static int32_t open_beneath_impl(int32_t dir, const uint8_t *bytes, size_t len, int32_t flags, int32_t cross,
+                                 int32_t allow_openat2, int32_t allow_mount_id) {
   char whole[PATH_MAX];
   if (text_of(bytes, len, whole) != 0) return -1;
   const char *path = whole;
   flags |= O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
 #ifdef __linux__
-  // openat2(2) and its struct open_how, which older headers don't have. The kernel checks every part itself.
-  struct { uint64_t flags, mode, resolve; } how = {(uint32_t)flags, 0, 0x08 /* BENEATH */ | 0x04 /* NO_SYMLINKS */ | 0x02 /* NO_MAGICLINKS */};
-  if (!cross) how.resolve |= 0x01; // NO_XDEV
-  long got;
-  do got = syscall(437, dir, path, &how, sizeof how);
-  while (got < 0 && errno == EINTR);
-  if (got >= 0 || (errno != ENOSYS && errno != EPERM)) return (int32_t)got;
+  if (allow_openat2) {
+    // openat2(2) and its struct open_how, which older headers don't have. The kernel checks every part itself.
+    struct { uint64_t flags, mode, resolve; } how = {(uint32_t)flags, 0, 0x08 /* BENEATH */ | 0x04 /* NO_SYMLINKS */ | 0x02 /* NO_MAGICLINKS */};
+    if (!cross) how.resolve |= 0x01; // NO_XDEV
+    long got;
+    do got = syscall(437, dir, path, &how, sizeof how);
+    while (got < 0 && errno == EINTR);
+    if (got >= 0 || (errno != ENOSYS && errno != EPERM)) return (int32_t)got;
+  }
+#else
+  (void)allow_openat2;
 #endif
   // The same by hand, one part at a time, where that call doesn't exist or a container's filter refuses it.
   for (int32_t at = dir;;) {
@@ -111,7 +119,7 @@ int32_t rg_open_beneath(int32_t dir, const uint8_t *bytes, size_t len, int32_t f
       if (strcmp(name, "..") == 0) errno = EXDEV;
       else next = openat(at, name, last ? flags : O_PATH | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     }
-    if (next >= 0 && !cross && !same_mount(dir, next)) {
+    if (next >= 0 && !cross && !same_mount(dir, next, allow_mount_id)) {
       close(next);
       next = -1;
       errno = EXDEV;
@@ -123,6 +131,19 @@ int32_t rg_open_beneath(int32_t dir, const uint8_t *bytes, size_t len, int32_t f
     at = next;
     path += n + 1;
   }
+}
+
+// Opens the path in bytes beneath dir to read it. No part of it may be a link, and unless cross is 1 none may be on
+// another mount. It is relative, without "..". The descriptor, or -1 with errno: ELOOP or ENOTDIR for a
+// link, EXDEV for a mount.
+int32_t rg_open_beneath(int32_t dir, const uint8_t *bytes, size_t len, int32_t flags, int32_t cross) {
+  return open_beneath_impl(dir, bytes, len, flags, cross, 1, 1);
+}
+
+// Exercises the component-walking fallback directly in tests, with or without mount IDs.
+int32_t rg_open_beneath_walk(int32_t dir, const uint8_t *bytes, size_t len, int32_t flags, int32_t cross,
+                             int32_t allow_mount_id) {
+  return open_beneath_impl(dir, bytes, len, flags, cross, 0, allow_mount_id);
 }
 
 // 1 if the name in bytes in dir is the very file that is open as fd, 0 if it is another one by now, -1 with errno.
