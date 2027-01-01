@@ -11,6 +11,8 @@ pub const MAX_CLUSTER_BYTES: u64 = 131072
 pub const MAX_CLUSTERS: u64 = 16
 priv const DEFAULT_EST_BYTES: u64 = 4096
 priv const MAX_FILE_EST_BYTES: u64 = 262144
+/// Cumulative bounded pack-probe budget across all changed files in `/v1/review-plan`.
+priv const PLAN_PROBE_BUDGET: u64 = 4194304
 
 @derive(std.Json)
 pub struct PlanAsk {
@@ -65,17 +67,19 @@ priv fn format_cluster_id(idx: u64) -> str {
     if n < 10 { "c0$n" } else { "c$n" }
 }
 
-priv fn estimate_file_bytes(mut r: rgraphd.bare.Repo, base_tree: Option<git.Oid>, head_tree: git.Oid, path: str) -> u64
+priv fn estimate_file_bytes(
+    mut r: rgraphd.bare.Repo, base_tree: Option<git.Oid>, head_tree: git.Oid, path: str, mut probe_budget: u64,
+) -> u64
     needs { std.sys.Fs, std.os.Libc, rgraphd.residency.C } fails { rgraphd.bare.Refused } {
     let a: u64 = 0
     if base_tree is .Some(bt) {
         if r.tree_entry(bt, path)? is .Some(e) && e.kind is .File {
-            a = r.blob_header_size(e.oid) ?? DEFAULT_EST_BYTES
+            a = r.blob_header_size(e.oid, MAX_FILE_EST_BYTES, mut probe_budget) ?? DEFAULT_EST_BYTES
         }
     }
     let b: u64 = 0
     if r.tree_entry(head_tree, path)? is .Some(e) && e.kind is .File {
-        b = r.blob_header_size(e.oid) ?? DEFAULT_EST_BYTES
+        b = r.blob_header_size(e.oid, MAX_FILE_EST_BYTES, mut probe_budget) ?? DEFAULT_EST_BYTES
     }
     let est = std.num.max(a, b)
     if est == 0 { DEFAULT_EST_BYTES } else { std.num.min(est, MAX_FILE_EST_BYTES) }
@@ -150,9 +154,10 @@ pub fn handle(
     let n = files.len()
     let est: Vec<u64> = []
     let index_of: Map<str, u64> = Map.new()
+    let probe_budget = PLAN_PROBE_BUDGET
     for i in 0..n {
         index_of.insert(files[i].clone(), i)
-        est.push(estimate_file_bytes(mut r, merge_base_tree, head_tree, files[i])?)
+        est.push(estimate_file_bytes(mut r, merge_base_tree, head_tree, files[i], mut probe_budget)?)
     }
 
     // Union-find initialized to each file.

@@ -48,7 +48,7 @@ pub fn Store.close(move st: Store) {
 pub linear struct Visit { id: str, path: str, pass: rgraphd.residency.Pass }
 
 /// A repository that is open for one request. `dir` is the descriptor that its `Visit` holds.
-pub struct Repo { pub id: str, dir: i32, repo: git.Repo, format: git.ObjectFormat, objects: git.object.Store }
+pub struct Repo { pub id: str, dir: i32, repo: git.Repo, format: git.ObjectFormat, objects: git.object.Store, packs: Option<git.pack.Set> }
 
 /// A graph that is being read.
 pub linear struct Held { pub s: rgraphd.snap.Snapshot, priv pin: u64 }
@@ -143,8 +143,14 @@ pub fn open(v: Visit) -> Repo needs { std.sys.Fs, std.os.Libc, rgraphd.residency
             }
         }
         let objects = git.object.Store.open(repo) catch { _ => fail refuse("unreadable object store") }
-        Repo { id: v.id.clone(), dir: dir, repo: repo, format: format, objects: objects }
+        Repo { id: v.id.clone(), dir: dir, repo: repo, format: format, objects: objects, packs: .None }
     }
+}
+
+priv fn Repo.ensure_packs(mut r: Repo) needs { std.sys.Fs } fails { Refused } {
+    if r.packs is .Some(_) { return }
+    let ps = git.pack.Set.open_dir(r.format, r.repo.packs_dir()) catch { _ => fail refuse("unreadable pack store") }
+    r.packs = .Some(ps)
 }
 
 /// The id that `hex` stands for, in the repository's own format.
@@ -195,10 +201,44 @@ pub fn Repo.tree_entry(mut r: Repo, tree: git.Oid, path: str) -> Option<TreeEntr
     }
 }
 
-/// Pre-inflation bounded header size of a blob object, or `.None` if unreadable/non-blob.
-pub fn Repo.blob_header_size(mut r: Repo, oid: git.Oid) -> Option<u64>
+/// Pre-inflation bounded header size of a blob object, or `.None` if unreadable/non-blob/budget exhausted.
+/// Bounds both packed (including delta chains) and loose objects to `max_bytes` and decrements `probe_budget`.
+pub fn Repo.blob_header_size(mut r: Repo, oid: git.Oid, max_bytes: u64, mut probe_budget: u64) -> Option<u64>
     needs { std.sys.Fs, std.os.Libc, rgraphd.residency.C } {
+    if probe_budget == 0 { return .None }
     provide { rgraphd.residency.Within(r.dir) } {
+        r.ensure_packs() catch { _ => return .None }
+        if std.mem.take(mut r.packs) is .Some(ps) {
+            let found = ps.locate(oid) is .Some(_)
+            if found {
+                let cap = std.num.min(max_bytes, probe_budget)
+                ps.max_object_bytes = cap
+                ps.max_delta_depth = 16
+                let over = false
+                let over_sz: u64 = 0
+                let bad = false
+                let (kind, size) = ps.read_header(oid) catch {
+                    git.Error.ObjectTooLarge { size } => {
+                        over = true
+                        over_sz = size
+                        (git.ObjectKind.Blob, size)
+                    },
+                    _ => {
+                        bad = true
+                        (git.ObjectKind.Blob, 0u64)
+                    },
+                }
+                r.packs = .Some(ps)
+                if over {
+                    probe_budget = if probe_budget > cap { probe_budget - cap } else { 0 }
+                    return .Some(std.num.min(over_sz, max_bytes))
+                }
+                if bad { return .None }
+                probe_budget = if probe_budget > size { probe_budget - size } else { 0 }
+                return if kind is git.ObjectKind.Blob { .Some(size) } else { .None }
+            }
+            r.packs = .Some(ps)
+        }
         let hdr = r.objects.read_header(oid) catch { _ => return .None }
         if hdr.kind is git.ObjectKind.Blob { .Some(hdr.size) } else { .None }
     }
@@ -211,10 +251,41 @@ pub enum BlobRead {
 }
 
 /// Reads a blob only if its pre-inflation header size AND inflated bytes are <= `max_bytes`.
-/// Checks `read_header(oid)` before inflating and caps `max_object_bytes` during inflation.
+/// Enforces `max_bytes` on BOTH packed objects (including OFS_DELTA / REF_DELTA chains via a bounded
+/// `git.pack.Set`) and loose objects (via `read_header` + `max_object_bytes`) before allocating/inflating.
 pub fn Repo.read_blob_limited(mut r: Repo, oid: git.Oid, max_bytes: u64) -> BlobRead
     needs { std.sys.Fs, std.os.Libc, rgraphd.residency.C } fails { Refused } {
     provide { rgraphd.residency.Within(r.dir) } {
+        r.ensure_packs()?
+        // Packed path: cap `packs.max_object_bytes = max_bytes` so non-delta AND delta objects fail
+        // immediately with `ObjectTooLarge` before inflating/applying deltas past `max_bytes`.
+        if std.mem.take(mut r.packs) is .Some(ps) {
+            if ps.locate(oid) is .Some(_) {
+                ps.max_object_bytes = max_bytes
+                let oversized = false
+                let over_size: u64 = 0
+                let failed = false
+                let raw = ps.read(oid) catch {
+                    git.Error.ObjectTooLarge { size } => {
+                        oversized = true
+                        over_size = size
+                        git.pack.RawObject { kind: git.ObjectKind.Blob, data: [] }
+                    },
+                    _ => {
+                        failed = true
+                        git.pack.RawObject { kind: git.ObjectKind.Blob, data: [] }
+                    },
+                }
+                r.packs = .Some(ps)
+                if failed { fail refuse("unreadable file content") }
+                if oversized { return .Oversized { size: over_size } }
+                if !(raw.kind is git.ObjectKind.Blob) { fail refuse("object is not a blob") }
+                if raw.data.len() > max_bytes { return .Oversized { size: raw.data.len() } }
+                return .Ok { bytes: raw.data }
+            }
+            r.packs = .Some(ps)
+        }
+        // Loose path: check 64-byte header prefix first, then cap `max_object_bytes` during inflation.
         let hdr = r.objects.read_header(oid) catch {
             git.Error.ObjectTooLarge { size } => return .Oversized { size: size },
             _ => fail refuse("unreadable file content"),
@@ -275,27 +346,37 @@ pub enum BuildBgResult {
     Failed { why: str }
 }
 
-/// Builds a commit graph in the background, yielding briefly when foreground `/v1/impact` builds are waiting.
-pub fn Store.build_background(st: Store, mut r: Repo, commit: git.Oid) -> BuildBgResult
-    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc, rgraphd.residency.C, rgraphd.ts.C, rgraphd.ts.Mem } {
+/// Waits until no foreground `/v1/impact` builds are active AND acquires 1 build permit from `st.builds`,
+/// BEFORE the background worker acquires any residency pin. Returns `false` if the queue was closed.
+priv fn Store.wait_for_bg_build_slot(st: Store, q: IndexQueue) -> bool needs { std.sys.Clock } {
+    while true {
+        if q.is_closed() { return false }
+        if st.fg_builds.load(.SeqCst) == 0 && st.builds.try_acquire(1) {
+            // Double-check foreground demand after acquiring so foreground builds always win.
+            if st.fg_builds.load(.SeqCst) == 0 { return true }
+            st.builds.release(1)
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+/// Builds a commit graph in the background while the caller ALREADY holds 1 `st.builds` permit.
+priv fn Store.build_background_held(st: Store, mut r: Repo, commit: git.Oid) -> BuildBgResult
+    needs { std.sys.Fs, std.tasks.Tasks, std.os.Libc, rgraphd.residency.C, rgraphd.ts.C, rgraphd.ts.Mem } {
     let path = "${st.disk.with { mut d => d.root.clone() }}/${r.id}/${commit.to_hex()}.csr"
     if st.read(path, r.id) is .Some(h) {
         st.release(move h)
         return .AlreadyCached
     }
     let tree = r.tree(commit) catch { e => return .Failed { why: e.why } }
-    // Yield briefly so synchronous `/v1/impact` builds take priority on `st.builds`.
-    for _ in 0..50u64 {
-        if st.fg_builds.load(.SeqCst) == 0 { break }
-        std.sys.Clock.sleep(std.time.millis(5))
-    }
     let turn = std.hash.wyhash(std.bytes.of_str(r.id), 0) % TURNS
     st.turns[turn].with_permit(1) {
         if st.read(path, r.id) is .Some(h) {
             st.release(move h)
             return .AlreadyCached
         }
-        let done = st.builds.with_permit(1) { try st.build_inner(mut r, commit, tree, path) }
+        let done = try st.build_inner(mut r, commit, tree, path)
         rgraphd.ts.Mem.trim()
         match done {
             .Ok(.Pinned { id }) => {
@@ -951,6 +1032,10 @@ pub fn IndexQueue.destroy(move q: IndexQueue) {
     let _ = std.sync.Mutex.into_inner(move state)
 }
 
+pub fn IndexQueue.is_closed(q: IndexQueue) -> bool {
+    q.state.with { mut s => s.closed }
+}
+
 pub fn IndexQueue.is_capacity_exceeded(q: IndexQueue, key: str) -> bool {
     q.state.with { mut s => s.capacity_exceeded.contains(key) }
 }
@@ -996,8 +1081,8 @@ pub fn run_indexer(store: Store, q: IndexQueue)
             }
             continue
         }
-        // Re-acquire fresh residency pins right before building (never held while queued).
-        let cap_hit = run_bg_job(store, job)
+        // Wait for foreground builds to finish and acquire a build slot BEFORE acquiring residency pins.
+        let cap_hit = run_bg_job(store, q, job)
         q.state.with { mut s =>
             if cap_hit {
                 if s.capacity_exceeded.len() >= MAX_CAP_EXCEEDED { s.capacity_exceeded = Set.new() }
@@ -1008,8 +1093,10 @@ pub fn run_indexer(store: Store, q: IndexQueue)
     }
 }
 
-priv fn run_bg_job(store: Store, job: IndexJob) -> bool
+priv fn run_bg_job(store: Store, q: IndexQueue, job: IndexJob) -> bool
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc, rgraphd.residency.C, rgraphd.ts.C, rgraphd.ts.Mem } {
+    if !store.wait_for_bg_build_slot(q) { return false }
+    defer store.builds.release(1)
     let visit = store.enter_strict(job.repo_id, job.storage_path, job.pins, job.require_pins) catch { e => {
         std.sys.Stdio.write_err_bytes("serve-bare bg-index ${job.key}: ${e.why}\n") catch { _ => () }
         return false
@@ -1023,7 +1110,7 @@ priv fn run_bg_job(store: Store, job: IndexJob) -> bool
         std.sys.Stdio.write_err_bytes("serve-bare bg-index ${job.key}: ${e.why}\n") catch { _ => () }
         return false
     } }
-    match store.build_background(mut r, oid) {
+    match store.build_background_held(mut r, oid) {
         .Built | .AlreadyCached => false,
         .CapacityExceeded => {
             std.sys.Stdio.write_err_bytes("serve-bare bg-index ${job.key}: cache capacity exceeded\n") catch { _ => () }

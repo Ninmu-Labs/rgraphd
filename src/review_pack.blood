@@ -90,11 +90,26 @@ priv struct RedactionRec {
     count: u64
 }
 
+priv struct SecretHit {
+    rule: str
+    start_line: u32
+    end_line: u32
+}
+
+priv struct FileRedaction {
+    clean_bytes: Vec<u8>
+    secrets: Vec<SecretHit>
+    bidi_lines: Vec<u32>
+}
+
 priv struct SpannedFile {
     bytes: Vec<u8>
-    starts: Vec<u64>
+    clean_bytes: Vec<u8>
+    clean_starts: Vec<u64>
     lines: u32
     syms: Set<str>
+    secrets: Vec<SecretHit>
+    bidi_lines: Vec<u32>
 }
 
 priv fn refuse(why: str) -> rgraphd.bare.Refused { rgraphd.bare.Refused { why: why.clone() } }
@@ -272,7 +287,10 @@ priv fn secret_at(b: [u8], i: u64) -> (u64, str, str) {
             while j < n && is_token_char(b[j], false, true) { j += 1 }
             if j - (i + 11) >= 20 { return (j, "security/secret-github-pat", "github_pat") }
         }
-        if std.bytes.starts_with(b[i..n], b"ghp_") || std.bytes.starts_with(b[i..n], b"gho_") {
+        if std.bytes.starts_with(b[i..n], b"ghp_") || std.bytes.starts_with(b[i..n], b"gho_")
+            || std.bytes.starts_with(b[i..n], b"ghs_") || std.bytes.starts_with(b[i..n], b"ghu_")
+            || std.bytes.starts_with(b[i..n], b"ghr_")
+        {
             let j = i + 4
             while j < n && is_token_char(b[j], false, true) { j += 1 }
             if j - (i + 4) >= 20 { return (j, "security/secret-github-token", "github_token") }
@@ -371,6 +389,75 @@ pub fn contains_secret(input: str) -> bool {
         i += 1
     }
     false
+}
+
+/// Returns `true` if `input` contains any raw Trojan Source Bidi control codepoint.
+pub fn contains_bidi(input: str) -> bool {
+    let b: [u8] = input
+    let i: u64 = 0
+    while i < b.len {
+        let (blen, _esc) = bidi_at(b, i)
+        if blen > 0 { return true }
+        i += 1
+    }
+    false
+}
+
+/// Visibly escapes all Trojan Source Bidi control codepoints in `input` as `\u{XXXX}`.
+pub fn escape_bidi(input: str) -> str {
+    let b: [u8] = input
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let i: u64 = 0
+    while i < b.len {
+        let (blen, esc) = bidi_at(b, i)
+        if blen > 0 {
+            out.push_str(esc)
+            i += blen
+            continue
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Full-file byte scanner: redacts all secrets (preserving exact 1-for-1 `\n` line count even across
+/// multi-line PEM private keys) and visibly escapes Trojan Source Bidi codepoints. Works on arbitrary
+/// raw bytes including files containing NUL bytes.
+priv fn redact_file_bytes(b: [u8]) -> FileRedaction {
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let secrets: Vec<SecretHit> = []
+    let bidi_lines: Vec<u32> = []
+    let line: u32 = 1
+    let i: u64 = 0
+    while i < b.len {
+        let (end_idx, rule, tag) = secret_at(b, i)
+        if end_idx > i {
+            let start_l = line
+            out.push_str("[REDACTED_SECRET:$tag]")
+            for k in i..end_idx {
+                if b[k] == '\n' {
+                    out.push_byte('\n')
+                    out.push_str("[REDACTED_SECRET:$tag]")
+                    line += 1
+                }
+            }
+            secrets.push(SecretHit { rule: rule, start_line: start_l, end_line: line })
+            i = end_idx
+            continue
+        }
+        let (blen, esc) = bidi_at(b, i)
+        if blen > 0 {
+            bidi_lines.push(line)
+            out.push_str(esc)
+            i += blen
+            continue
+        }
+        if b[i] == '\n' { line += 1 }
+        out.push_byte(b[i])
+        i += 1
+    }
+    FileRedaction { clean_bytes: std.bytes.Bytes.into_vec(move out), secrets: secrets, bidi_lines: bidi_lines }
 }
 
 /// Returns `true` if `path` matches the BYO cloud secret filename denylist.
@@ -507,7 +594,12 @@ priv struct Builder {
 }
 
 priv fn Builder.add_limit(mut b: Builder, msg: str) {
-    if b.seen_limits.insert(msg.clone()) { b.limitations.push(msg.clone()) }
+    let clean = sanitize_text(msg, 1).text
+    if b.seen_limits.insert(clean.clone()) { b.limitations.push(clean) }
+}
+
+priv fn Builder.remaining_blob_budget(b: Builder) -> u64 {
+    if MAX_CLUSTER_BLOB_BYTES > b.cumulative_blobs { MAX_CLUSTER_BLOB_BYTES - b.cumulative_blobs } else { 0 }
 }
 
 priv fn Builder.add_finding(mut b: Builder, severity: str, rule: str, path: str, start_line: u32, end_line: u32, title: str, symbol: str) {
@@ -585,21 +677,31 @@ priv fn load_spanned(
     let ent = r.tree_entry(head_tree, path) catch { _ => return false }
     let .Some(e) = ent else { return false }
     if !(e.kind is .File) { return false }
-    let read = r.read_blob_limited(e.oid, MAX_BLOB_BYTES) catch { _ => return false }
-    let bytes = match move read {
-        .Ok { bytes } => bytes,
-        .Oversized { .. } => {
-            b.add_limit("skipped_oversized_context_file:$path")
-            return false
-        },
-    }
-    if b.cumulative_blobs + bytes.len() > MAX_CLUSTER_BLOB_BYTES {
+    let rem = b.remaining_blob_budget()
+    if rem == 0 {
         b.add_limit("cluster_blob_budget_reached_skipping_1hop_context")
         return false
     }
+    let cap = std.num.min(MAX_BLOB_BYTES, rem)
+    let read = r.read_blob_limited(e.oid, cap) catch { _ => return false }
+    let bytes = match move read {
+        .Ok { bytes } => bytes,
+        .Oversized { size } => {
+            if size > MAX_BLOB_BYTES {
+                let safe_p = b.sanitize_path(path)
+                b.add_limit("skipped_oversized_context_file:$safe_p")
+            } else {
+                b.add_limit("cluster_blob_budget_reached_skipping_1hop_context")
+            }
+            return false
+        },
+    }
     b.cumulative_blobs += bytes.len()
-    let starts = line_starts(bytes.view_of())
-    let lines = if starts.len() > 0 { (starts.len() - 1).to_u32() } else { 0u32 }
+    // Pre-redact the ENTIRE neighbor file BEFORE slicing 20-line snippets so multi-line PEM keys
+    // whose END marker falls past the snippet window are still 100% redacted.
+    let red = redact_file_bytes(bytes.view_of())
+    let clean_starts = line_starts(red.clean_bytes.view_of())
+    let lines = if clean_starts.len() > 0 { (clean_starts.len() - 1).to_u32() } else { 0u32 }
     let syms: Set<str> = Set.new()
     let lang = rgraphd.grammar.lang_of(path)
     if lang != 0 {
@@ -609,13 +711,16 @@ priv fn load_spanned(
             let _ = syms.insert(q)
         }
     }
-    b.spanned_cache.insert(path.clone(), SpannedFile { bytes: move bytes, starts: move starts, lines: lines, syms: move syms })
+    b.spanned_cache.insert(path.clone(), SpannedFile {
+        bytes: move bytes, clean_bytes: move red.clean_bytes, clean_starts: move clean_starts,
+        lines: lines, syms: move syms, secrets: move red.secrets, bidi_lines: move red.bidi_lines,
+    })
     true
 }
 
 priv fn add_neighbor_context(
     mut b: Builder, mut r: rgraphd.bare.Repo, head_tree: git.Oid, mut w: rgraphd.parse.Walker,
-    s: rgraphd.snap.Snapshot, target_nid: u32, call_line: u32, kind: str, mut seen_ctx: Set<str>,
+    s: rgraphd.snap.Snapshot, target_nid: u32, call_line: u32, kind: str, byo_cloud: bool, mut seen_ctx: Set<str>,
 ) needs { std.sys.Fs, std.os.Libc, rgraphd.residency.C, rgraphd.ts.C, rgraphd.ts.Mem } {
     if b.context_count >= MAX_TOTAL_CONTEXT { return }
     let tn = s.node(target_nid)
@@ -623,8 +728,20 @@ priv fn add_neighbor_context(
     let qual = std.text.from_utf8_lossy(s.str(tn.qual))
     let ctx_key = "$kind|$other_path|$qual|${tn.start}"
     if !seen_ctx.insert(ctx_key) { return }
-    if !load_spanned(mut b, mut r, head_tree, mut w, other_path) { return }
     let safe_other = b.sanitize_path(other_path)
+    // Enforce BYO cloud secret filename denylist BEFORE reading or attaching any 1-hop context file.
+    if byo_cloud && is_byo_secret_path(other_path) {
+        b.record_redaction(safe_other, "byo_cloud/secret-filename-denylist")
+        b.add_limit("byo_cloud_redacted_1hop_context:$safe_other")
+        let snip = "[REDACTED_BYO_CLOUD_SECRET_FILE]"
+        b.evidence.push(EvidenceItem {
+            id: "", kind: kind.clone(), path: safe_other, start_line: 1, end_line: 1,
+            origin: "source", snippet: snip, snippet_sha256: sha256_hex(std.bytes.of_str(snip)),
+        })
+        b.context_count += 1
+        return
+    }
+    if !load_spanned(mut b, mut r, head_tree, mut w, other_path) { return }
     let _ = b.sanitize_and_record(qual, safe_other, std.num.max(1u32, tn.start), "symbol")
     let .Some(sf) = b.spanned_cache.get_view(other_path) else { return }
     if sf.lines == 0 { return }
@@ -643,8 +760,26 @@ priv fn add_neighbor_context(
         std.num.min(sl + 4, sf.lines)
     }
     if el - sl + 1 > MAX_SNIPPET_LINES { el = sl + MAX_SNIPPET_LINES - 1 }
-    let raw_snip = extract_lines(sf.bytes.view_of(), sf.starts.view_of(), sl, el)
-    let clean_snip = b.sanitize_and_record(raw_snip, safe_other, sl, qual)
+    // Extract from already full-file-redacted `sf.clean_bytes`!
+    let clean_snip = extract_lines(sf.clean_bytes.view_of(), sf.clean_starts.view_of(), sl, el)
+    // Copy intersecting hits before mutating `b`.
+    let hit_secrets: Vec<(str, u32, u32)> = []
+    for sh in sf.secrets {
+        if sh.start_line <= el && sh.end_line >= sl {
+            hit_secrets.push((sh.rule.clone(), std.num.max(sl, sh.start_line), std.num.min(el, sh.end_line)))
+        }
+    }
+    let hit_bidi: Vec<u32> = []
+    for bl in sf.bidi_lines {
+        if bl >= sl && bl <= el { hit_bidi.push(bl) }
+    }
+    for (rule, h_sl, h_el) in hit_secrets {
+        b.record_redaction(safe_other, rule)
+        b.add_finding("blocker", rule, safe_other, h_sl, h_el, "potential secret detected and redacted ($rule)", qual)
+    }
+    for bl in hit_bidi {
+        b.add_finding("blocker", "security/trojan-source-bidi", safe_other, bl, bl, "Trojan Source bidirectional Unicode control character detected", qual)
+    }
     let snip_sha = sha256_hex(std.bytes.of_str(clean_snip))
     b.evidence.push(EvidenceItem {
         id: "", kind: kind.clone(), path: safe_other, start_line: sl, end_line: el,
@@ -797,6 +932,25 @@ priv fn assign_evidence_ids(mut b: Builder) {
     for i in 0..b.evidence.len() { b.evidence[i].id = format_ev_id(i + 1) }
 }
 
+/// Exact serialized JSON length of one `EvidenceItem` (including comma separator).
+priv fn ev_json_len(ev: EvidenceItem) -> u64 {
+    let tmp = std.bytes.Bytes.new()
+    tmp.push_str(",{\"id\":")
+    std.json.push_str(mut tmp, ev.id)
+    tmp.push_str(",\"kind\":")
+    std.json.push_str(mut tmp, ev.kind)
+    tmp.push_str(",\"path\":")
+    std.json.push_str(mut tmp, ev.path)
+    tmp.push_str(",\"start_line\":${ev.start_line},\"end_line\":${ev.end_line},\"origin\":")
+    std.json.push_str(mut tmp, ev.origin)
+    tmp.push_str(",\"snippet\":")
+    std.json.push_str(mut tmp, ev.snippet)
+    tmp.push_str(",\"snippet_sha256\":")
+    std.json.push_str(mut tmp, ev.snippet_sha256)
+    tmp.push_byte('}')
+    tmp.len()
+}
+
 /// Executes `POST /v1/review-pack`.
 pub fn handle(
     store: rgraphd.bare.Store, indexer: rgraphd.bare.IndexQueue, body: [u8],
@@ -882,41 +1036,56 @@ pub fn handle(
             let new_hex = ""
             if old_ent is .Some(oe) && oe.kind is .Symlink {
                 old_hex = oe.oid.to_hex()
-                match r.read_blob_limited(oe.oid, MAX_SYMLINK_BYTES)? {
+                let rem = b.remaining_blob_budget()
+                if rem == 0 {
+                    return oversized_reply(a.repo_id, a.head_oid, safe_path, "cluster_blob_budget_exceeded", b.cumulative_blobs, MAX_CLUSTER_BLOB_BYTES)
+                }
+                match r.read_blob_limited(oe.oid, std.num.min(MAX_SYMLINK_BYTES, rem))? {
                     .Ok { bytes } => {
-                        if b.cumulative_blobs + bytes.len() > MAX_CLUSTER_BLOB_BYTES {
-                            return oversized_reply(a.repo_id, a.head_oid, safe_path, "cluster_blob_budget_exceeded", b.cumulative_blobs + bytes.len(), MAX_CLUSTER_BLOB_BYTES)
-                        }
                         b.cumulative_blobs += bytes.len()
                         old_target = std.text.from_utf8_lossy(bytes.view_of())
                     },
-                    .Oversized { size } => return oversized_reply(a.repo_id, a.head_oid, safe_path, "oversized_symlink", size, MAX_SYMLINK_BYTES),
+                    .Oversized { size } => {
+                        if size > MAX_SYMLINK_BYTES {
+                            return oversized_reply(a.repo_id, a.head_oid, safe_path, "oversized_symlink", size, MAX_SYMLINK_BYTES)
+                        }
+                        return oversized_reply(a.repo_id, a.head_oid, safe_path, "cluster_blob_budget_exceeded", b.cumulative_blobs + size, MAX_CLUSTER_BLOB_BYTES)
+                    },
                 }
             }
             if new_ent is .Some(ne) && ne.kind is .Symlink {
                 new_hex = ne.oid.to_hex()
-                match r.read_blob_limited(ne.oid, MAX_SYMLINK_BYTES)? {
+                let rem = b.remaining_blob_budget()
+                if rem == 0 {
+                    return oversized_reply(a.repo_id, a.head_oid, safe_path, "cluster_blob_budget_exceeded", b.cumulative_blobs, MAX_CLUSTER_BLOB_BYTES)
+                }
+                match r.read_blob_limited(ne.oid, std.num.min(MAX_SYMLINK_BYTES, rem))? {
                     .Ok { bytes } => {
-                        if b.cumulative_blobs + bytes.len() > MAX_CLUSTER_BLOB_BYTES {
-                            return oversized_reply(a.repo_id, a.head_oid, safe_path, "cluster_blob_budget_exceeded", b.cumulative_blobs + bytes.len(), MAX_CLUSTER_BLOB_BYTES)
-                        }
                         b.cumulative_blobs += bytes.len()
                         new_target = std.text.from_utf8_lossy(bytes.view_of())
                     },
-                    .Oversized { size } => return oversized_reply(a.repo_id, a.head_oid, safe_path, "oversized_symlink", size, MAX_SYMLINK_BYTES),
+                    .Oversized { size } => {
+                        if size > MAX_SYMLINK_BYTES {
+                            return oversized_reply(a.repo_id, a.head_oid, safe_path, "oversized_symlink", size, MAX_SYMLINK_BYTES)
+                        }
+                        return oversized_reply(a.repo_id, a.head_oid, safe_path, "cluster_blob_budget_exceeded", b.cumulative_blobs + size, MAX_CLUSTER_BLOB_BYTES)
+                    },
                 }
                 if is_symlink_traversal(new_target) {
                     b.add_finding("blocker", "security/symlink-traversal", safe_path, 1, 1, "symlink target escapes repository root via '..' or leading '/'", "symlink")
                 }
             }
-            let raw_snip = if old_target.is_empty() {
-                "symlink -> $new_target"
-            } else if new_target.is_empty() {
-                "symlink (deleted) <- $old_target"
+            // Redact deleted old target without raising blockers; scan new target for blockers.
+            let old_s = sanitize_text(old_target, 1)
+            for (rule, _l) in old_s.secrets { b.record_redaction(safe_path, rule) }
+            let new_clean = b.sanitize_and_record(new_target, safe_path, 1, "symlink")
+            let clean_snip = if old_s.text.is_empty() {
+                "symlink -> $new_clean"
+            } else if new_clean.is_empty() {
+                "symlink (deleted) <- ${old_s.text}"
             } else {
-                "symlink $old_target -> $new_target"
+                "symlink ${old_s.text} -> $new_clean"
             }
-            let clean_snip = b.sanitize_and_record(raw_snip, safe_path, 1, "symlink")
             b.files.push(FileMeta {
                 path: safe_path.clone(), kind: "symlink", is_binary: false, old_oid: old_hex, new_oid: new_hex,
                 rename_ambiguous: false, old_path: "", new_path: "",
@@ -943,7 +1112,7 @@ pub fn handle(
             continue
         }
 
-        // Regular file: pre-inflation bounded reads with 256 KiB per-blob & 1 MiB cumulative cap.
+        // Regular file: pre-inflation bounded reads passing `min(256 KiB, remaining_budget)` into every call.
         let old_bytes: Vec<u8> = []
         let new_bytes: Vec<u8> = []
         let old_hex = ""
@@ -954,29 +1123,41 @@ pub fn handle(
         if old_ent is .Some(oe) && oe.kind is .File {
             had_old = true
             old_hex = oe.oid.to_hex()
-            match r.read_blob_limited(oe.oid, MAX_BLOB_BYTES)? {
+            let rem = b.remaining_blob_budget()
+            if rem == 0 {
+                return oversized_reply(a.repo_id, a.head_oid, safe_path, "cluster_blob_budget_exceeded", b.cumulative_blobs, MAX_CLUSTER_BLOB_BYTES)
+            }
+            match r.read_blob_limited(oe.oid, std.num.min(MAX_BLOB_BYTES, rem))? {
                 .Ok { bytes } => {
-                    if b.cumulative_blobs + bytes.len() > MAX_CLUSTER_BLOB_BYTES {
-                        return oversized_reply(a.repo_id, a.head_oid, safe_path, "cluster_blob_budget_exceeded", b.cumulative_blobs + bytes.len(), MAX_CLUSTER_BLOB_BYTES)
-                    }
                     b.cumulative_blobs += bytes.len()
                     old_bytes = move bytes
                 },
-                .Oversized { size } => return oversized_reply(a.repo_id, a.head_oid, safe_path, "oversized_blob", size, MAX_BLOB_BYTES),
+                .Oversized { size } => {
+                    if size > MAX_BLOB_BYTES {
+                        return oversized_reply(a.repo_id, a.head_oid, safe_path, "oversized_blob", size, MAX_BLOB_BYTES)
+                    }
+                    return oversized_reply(a.repo_id, a.head_oid, safe_path, "cluster_blob_budget_exceeded", b.cumulative_blobs + size, MAX_CLUSTER_BLOB_BYTES)
+                },
             }
         }
         if new_ent is .Some(ne) && ne.kind is .File {
             has_new = true
             new_hex = ne.oid.to_hex()
-            match r.read_blob_limited(ne.oid, MAX_BLOB_BYTES)? {
+            let rem = b.remaining_blob_budget()
+            if rem == 0 {
+                return oversized_reply(a.repo_id, a.head_oid, safe_path, "cluster_blob_budget_exceeded", b.cumulative_blobs, MAX_CLUSTER_BLOB_BYTES)
+            }
+            match r.read_blob_limited(ne.oid, std.num.min(MAX_BLOB_BYTES, rem))? {
                 .Ok { bytes } => {
-                    if b.cumulative_blobs + bytes.len() > MAX_CLUSTER_BLOB_BYTES {
-                        return oversized_reply(a.repo_id, a.head_oid, safe_path, "cluster_blob_budget_exceeded", b.cumulative_blobs + bytes.len(), MAX_CLUSTER_BLOB_BYTES)
-                    }
                     b.cumulative_blobs += bytes.len()
                     new_bytes = move bytes
                 },
-                .Oversized { size } => return oversized_reply(a.repo_id, a.head_oid, safe_path, "oversized_blob", size, MAX_BLOB_BYTES),
+                .Oversized { size } => {
+                    if size > MAX_BLOB_BYTES {
+                        return oversized_reply(a.repo_id, a.head_oid, safe_path, "oversized_blob", size, MAX_BLOB_BYTES)
+                    }
+                    return oversized_reply(a.repo_id, a.head_oid, safe_path, "cluster_blob_budget_exceeded", b.cumulative_blobs + size, MAX_CLUSTER_BLOB_BYTES)
+                },
             }
         }
 
@@ -1008,13 +1189,33 @@ pub fn handle(
             path: safe_path.clone(), kind: "file", is_binary: bd.is_binary, old_oid: old_hex, new_oid: new_hex,
             rename_ambiguous: false, old_path: "", new_path: "",
         })
-        if bd.is_binary { continue }
+        if bd.is_binary {
+            // Do NOT let NUL bytes hide secrets or Trojan Source Bidi controls!
+            b.add_limit("binary_file_unscanned_cst:$safe_path")
+            if has_new && !std.bytes.eq(old_bytes.view_of(), new_bytes.view_of()) {
+                let bin_red = redact_file_bytes(new_bytes.view_of())
+                for sh in bin_red.secrets {
+                    b.record_redaction(safe_path, sh.rule)
+                    b.add_finding("blocker", sh.rule, safe_path, sh.start_line, sh.end_line, "potential secret detected in binary file (${sh.rule})", "binary")
+                }
+                for bl in bin_red.bidi_lines {
+                    b.add_finding("blocker", "security/trojan-source-bidi", safe_path, bl, bl, "Trojan Source bidirectional Unicode control character detected in binary file", "binary")
+                }
+            }
+            continue
+        }
 
-        let old_starts = line_starts(old_bytes.view_of())
-        let new_starts = line_starts(new_bytes.view_of())
-        let new_lines = if new_starts.len() > 0 { (new_starts.len() - 1).to_u32() } else { 0u32 }
+        // Pre-redact BOTH old and new full files BEFORE rendering diff hunks so:
+        // (a) mid-key hunks modifying line 15 of a 25-line PEM key are 100% redacted,
+        // (b) deleted secrets are redacted in '-' lines without raising new blocker findings,
+        // (c) finding line numbers match exact 1-based line numbers in the new file!
+        let old_red = redact_file_bytes(old_bytes.view_of())
+        let new_red = redact_file_bytes(new_bytes.view_of())
+        let old_clean_starts = line_starts(old_red.clean_bytes.view_of())
+        let new_clean_starts = line_starts(new_red.clean_bytes.view_of())
+        let new_lines = if new_clean_starts.len() > 0 { (new_clean_starts.len() - 1).to_u32() } else { 0u32 }
 
-        // Collect 1-based added/modified lines in new_bytes and emit diff_hunk evidence items.
+        // Collect 1-based added/modified lines in new_bytes and render hunks from pre-redacted files.
         let changed_lines: Set<u32> = Set.new()
         let hunk_ranges: Vec<(u32, u32)> = []
         for h in bd.hunks {
@@ -1027,12 +1228,46 @@ pub fn handle(
             let el = if h.b_count > 0 { (h.b_start + h.b_count - 1).to_u32() } else { sl }
             if el < sl { el = sl }
             hunk_ranges.push((sl, el))
-            let raw_hunk = render_hunk(old_bytes.view_of(), old_starts.view_of(), new_bytes.view_of(), new_starts.view_of(), h)
-            let clean_hunk = b.sanitize_and_record(raw_hunk, safe_path, sl, "diff_hunk")
+            let clean_hunk = render_hunk(
+                old_red.clean_bytes.view_of(), old_clean_starts.view_of(),
+                new_red.clean_bytes.view_of(), new_clean_starts.view_of(), h,
+            )
             b.evidence.push(EvidenceItem {
                 id: "", kind: "diff_hunk", path: safe_path.clone(), start_line: sl, end_line: el,
                 origin: "source", snippet_sha256: sha256_hex(std.bytes.of_str(clean_hunk)), snippet: clean_hunk,
             })
+        }
+
+        // Record redactions from deleted lines (no blockers!), and emit blocker findings ONLY for added lines!
+        for sh in old_red.secrets { b.record_redaction(safe_path, sh.rule) }
+        for sh in new_red.secrets {
+            // Check whether any line in this secret span was added/changed in the new file.
+            let hit_line: u32 = 0
+            for l in sh.start_line..sh.end_line + 1 {
+                if changed_lines.contains(l) {
+                    hit_line = l
+                    break
+                }
+            }
+            // Record redaction if visible in any emitted hunk.
+            let in_hunk = hit_line > 0
+            if !in_hunk {
+                for (hsl, hel) in hunk_ranges {
+                    if sh.start_line <= hel && sh.end_line >= hsl {
+                        in_hunk = true
+                        break
+                    }
+                }
+            }
+            if in_hunk { b.record_redaction(safe_path, sh.rule) }
+            if hit_line > 0 {
+                b.add_finding("blocker", sh.rule, safe_path, hit_line, hit_line, "potential secret detected and redacted (${sh.rule})", "diff_hunk")
+            }
+        }
+        for bl in new_red.bidi_lines {
+            if changed_lines.contains(bl) {
+                b.add_finding("blocker", "security/trojan-source-bidi", safe_path, bl, bl, "Trojan Source bidirectional Unicode control character detected", "diff_hunk")
+            }
         }
 
         // For supported grammar files, run Walker.spanned, CST rules, and 1-hop graph context.
@@ -1063,9 +1298,10 @@ pub fn handle(
                     })
                 }
             }
-            // Cache this file's spanned data for potential 1-hop references.
+            // Cache this file's raw + pre-redacted data for potential 1-hop references.
             b.spanned_cache.insert(path.clone(), SpannedFile {
-                bytes: move new_bytes, starts: move new_starts, lines: new_lines, syms: move spanned_set,
+                bytes: move new_bytes, clean_bytes: move new_red.clean_bytes, clean_starts: move new_clean_starts,
+                lines: new_lines, syms: move spanned_set, secrets: move new_red.secrets, bidi_lines: move new_red.bidi_lines,
             })
 
             // Run CST rules on changed lines.
@@ -1093,7 +1329,7 @@ pub fn handle(
                         if e.kind != rgraphd.facts.CALLS && e.kind != rgraphd.facts.REFERENCES { continue }
                         if held.s.node(e.target).file == fid { continue }
                         let prev = b.context_count
-                        add_neighbor_context(mut b, mut r, head_tree, mut w, held.s, e.target, e.line, "caller_context", mut seen_ctx)
+                        add_neighbor_context(mut b, mut r, head_tree, mut w, held.s, e.target, e.line, "caller_context", byo_cloud, mut seen_ctx)
                         if b.context_count > prev { added_callers += 1 }
                     }
                     // Outgoing callees (up to MAX_CONTEXT_PER_DIR).
@@ -1105,7 +1341,7 @@ pub fn handle(
                         if e.kind != rgraphd.facts.CALLS && e.kind != rgraphd.facts.REFERENCES { continue }
                         if held.s.node(e.target).file == fid { continue }
                         let prev = b.context_count
-                        add_neighbor_context(mut b, mut r, head_tree, mut w, held.s, e.target, e.line, "callee_context", mut seen_ctx)
+                        add_neighbor_context(mut b, mut r, head_tree, mut w, held.s, e.target, e.line, "callee_context", byo_cloud, mut seen_ctx)
                         if b.context_count > prev { added_callees += 1 }
                     }
                 }
@@ -1133,8 +1369,9 @@ pub fn handle(
     let elapsed_ms = (std.sys.Clock.now() - began) / 1000000
     let out = render_pack_json(a, reviewed_safe.view_of(), b, elapsed_ms)
 
-    // Enforce <= 256 KiB pack JSON cap: drop 1-hop context first, then trim oversized diff snippets.
+    // O(N) single-pass pack size trimming (<= 256 KiB): never quadratic re-render loops!
     if out.len() > MAX_PACK_JSON_BYTES {
+        // Step 1: Drop 1-hop context items first.
         let kept: Vec<EvidenceItem> = []
         let dropped_ctx = false
         for ev in move b.evidence {
@@ -1147,29 +1384,46 @@ pub fn handle(
         b.evidence = move kept
         if dropped_ctx { b.add_limit("truncated_1hop_context_for_pack_size_cap") }
         assign_evidence_ids(mut b)
-        out = render_pack_json(a, reviewed_safe.view_of(), b, elapsed_ms)
-    }
 
-    if out.len() > MAX_PACK_JSON_BYTES {
-        // Trim snippets deterministically so JSON fits <= 256 KiB while noting limitation.
-        let cap_per: u64 = std.num.max(256u64, (MAX_PACK_JSON_BYTES / 2) / std.num.max(1u64, b.evidence.len()))
-        for i in 0..b.evidence.len() {
-            if b.evidence[i].snippet.len() > cap_per {
-                let cut = b.evidence[i].snippet.floor_char_boundary(cap_per)
-                let trimmed_snip = "${b.evidence[i].snippet[0..cut]}\n...[truncated]"
-                b.evidence[i].snippet_sha256 = sha256_hex(std.bytes.of_str(trimmed_snip))
-                b.evidence[i].snippet = trimmed_snip
+        // Compute exact non-evidence overhead once (by measuring evidence bytes vs full JSON).
+        let saved_ev = std.mem.take(mut b.evidence)
+        let base_overhead = render_pack_json(a, reviewed_safe.view_of(), b, elapsed_ms).len() + 128
+        b.evidence = move saved_ev
+        let ev_budget = if MAX_PACK_JSON_BYTES > base_overhead { MAX_PACK_JSON_BYTES - base_overhead } else { 0 }
+
+        let total_ev_bytes: u64 = 0
+        for i in 0..b.evidence.len() { total_ev_bytes += ev_json_len(b.evidence[i]) }
+
+        // Step 2: Single-pass snippet trim if still over budget.
+        if total_ev_bytes > ev_budget && b.evidence.len() > 0 {
+            let cap_per: u64 = std.num.max(128u64, (ev_budget / 2) / b.evidence.len())
+            let trimmed_any = false
+            for i in 0..b.evidence.len() {
+                if b.evidence[i].snippet.len() > cap_per {
+                    let cut = b.evidence[i].snippet.floor_char_boundary(cap_per)
+                    let trimmed_snip = "${b.evidence[i].snippet[0..cut]}\n...[truncated]"
+                    b.evidence[i].snippet_sha256 = sha256_hex(std.bytes.of_str(trimmed_snip))
+                    b.evidence[i].snippet = trimmed_snip
+                    trimmed_any = true
+                }
             }
+            if trimmed_any { b.add_limit("truncated_diff_hunks_for_pack_size_cap") }
         }
-        b.add_limit("truncated_diff_hunks_for_pack_size_cap")
-        out = render_pack_json(a, reviewed_safe.view_of(), b, elapsed_ms)
-    }
 
-    // Final hard safety cap: drop trailing evidence items if hundreds of small items still exceed 256 KiB.
-    while out.len() > MAX_PACK_JSON_BYTES && b.evidence.len() > 0 {
-        let _ = try b.evidence.pop()
-        b.add_limit("truncated_evidence_items_for_pack_size_cap")
-        assign_evidence_ids(mut b)
+        // Step 3: Single-pass O(N) truncation to exact count fitting inside `ev_budget`.
+        let acc: u64 = 0
+        let keep_n: u64 = 0
+        for i in 0..b.evidence.len() {
+            let item_len = ev_json_len(b.evidence[i])
+            if acc + item_len > ev_budget { break }
+            acc += item_len
+            keep_n += 1
+        }
+        if keep_n < b.evidence.len() {
+            b.evidence.truncate(keep_n)
+            b.add_limit("truncated_evidence_items_for_pack_size_cap")
+            assign_evidence_ids(mut b)
+        }
         out = render_pack_json(a, reviewed_safe.view_of(), b, elapsed_ms)
     }
 

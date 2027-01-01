@@ -339,6 +339,196 @@ def test_cold_index_and_pack_and_ground():
         check("review-ground rejects forged pack_digest as review_incomplete",
               g_code3 == 200 and g_forged["status"] == "review_incomplete" and "pack_digest_mismatch" in g_forged["drop_reasons"],
               (g_code3, g_forged))
+
+        # Adversarial regression: specialist secret smuggling, note->blocker severity promotion, raw Bidi in candidate.
+        g_code4, g_adv = srv.post("/v1/review-ground", {
+            "pack": pack,
+            "candidates": [
+                {
+                    "specialist": "ghp_1234567890abcdef1234567890abcdef1234",
+                    "severity": "major",
+                    "rule": "smuggle/spec",
+                    "evidence_ids": [diff_ev],
+                    "title": "T",
+                    "impact": "I",
+                    "trigger": "G",
+                },
+                {
+                    "specialist": "correctness",
+                    "severity": "note",
+                    "rule": "sev/test",
+                    "evidence_ids": [diff_ev],
+                    "title": "Low priority",
+                    "impact": "Low",
+                    "trigger": "Low",
+                },
+                {
+                    "specialist": "security",
+                    "severity": "blocker",
+                    "rule": "sev/test",
+                    "evidence_ids": [diff_ev],
+                    "title": "High \u202E priority blocker",
+                    "impact": "Critical",
+                    "trigger": "Always",
+                },
+            ],
+        })
+        raw_g4 = json.dumps(g_adv)
+        check("review-ground blocks specialist secrets, keeps blocker over note, escapes Bidi in prose",
+              g_code4 == 200 and g_adv["status"] == "ok"
+              and len(g_adv["grounded_findings"]) == 1
+              and g_adv["grounded_findings"][0]["severity"] == "blocker"
+              and "ghp_" not in raw_g4 and "\u202E" not in raw_g4 and "\\u{202E}" in raw_g4
+              and "invalid_specialist" in g_adv["drop_reasons"],
+              (g_code4, g_adv))
+    finally:
+        srv.stop()
+
+
+def test_adversarial_regressions():
+    """Regression suite for all 15 adversarial review findings."""
+    d, work, repos, bare, base = make_fixture("adversarial")
+
+    # 1. Packed & delta 12 MiB bomb (repacked so ZERO loose objects exist!).
+    raw_big1 = (b"PACKBOMB01234567" * (768 * 1024))  # 12 MiB
+    raw_big2 = raw_big1[:-16] + b"DELTA_CHANGED_02"   # 12 MiB delta of big1
+    write(work, {"packed_bomb.bin": raw_big1})
+    git(work, "add", "-A")
+    git(work, "commit", "-qm", "packed base")
+    p_base = git(work, "rev-parse", "HEAD")
+    write(work, {"packed_bomb.bin": raw_big2})
+    git(work, "add", "-A")
+    git(work, "commit", "-qm", "packed delta")
+    p_head = git(work, "rev-parse", "HEAD")
+    git(work, "push", "-q", bare, "HEAD:refs/heads/packed", "-f")
+    # Force full repack + prune loose objects in bare repo so objects exist ONLY in .pack!
+    git(bare, "repack", "-a", "-d", "-f", "-q")
+    git(bare, "prune-packed", "-q")
+
+    # 2. Mid-key PEM hunk (25-line PEM key modified at line 15) + 1-hop 25-line PEM caller
+    #    + BYO cloud 1-hop credentials.rs + NUL binary secret/Bidi + raw path in limitations
+    #    + deleted secret (0 blockers!) + line-1 added secret (exact line 1!).
+    git(work, "checkout", "-q", base)
+    pem_lines_base = ["// -----BEGIN RSA PRIVATE KEY-----"] + [f"// MIIEpAIBAAKCAQEAKEYLINE{i:02d}SECRETBYTESXYZ" for i in range(1, 24)] + ["// -----END RSA PRIVATE KEY-----"]
+    pem_lines_head = list(pem_lines_base)
+    pem_lines_head[14] = "// MIIEpAIBAAKCAQEAKEYLINE14MODIFIEDMIDKEY"
+    write(work, {
+        "src/pem_mid.rs": "pub fn p() {}\n" + "\n".join(pem_lines_base) + "\n",
+        "src/pem_caller.rs": (
+            "pub fn pem_caller() -> i32 {\n"
+            + "\n".join(pem_lines_base)
+            + "\n    crate::target(1)\n}\n"
+        ),
+        "src/credentials.rs": "pub fn use_creds() -> i32 {\n    let _s = \"TOP_SECRET_CRED_MARKER\";\n    crate::target(2)\n}\n",
+        "src/remove_tok.rs": "pub fn f() -> &'static str { \"ghp_1234567890abcdef1234567890abcdef1234\" }\n",
+        "src/add_tok_l1.rs": "pub fn clean() -> i32 { 1 }\n",
+    })
+    git(work, "add", "-A")
+    git(work, "commit", "-qm", "adv base")
+    adv_base = git(work, "rev-parse", "HEAD")
+
+    bad_bin_name = "assets/ghs_1234567890abcdef1234567890abcdef_\u202E.bin"
+    write(work, {
+        "src/lib.rs": "pub mod caller;\npub mod pem_caller;\npub mod credentials;\npub fn target(x: i32) -> i32 { x + 99 }\n",
+        "src/pem_mid.rs": "pub fn p() {}\n" + "\n".join(pem_lines_head) + "\n",
+        "src/remove_tok.rs": "pub fn f() -> &'static str { \"cleaned\" }\n",
+        "src/add_tok_l1.rs": "const T: &str = \"ghu_1234567890abcdef1234567890abcdef\";\npub fn clean() -> i32 { 1 }\n",
+        bad_bin_name: b"\x00\x00\x00 ghr_1234567890abcdef1234567890abcdef \xe2\x80\xae\n",
+    })
+    git(work, "add", "-A")
+    git(work, "commit", "-qm", "adv head")
+    adv_head = git(work, "rev-parse", "HEAD")
+    git(work, "push", "-q", bare, "HEAD:refs/heads/adv", "-f")
+    git(work, "push", "-q", bare, f"{adv_base}:refs/heads/adv_base", "-f")
+
+    # 3. Thousands of diff hunks for O(N) non-quadratic pack trimming (< 1s!).
+    git(work, "checkout", "-q", base)
+    many_hunks_base = []
+    many_hunks_head = []
+    for i in range(1200):
+        many_hunks_base.append(f"val_{i} = 0")
+        many_hunks_head.append(f"val_{i} = 1")
+        for j in range(7):
+            line = f"ctx_{i}_{j} = keep"
+            many_hunks_base.append(line)
+            many_hunks_head.append(line)
+    write(work, {"many.txt": "\n".join(many_hunks_base) + "\n"})
+    git(work, "add", "-A")
+    git(work, "commit", "-qm", "many base")
+    m_base = git(work, "rev-parse", "HEAD")
+    write(work, {"many.txt": "\n".join(many_hunks_head) + "\n"})
+    git(work, "add", "-A")
+    git(work, "commit", "-qm", "many head")
+    m_head = git(work, "rev-parse", "HEAD")
+    git(work, "push", "-q", bare, "HEAD:refs/heads/many_hunks", "-f")
+    git(work, "push", "-q", bare, f"{m_base}:refs/heads/many_hunks_base", "-f")
+
+    srv = Server(d, repos)
+    try:
+        for oid in [p_head, adv_head, m_head]:
+            ci, _ = srv.post("/v1/index-ref", {"repo_id": "demo", "storage_path": "demo.git", "commit_oid": oid})
+            assert ci == 200
+
+        # Finding #1: Packed + delta 12 MiB bomb rejected pre-inflation without OOM!
+        rss_before = srv.rss_kb()
+        cp, dp = srv.post("/v1/review-pack", {
+            "repo_id": "demo", "storage_path": "demo.git", "base_oid": p_base, "merge_base_oid": p_base,
+            "head_oid": p_head, "cluster_id": "c01", "file_subset": ["packed_bomb.bin"],
+        })
+        rss_after = srv.rss_kb()
+        cplan, dplan = srv.post("/v1/review-plan", {
+            "repo_id": "demo", "storage_path": "demo.git", "base_oid": p_base, "merge_base_oid": p_base,
+            "head_oid": p_head, "changed_files": ["packed_bomb.bin"], "changed_digest": "f" * 64,
+        })
+        check("packed + delta 12 MiB bomb rejected pre-inflation as oversized_blob without OOM",
+              cp == 200 and dp["status"] == "oversized_blob" and (rss_after - rss_before) < 8192
+              and cplan == 200 and dplan["status"] == "ok",
+              (cp, dp, rss_after - rss_before, cplan, dplan))
+
+        # Findings #3, #4, #7, #8, #9, #13:
+        ca, pa = srv.post("/v1/review-pack", {
+            "repo_id": "demo", "storage_path": "demo.git", "base_oid": adv_base, "merge_base_oid": adv_base,
+            "head_oid": adv_head, "cluster_id": "c01",
+            "file_subset": ["src/lib.rs", "src/pem_mid.rs", "src/remove_tok.rs", "src/add_tok_l1.rs", bad_bin_name],
+            "byo_cloud": True,
+        })
+        raw_pa = json.dumps(pa)
+        check("mid-key PEM hunk AND 1-hop 25-line PEM snippet leak ZERO raw key lines",
+              ca == 200 and pa["status"] == "ok"
+              and "KEYLINE14MODIFIEDMIDKEY" not in raw_pa
+              and "KEYLINE05SECRETBYTESXYZ" not in raw_pa
+              and "[REDACTED_SECRET:private_key]" in raw_pa,
+              raw_pa[:500])
+        check("BYO cloud denylist redacts untouched 1-hop src/credentials.rs",
+              "TOP_SECRET_CRED_MARKER" not in raw_pa
+              and any("byo_cloud_redacted_1hop_context:src/credentials.rs" in l for l in pa.get("limitations", [])),
+              pa.get("limitations"))
+        check("NUL-byte binary file scanned for secrets & Bidi + records binary_file_unscanned_cst + sanitizes limitations",
+              "ghs_" not in raw_pa and "ghr_" not in raw_pa and "ghu_" not in raw_pa and "\u202E" not in raw_pa
+              and any(l.startswith("binary_file_unscanned_cst:") and "ghs_" not in l and "\u202E" not in l for l in pa.get("limitations", []))
+              and any(tf["rule"] == "security/secret-github-token" and tf["path"].startswith("assets/") for tf in pa["tool_findings"])
+              and any(tf["rule"] == "security/trojan-source-bidi" and tf["path"].startswith("assets/") for tf in pa["tool_findings"]),
+              (pa.get("limitations"), pa.get("tool_findings")))
+        remove_findings = [tf for tf in pa["tool_findings"] if tf["path"] == "src/remove_tok.rs"]
+        add_l1_findings = [tf for tf in pa["tool_findings"] if tf["path"] == "src/add_tok_l1.rs" and tf["rule"] == "security/secret-github-token"]
+        check("removing a secret redacts hunk with 0 blockers; adding secret on line 1 reports exact line 1",
+              len(remove_findings) == 0
+              and "ghp_1234567890" not in raw_pa
+              and any(e["path"] == "src/remove_tok.rs" and "[REDACTED_SECRET:github_token]" in e["snippet"] for e in pa["evidence"])
+              and len(add_l1_findings) == 1 and add_l1_findings[0]["start_line"] == 1,
+              (remove_findings, add_l1_findings))
+
+        # Finding #2: 1,200 hunks trimmed in O(N) well under 1 second to <= 256 KiB!
+        t0 = time.monotonic()
+        cm, pm, raw_m = srv.call("POST", "/v1/review-pack", {
+            "repo_id": "demo", "storage_path": "demo.git", "base_oid": m_base, "merge_base_oid": m_base,
+            "head_oid": m_head, "cluster_id": "c01", "file_subset": ["many.txt"],
+        })
+        dt_trim = time.monotonic() - t0
+        check(f"1200-hunk pack trimmed in O(N) ({dt_trim*1000:.1f}ms, {len(raw_m)}B <= 256 KiB)",
+              cm == 200 and pm["status"] == "ok" and len(raw_m) <= 262144 and dt_trim < 1.0
+              and "truncated_evidence_items_for_pack_size_cap" in pm.get("limitations", []),
+              (cm, len(raw_m), dt_trim, pm.get("limitations")))
     finally:
         srv.stop()
 
@@ -755,6 +945,7 @@ def test_kizuna_clean_commits_and_latency():
 def main():
     try:
         test_cold_index_and_pack_and_ground()
+        test_adversarial_regressions()
         test_zlib_bomb_and_cumulative_cap()
         test_symlinks_and_gitlinks()
         test_residency_strict_pins()
