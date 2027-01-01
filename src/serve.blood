@@ -17,6 +17,8 @@ Answers questions about bare Git repositories over HTTP.
   --threads N                  requests answered at once (2)              $$RGRAPHD_THREADS
   --max-disk-cache-mb N        limit for the whole cache directory (256)  $$RGRAPHD_MAX_DISK_CACHE_MB
   --max-concurrent-indexes N   graphs built at once (1)                   $$RGRAPHD_MAX_CONCURRENT_INDEXES
+  --require-residency-pins     require 4-field residency pins on review   $$RGRAPHD_REQUIRE_RESIDENCY_PINS
+                               endpoints even without .repo-residency
 
 --redb-cache-mb ($$RGRAPHD_REDB_CACHE_MB) and --max-repos are accepted for the Rust version's sake and
 do nothing: this version keeps no such cache, and opens graphs only while it reads them.
@@ -44,12 +46,17 @@ struct Options {
     threads: u64
     disk: u64
     builds: u64
+    require_pins: bool
 }
 
 /// What all connections share.
 struct Server {
     store: rgraphd.bare.Store
+    indexer: rgraphd.bare.IndexQueue
     token: Option<[u8; 32]>
+    require_pins: bool
+    /// Dedicated 1-permit review gate, checked BEFORE `seats` or `turns` so review traffic never starves `/v1/impact`.
+    review_turn: std.sync.Semaphore
     /// How many requests may work, and how many may work or wait for that.
     turns: std.sync.Semaphore
     seats: std.sync.Semaphore
@@ -58,7 +65,7 @@ struct Server {
 priv fn failed(why: str) -> Failed { Failed { why: why.clone() } }
 
 /// Every option with its variable, if it has one, and its default.
-priv const NAMES: [(str, str, str); 9] = [
+priv const NAMES: [(str, str, str); 10] = [
     ("--repos-root", "RGRAPHD_REPOS_ROOT", ""),
     ("--listen", "RGRAPHD_LISTEN", ""),
     ("--cache-dir", "RGRAPHD_CACHE_DIR", ""),
@@ -68,6 +75,7 @@ priv const NAMES: [(str, str, str); 9] = [
     ("--max-disk-cache-mb", "RGRAPHD_MAX_DISK_CACHE_MB", "256"),
     ("--max-concurrent-indexes", "RGRAPHD_MAX_CONCURRENT_INDEXES", "1"),
     ("--max-repos", "", "64"),
+    ("--require-residency-pins", "RGRAPHD_REQUIRE_RESIDENCY_PINS", "false"),
 ]
 
 /// The options as given, by name: arguments first, then the environment, then defaults.
@@ -88,11 +96,23 @@ priv fn gather(args: [str]) -> Map<str, str> needs { std.sys.Env } fails { Faile
             got.insert(name, a[eq + 1..a.len()].clone())
             continue
         }
+        if name == "--require-residency-pins" {
+            got.insert(name, "true")
+            continue
+        }
         if i == args.len { fail failed("$name needs a value") }
         got.insert(name, args[i].clone())
         i += 1
     }
     got
+}
+
+priv fn flag(got: Map<str, str>, name: str) -> bool fails { Failed } {
+    match got.lookup(name) ?? "" {
+        "" | "0" | "false" | "FALSE" | "no" => false,
+        "1" | "true" | "TRUE" | "yes" => true,
+        _ => fail failed("$name needs true or false"),
+    }
 }
 
 priv fn count(got: Map<str, str>, name: str, most: u64) -> u64 fails { Failed } {
@@ -125,6 +145,7 @@ priv fn options(args: [str]) -> Options needs { std.sys.Env, std.sys.Fs } fails 
         root: got.lookup("--repos-root") ?? "", listen: listen, cache: got.lookup("--cache-dir") ?? "", token: token,
         threads: count(got, "--threads", 256)?, disk: count(got, "--max-disk-cache-mb", 1 << 40)? * MIB,
         builds: count(got, "--max-concurrent-indexes", 1 << 20)?,
+        require_pins: flag(got, "--require-residency-pins")?,
     }
 }
 
@@ -168,7 +189,12 @@ pub fn run(args: [str])
     let residency = rgraphd.residency.Residency.new(root) catch { _ => fail failed("cannot get random numbers") }
     let server = Server {
         store: rgraphd.bare.Store.new(root, move residency, move disk, o.builds, threads),
-        token: o.token, turns: std.sync.Semaphore.new(threads), seats: std.sync.Semaphore.new(seats),
+        indexer: rgraphd.bare.IndexQueue.new(),
+        token: o.token,
+        require_pins: o.require_pins,
+        review_turn: std.sync.Semaphore.new(1),
+        turns: std.sync.Semaphore.new(threads),
+        seats: std.sync.Semaphore.new(seats),
     }
     std.sys.Stdio.write_out("Listening on $at\n") catch { _ => () }
 
@@ -180,6 +206,7 @@ pub fn run(args: [str])
     scope {
         // Outside of the crews, as nothing else may take its thread.
         let keeper = fork { server.store.residency.keep(leases) }
+        let bg_indexer = fork { rgraphd.bare.run_indexer(server.store, server.indexer) }
         server.store.residency.wait_for_keeper()
         let _ = std.tasks.run_workers(1 + (workers + CREW - 1) / CREW) { c =>
             if c == 0 {
@@ -198,7 +225,9 @@ pub fn run(args: [str])
             }
             true
         }
+        server.indexer.close()
         std.sync.Channel.close(leases)
+        std.tasks.Task.join_ok(move bg_indexer)
         std.tasks.Task.join_ok(move keeper)
     }
     std.sync.Channel.close_drain(move waiting) { move fd => std.sys.Net.close_quiet(move fd) }
@@ -206,7 +235,8 @@ pub fn run(args: [str])
         let (fd, _end) = move lease
         std.sys.Fs.close_quiet(move fd)
     }
-    let Server { store, .. } = move server
+    let Server { store, indexer, .. } = move server
+    rgraphd.bare.IndexQueue.destroy(move indexer)
     rgraphd.bare.Store.close(move store)
 }
 
@@ -342,10 +372,25 @@ priv fn exchange(server: Server, leases: std.sync.Channel<(std.os.Fd, u64)>, fd:
         return .Some(rgraphd.http.answer(.Ok, std.bytes.of_str(body), extra))
     }
     let known = head.path == "/v1/index-ref" || head.path == "/v1/impact" || head.path == "/v1/hunk-symbols" || head.path == "/v1/ingest-scip"
+        || head.path == "/v1/review-plan" || head.path == "/v1/review-pack" || head.path == "/v1/review-ground"
     if head.method != "POST" || !known { return .Some(rgraphd.http.refusal(.NotFound, "unknown endpoint")) }
-    if length > (if head.path == "/v1/ingest-scip" { 32 * MIB } else { MIB }) {
+    let max_body = if head.path == "/v1/ingest-scip" {
+        32 * MIB
+    } else if head.path == "/v1/review-ground" {
+        4 * MIB
+    } else {
+        MIB
+    }
+    if length > max_body {
         return .Some(rgraphd.http.refusal(.TooLarge, "request body exceeds limit"))
     }
+    // Check 1-permit review semaphore BEFORE acquiring `seats` or `turns` so concurrent review traffic
+    // fast-fails with 503 without consuming `/v1/impact` capacity.
+    let is_review_repo = head.path == "/v1/review-plan" || head.path == "/v1/review-pack"
+    if is_review_repo && !server.review_turn.try_acquire(1) {
+        return .Some(rgraphd.http.refusal(.Unavailable, "server busy"))
+    }
+    defer { if is_review_repo { server.review_turn.release(1) } }
     if !server.seats.try_acquire(1) { return .Some(rgraphd.http.refusal(.Unavailable, "server busy")) }
     seated = true
     let asked = std.sys.Clock.now()
@@ -367,8 +412,8 @@ priv fn work(server: Server, path: str, fd: std.os.Fd, mut poll: std.sys.Poller,
         }
     }
     rest = 0
-    let body = answer(server.store, path, rx.view_of()[from..whole]) catch { e => return .Some(refuse(path, e, "")) }
-    .Some(rgraphd.http.answer(.Ok, body))
+    let (status, body) = answer(server, path, rx.view_of()[from..whole]) catch { e => return .Some(refuse(path, e, "")) }
+    .Some(rgraphd.http.answer(status, body))
 }
 
 /// Tells the log why, and the client what kind of failure it is.
@@ -404,13 +449,25 @@ priv fn decode<T: std.Json>(b: [u8]) -> T fails { rgraphd.bare.Refused } {
 
 priv fn refused(why: str) -> rgraphd.bare.Refused { rgraphd.bare.Refused { why: why.clone() } }
 
-/// The answer to a request, as JSON.
-fn answer(store: rgraphd.bare.Store, path: str, body: [u8]) -> std.bytes.Bytes
+/// The answer to a request, as HTTP status and JSON bytes.
+fn answer(server: Server, path: str, body: [u8]) -> (rgraphd.http.Status, std.bytes.Bytes)
     needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc, rgraphd.residency.C, rgraphd.ts.C, rgraphd.ts.Mem } fails { rgraphd.bare.Refused } {
+    // Pure endpoint: touches zero bare repo files and needs no residency pins.
+    if path == "/v1/review-ground" {
+        return (.Ok, rgraphd.review_ground.handle(body)?)
+    }
+    let store: view rgraphd.bare.Store = server.store
     let began = std.sys.Clock.now()
     let out = std.bytes.Bytes.new()
     let pins = rgraphd.residency.pins(body)?
     match path {
+        "/v1/review-plan" => {
+            return (.Ok, rgraphd.review_plan.handle(store, body, pins, server.require_pins)?)
+        },
+        "/v1/review-pack" => {
+            let reply = rgraphd.review_pack.handle(store, server.indexer, body, pins, server.require_pins)?
+            return (reply.status, reply.body)
+        },
         "/v1/index-ref" => {
             let a = decode<CommitAsk>(body)?
             let visit = store.enter(a.repo_id, a.storage_path, pins)?
@@ -463,7 +520,7 @@ fn answer(store: rgraphd.bare.Store, path: str, body: [u8]) -> std.bytes.Bytes
             out.push_str(",\"documents\":${n.documents},\"symbols\":${n.symbols}}")
         },
     }
-    out
+    (.Ok, out)
 }
 
 /// Adds a field after `before`.

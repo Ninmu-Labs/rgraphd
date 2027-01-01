@@ -1,0 +1,423 @@
+/// `POST /v1/review-ground`: pure Stage-2 citation & contract validator.
+///
+/// Touches zero bare repository files and needs zero residency pins. Recomputes and verifies
+/// canonical `pack_digest`, verifies every cited `evidence_id` exists with confirmed source spans,
+/// verifies changed-hunk/1-hop intersection, rejects leaked unredacted secrets, deduplicates
+/// across Pass A/B and Stage-0 `tool_findings`, and preserves `"producer": "model"` on all outputs.
+namespace rgraphd.review_ground
+
+priv const MAX_RULE_LEN: u64 = 128
+priv const MAX_TITLE_LEN: u64 = 256
+priv const MAX_BODY_LEN: u64 = 2048
+priv const MAX_EVIDENCE_IDS: u64 = 16
+priv const MAX_CANDIDATES: u64 = 256
+
+@derive(std.Json)
+pub struct PackEvidence {
+    pub id: str
+    pub kind: str
+    pub path: str
+    pub start_line: u32
+    pub end_line: u32
+    pub origin: str
+    pub snippet: str
+    pub snippet_sha256: str
+}
+
+@derive(std.Json)
+pub struct PackToolFinding {
+    pub severity: Option<str>
+    pub rule: str
+    pub path: str
+    pub start_line: u32
+    pub fingerprint: str
+}
+
+@derive(std.Json)
+pub struct PackInput {
+    pub version: u64
+    pub repo_id: str
+    pub base_oid: str
+    pub merge_base_oid: str
+    pub head_oid: str
+    pub cluster_id: str
+    pub pack_digest: str
+    pub reviewed: Vec<str>
+    pub evidence: Vec<PackEvidence>
+    pub tool_findings: Option<Vec<PackToolFinding>>
+}
+
+@derive(std.Json)
+pub struct VerdictUpdate {
+    pub fingerprint: str
+    pub verdict: str
+}
+
+@derive(std.Json)
+pub struct Candidate {
+    pub specialist: Option<str>
+    pub severity: str
+    pub rule: str
+    pub evidence_ids: Vec<str>
+    pub title: str
+    pub impact: str
+    pub trigger: str
+    pub head_oid: Option<str>
+    pub merge_base_oid: Option<str>
+    pub verdict_updates: Option<Vec<VerdictUpdate>>
+}
+
+@derive(std.Json)
+pub struct GroundAsk {
+    pub pack: PackInput
+    pub candidates: Vec<Candidate>
+}
+
+priv struct GroundedFinding {
+    specialist: str
+    severity: str
+    rule: str
+    path: str
+    start_line: u32
+    end_line: u32
+    evidence_ids: Vec<str>
+    title: str
+    impact: str
+    trigger: str
+    fingerprint: str
+    verdict_updates: Vec<VerdictUpdate>
+}
+
+priv fn refuse(why: str) -> rgraphd.bare.Refused { rgraphd.bare.Refused { why: why.clone() } }
+
+priv fn severity_rank(s: str) -> u32 {
+    match s {
+        "blocker" => 4,
+        "major" => 3,
+        "minor" => 2,
+        "note" => 1,
+        _ => 0,
+    }
+}
+
+priv fn valid_severity(s: str) -> bool { severity_rank(s) > 0 }
+
+priv fn valid_specialist(s: str) -> bool {
+    s == "" || s == "correctness" || s == "security" || s == "pass_a" || s == "pass_b"
+}
+
+priv fn is_anchor_kind(k: str) -> bool {
+    k == "diff_hunk" || k == "symlink" || k == "gitlink" || k == "caller_context" || k == "callee_context"
+}
+
+priv fn is_primary_change_kind(k: str) -> bool {
+    k == "diff_hunk" || k == "symlink" || k == "gitlink"
+}
+
+/// Stable check-scoped fingerprint independent of positional `ev_NNNN` numbering.
+priv fn model_fingerprint(rule: str, primary_path: str, start_line: u32, primary_kind: str) -> str {
+    let bucket = start_line / 5
+    rgraphd.review_pack.sha256_hex(std.bytes.of_str("$rule|$primary_path|$bucket|$primary_kind"))
+}
+
+priv fn loc_key(rule: str, path: str, start_line: u32) -> str {
+    "$rule|$path|${start_line / 5}"
+}
+
+priv fn render_response(status: str, grounded: [GroundedFinding], dropped_count: u64, drop_reasons: [str]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"status\":")
+    std.json.push_str(mut out, status)
+    out.push_str(",\"grounded_findings\":[")
+    for i in 0..grounded.len {
+        if i > 0 { out.push_byte(',') }
+        let f: view GroundedFinding = grounded[i]
+        out.push_str("{\"producer\":\"model\",\"specialist\":")
+        std.json.push_str(mut out, f.specialist)
+        out.push_str(",\"severity\":")
+        std.json.push_str(mut out, f.severity)
+        out.push_str(",\"rule\":")
+        std.json.push_str(mut out, f.rule)
+        out.push_str(",\"path\":")
+        std.json.push_str(mut out, f.path)
+        out.push_str(",\"start_line\":${f.start_line},\"end_line\":${f.end_line},\"evidence_ids\":[")
+        for j in 0..f.evidence_ids.len() {
+            if j > 0 { out.push_byte(',') }
+            std.json.push_str(mut out, f.evidence_ids[j])
+        }
+        out.push_str("],\"title\":")
+        std.json.push_str(mut out, f.title)
+        out.push_str(",\"impact\":")
+        std.json.push_str(mut out, f.impact)
+        out.push_str(",\"trigger\":")
+        std.json.push_str(mut out, f.trigger)
+        out.push_str(",\"fingerprint\":")
+        std.json.push_str(mut out, f.fingerprint)
+        if f.verdict_updates.len() > 0 {
+            out.push_str(",\"verdict_updates\":[")
+            for k in 0..f.verdict_updates.len() {
+                if k > 0 { out.push_byte(',') }
+                out.push_str("{\"fingerprint\":")
+                std.json.push_str(mut out, f.verdict_updates[k].fingerprint)
+                out.push_str(",\"verdict\":")
+                std.json.push_str(mut out, f.verdict_updates[k].verdict)
+                out.push_byte('}')
+            }
+            out.push_byte(']')
+        }
+        out.push_byte('}')
+    }
+    out.push_str("],\"dropped_count\":$dropped_count,\"drop_reasons\":[")
+    for i in 0..drop_reasons.len {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, drop_reasons[i])
+    }
+    out.push_str("]}")
+    out
+}
+
+/// Executes pure `POST /v1/review-ground`.
+pub fn handle(body: [u8]) -> std.bytes.Bytes fails { rgraphd.bare.Refused } {
+    let ask = std.json.decode_bytes<GroundAsk>(body) catch { _ => fail refuse("the body isn't what this endpoint takes") }
+    if ask.candidates.len() > MAX_CANDIDATES { fail refuse("too many candidates") }
+
+    let pack: view PackInput = ask.pack
+    // 1. Recompute canonical `pack_digest` and verify snippet hashes.
+    let dig_items: Vec<rgraphd.review_pack.DigestEvidence> = []
+    let ev_by_id: Map<str, u64> = Map.new()
+    let digest_ok = pack.version == 1
+    for i in 0..pack.evidence.len() {
+        let ev: view PackEvidence = pack.evidence[i]
+        let actual_snip_sha = rgraphd.review_pack.sha256_hex(std.bytes.of_str(ev.snippet))
+        if actual_snip_sha != ev.snippet_sha256 { digest_ok = false }
+        if ev_by_id.contains(ev.id) { digest_ok = false }
+        ev_by_id.insert(ev.id.clone(), i)
+        dig_items.push(rgraphd.review_pack.DigestEvidence {
+            id: ev.id.clone(), kind: ev.kind.clone(), path: ev.path.clone(),
+            start_line: ev.start_line, end_line: ev.end_line, origin: ev.origin.clone(),
+            snippet_sha256: ev.snippet_sha256.clone(),
+        })
+    }
+    let expected = rgraphd.review_pack.compute_pack_digest(
+        pack.version, pack.repo_id, pack.base_oid, pack.merge_base_oid, pack.head_oid, pack.cluster_id,
+        pack.reviewed.view_of(), dig_items.view_of(),
+    )
+    if !digest_ok || expected.len() != pack.pack_digest.len()
+        || !std.crypto.ct_eq(std.bytes.of_str(expected), std.bytes.of_str(pack.pack_digest))
+    {
+        let reasons: Vec<str> = ["pack_digest_mismatch"]
+        return render_response("review_incomplete", [], ask.candidates.len(), reasons.view_of())
+    }
+
+    // 2. Index Stage-0 tool_findings with severity ranks (only >= severity tool findings may suppress model findings).
+    let tool_fp_sev: Map<str, u32> = Map.new()
+    let tool_loc_sev: Map<str, u32> = Map.new()
+    if pack.tool_findings is .Some(tfs) {
+        for tf in tfs {
+            let sev_s = if tf.severity is .Some(sv) { sv.clone() } else { "" }
+            let rank = severity_rank(sev_s)
+            if rank == 0 { continue }
+            let prev_fp = tool_fp_sev.lookup(tf.fingerprint) ?? 0
+            if rank > prev_fp { tool_fp_sev.insert(tf.fingerprint.clone(), rank) }
+            let lk = loc_key(tf.rule, tf.path, tf.start_line)
+            let prev_loc = tool_loc_sev.lookup(lk) ?? 0
+            if rank > prev_loc { tool_loc_sev.insert(lk, rank) }
+        }
+    }
+
+    // 3. Validate each candidate.
+    let grounded: Vec<GroundedFinding> = []
+    let idx_by_fp: Map<str, u64> = Map.new()
+    let idx_by_loc: Map<str, u64> = Map.new()
+    let drop_reasons: Vec<str> = []
+    let dropped_count: u64 = 0
+    let invalid_dropped: u64 = 0
+
+    for c in ask.candidates {
+        // Check optional OID consistency.
+        if c.head_oid is .Some(h) && h != pack.head_oid {
+            dropped_count += 1
+            invalid_dropped += 1
+            drop_reasons.push("head_oid_mismatch")
+            continue
+        }
+        if c.merge_base_oid is .Some(mb) && mb != pack.merge_base_oid {
+            dropped_count += 1
+            invalid_dropped += 1
+            drop_reasons.push("merge_base_oid_mismatch")
+            continue
+        }
+        // Strict specialist allowlist (prevents smuggling secrets/arbitrary text through `specialist`).
+        let spec = if c.specialist is .Some(sp) { sp.clone() } else { "" }
+        if !valid_specialist(spec) {
+            dropped_count += 1
+            invalid_dropped += 1
+            drop_reasons.push("invalid_specialist")
+            continue
+        }
+        // Required fields, allowed severity, bounded text lengths.
+        let cand_rank = severity_rank(c.severity)
+        if cand_rank == 0 {
+            dropped_count += 1
+            invalid_dropped += 1
+            drop_reasons.push("invalid_severity")
+            continue
+        }
+        if c.rule.is_empty() || c.rule.len() > MAX_RULE_LEN
+            || c.title.is_empty() || c.title.len() > MAX_TITLE_LEN
+            || c.impact.is_empty() || c.impact.len() > MAX_BODY_LEN
+            || c.trigger.is_empty() || c.trigger.len() > MAX_BODY_LEN
+        {
+            dropped_count += 1
+            invalid_dropped += 1
+            drop_reasons.push("invalid_or_oversized_fields")
+            continue
+        }
+        if c.evidence_ids.is_empty() || c.evidence_ids.len() > MAX_EVIDENCE_IDS {
+            dropped_count += 1
+            invalid_dropped += 1
+            drop_reasons.push("invalid_evidence_ids")
+            continue
+        }
+        // Zero unredacted secrets in ANY candidate field.
+        if rgraphd.review_pack.contains_secret(spec)
+            || rgraphd.review_pack.contains_secret(c.title)
+            || rgraphd.review_pack.contains_secret(c.impact)
+            || rgraphd.review_pack.contains_secret(c.trigger)
+            || rgraphd.review_pack.contains_secret(c.rule)
+        {
+            dropped_count += 1
+            invalid_dropped += 1
+            drop_reasons.push("unredacted_secret_in_candidate")
+            continue
+        }
+        // Reject raw Trojan Source Bidi in metadata fields (`rule`/`specialist`) and visibly escape prose fields.
+        if rgraphd.review_pack.contains_bidi(spec) || rgraphd.review_pack.contains_bidi(c.rule) {
+            dropped_count += 1
+            invalid_dropped += 1
+            drop_reasons.push("bidi_in_candidate_metadata")
+            continue
+        }
+        let clean_title = rgraphd.review_pack.escape_bidi(c.title)
+        let clean_impact = rgraphd.review_pack.escape_bidi(c.impact)
+        let clean_trigger = rgraphd.review_pack.escape_bidi(c.trigger)
+
+        // Verify EVERY cited evidence_id exists with confirmed original-source span,
+        // and AT LEAST ONE is a changed hunk / symlink / gitlink or retained 1-hop edge.
+        let all_valid = true
+        let has_anchor = false
+        let primary_idx: Option<u64> = .None
+        let primary_is_change = false
+        let dedup_eids: Vec<str> = []
+        let seen_eid: Set<str> = Set.new()
+
+        for eid in c.evidence_ids {
+            let .Some(idx) = ev_by_id.lookup(eid) else {
+                all_valid = false
+                break
+            }
+            let ev: view PackEvidence = pack.evidence[idx]
+            if ev.start_line < 1 || ev.end_line < ev.start_line {
+                all_valid = false
+                break
+            }
+            if is_anchor_kind(ev.kind) { has_anchor = true }
+            if primary_idx is .None || (!primary_is_change && is_primary_change_kind(ev.kind)) {
+                primary_idx = .Some(idx)
+                primary_is_change = is_primary_change_kind(ev.kind)
+            }
+            if seen_eid.insert(eid.clone()) { dedup_eids.push(eid.clone()) }
+        }
+        if !all_valid {
+            dropped_count += 1
+            invalid_dropped += 1
+            drop_reasons.push("ungrounded_evidence_id")
+            continue
+        }
+        if !has_anchor {
+            dropped_count += 1
+            invalid_dropped += 1
+            drop_reasons.push("missing_changed_or_1hop_anchor")
+            continue
+        }
+
+        let .Some(pidx) = primary_idx else {
+            dropped_count += 1
+            invalid_dropped += 1
+            drop_reasons.push("ungrounded_evidence_id")
+            continue
+        }
+        let primary: view PackEvidence = pack.evidence[pidx]
+        let fp = model_fingerprint(c.rule, primary.path, primary.start_line, primary.kind)
+        let lk = loc_key(c.rule, primary.path, primary.start_line)
+
+        // Only suppress against Stage-0 tool_findings when the tool finding has >= severity.
+        let tf_sev = std.num.max(tool_fp_sev.lookup(fp) ?? 0, tool_loc_sev.lookup(lk) ?? 0)
+        if tf_sev >= cand_rank {
+            dropped_count += 1
+            drop_reasons.push("duplicate_of_tool_finding")
+            continue
+        }
+
+        let vupdates: Vec<VerdictUpdate> = []
+        if c.verdict_updates is .Some(vs) {
+            for v in vs {
+                if !v.fingerprint.is_empty() && v.fingerprint.len() <= 128
+                    && !rgraphd.review_pack.contains_secret(v.fingerprint)
+                    && !rgraphd.review_pack.contains_bidi(v.fingerprint)
+                    && (v.verdict == "still_present" || v.verdict == "gone")
+                {
+                    vupdates.push(VerdictUpdate { fingerprint: v.fingerprint.clone(), verdict: v.verdict.clone() })
+                }
+            }
+        }
+
+        let candidate_finding = GroundedFinding {
+            specialist: spec,
+            severity: c.severity.clone(),
+            rule: c.rule.clone(),
+            path: primary.path.clone(),
+            start_line: primary.start_line,
+            end_line: primary.end_line,
+            evidence_ids: dedup_eids,
+            title: clean_title,
+            impact: clean_impact,
+            trigger: clean_trigger,
+            fingerprint: fp.clone(),
+            verdict_updates: vupdates,
+        }
+
+        // Collapse colliding model findings keeping the HIGHEST severity (never let lower severity mask a blocker!).
+        let existing_idx: Option<u64> = if idx_by_fp.lookup(fp) is .Some(i) {
+            .Some(i)
+        } else {
+            idx_by_loc.lookup(lk)
+        }
+        if existing_idx is .Some(eidx) {
+            let prev_rank = severity_rank(grounded[eidx].severity)
+            if cand_rank > prev_rank {
+                grounded[eidx] = move candidate_finding
+                idx_by_fp.insert(fp, eidx)
+                idx_by_loc.insert(lk, eidx)
+                dropped_count += 1
+                drop_reasons.push("duplicate_candidate_superseded_by_higher_severity")
+            } else {
+                dropped_count += 1
+                drop_reasons.push("duplicate_candidate")
+            }
+            continue
+        }
+
+        let new_idx = grounded.len()
+        idx_by_fp.insert(fp, new_idx)
+        idx_by_loc.insert(lk, new_idx)
+        grounded.push(move candidate_finding)
+    }
+
+    let status = if ask.candidates.len() > 0 && grounded.is_empty() && invalid_dropped > 0 {
+        "review_incomplete"
+    } else {
+        "ok"
+    }
+    render_response(status, grounded.view_of(), dropped_count, drop_reasons.view_of())
+}

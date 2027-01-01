@@ -109,11 +109,12 @@ pub fn read(b: [u8]) -> Read {
 }
 
 @derive(Copy, Eq)
-pub enum Status { Ok, BadRequest, Unauthorized, NotFound, Conflict, TooLarge, Unavailable }
+pub enum Status { Ok, Accepted, BadRequest, Unauthorized, NotFound, Conflict, TooLarge, Unavailable }
 
 priv fn Status.line(s: Status) -> str {
     match s {
         .Ok => "200 OK",
+        .Accepted => "202 Accepted",
         .BadRequest => "400 Bad Request",
         .Unauthorized => "401 Unauthorized",
         .NotFound => "404 Not Found",

@@ -1,0 +1,313 @@
+/// `POST /v1/review-plan`: deterministic large-PR clustering into bounded review packs.
+///
+/// Partitions sorted `changed_files` by crate/top-2-dir prefix + 1-hop graph connectivity
+/// (when a warm snapshot is already cached) into clusters bounded by `<= 32 files`,
+/// `<= 128 KiB` estimated diff/blob size, and `<= 16` clusters (`MAX_CLUSTERS`).
+namespace rgraphd.review_plan
+
+pub const MAX_CHANGED_FILES: u64 = 2000
+pub const MAX_CLUSTER_FILES: u64 = 32
+pub const MAX_CLUSTER_BYTES: u64 = 131072
+pub const MAX_CLUSTERS: u64 = 16
+priv const DEFAULT_EST_BYTES: u64 = 4096
+priv const MAX_FILE_EST_BYTES: u64 = 262144
+/// Cumulative bounded pack-probe budget across all changed files in `/v1/review-plan`.
+priv const PLAN_PROBE_BUDGET: u64 = 4194304
+
+@derive(std.Json)
+pub struct PlanAsk {
+    pub repo_id: str
+    pub storage_path: str
+    pub base_oid: str
+    pub merge_base_oid: str
+    pub head_oid: str
+    pub changed_files: Vec<str>
+    pub changed_digest: str
+}
+
+priv fn refuse(why: str) -> rgraphd.bare.Refused { rgraphd.bare.Refused { why: why.clone() } }
+
+/// Deterministic crate or top-2-directory prefix for clustering.
+pub fn bucket_prefix(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() <= 1 { return "" }
+    // Recognize `crates/<name>/...` or `<dir>/crates/<name>/...` (e.g. `rust/crates/kizuna-server/...`).
+    if parts.len() >= 3 && parts[0] == "crates" { return "crates/${parts[1]}" }
+    if parts.len() >= 4 && parts[1] == "crates" { return "${parts[0]}/crates/${parts[2]}" }
+    if parts.len() == 2 { return parts[0].clone() }
+    "${parts[0]}/${parts[1]}"
+}
+
+priv fn uf_find(mut parent: Vec<u64>, x: u64) -> u64 {
+    let r = x
+    while parent[r] != r { r = parent[r] }
+    let cur = x
+    while parent[cur] != r {
+        let nxt = parent[cur]
+        parent[cur] = r
+        cur = nxt
+    }
+    r
+}
+
+priv fn uf_try_union(mut parent: Vec<u64>, mut sz: Vec<u64>, mut bytes: Vec<u64>, a: u64, b: u64) {
+    let ra = uf_find(mut parent, a)
+    let rb = uf_find(mut parent, b)
+    if ra == rb { return }
+    if sz[ra] + sz[rb] > MAX_CLUSTER_FILES { return }
+    if bytes[ra] + bytes[rb] > MAX_CLUSTER_BYTES { return }
+    let (keep, drop) = if ra < rb { (ra, rb) } else { (rb, ra) }
+    parent[drop] = keep
+    sz[keep] += sz[drop]
+    bytes[keep] += bytes[drop]
+}
+
+priv fn format_cluster_id(idx: u64) -> str {
+    let n = idx + 1
+    if n < 10 { "c0$n" } else { "c$n" }
+}
+
+priv fn estimate_file_bytes(
+    mut r: rgraphd.bare.Repo, base_tree: Option<git.Oid>, head_tree: git.Oid, path: str, mut probe_budget: u64,
+) -> u64
+    needs { std.sys.Fs, std.os.Libc, rgraphd.residency.C } fails { rgraphd.bare.Refused } {
+    let a: u64 = 0
+    if base_tree is .Some(bt) {
+        if r.tree_entry(bt, path)? is .Some(e) && e.kind is .File {
+            a = r.blob_header_size(e.oid, MAX_FILE_EST_BYTES, mut probe_budget) ?? DEFAULT_EST_BYTES
+        }
+    }
+    let b: u64 = 0
+    if r.tree_entry(head_tree, path)? is .Some(e) && e.kind is .File {
+        b = r.blob_header_size(e.oid, MAX_FILE_EST_BYTES, mut probe_budget) ?? DEFAULT_EST_BYTES
+    }
+    let est = std.num.max(a, b)
+    if est == 0 { DEFAULT_EST_BYTES } else { std.num.min(est, MAX_FILE_EST_BYTES) }
+}
+
+priv fn canonical_plan_digest(a: PlanAsk, clusters: [Vec<str>]) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"base_oid\":")
+    std.json.push_str(mut buf, a.base_oid)
+    buf.push_str(",\"changed_digest\":")
+    std.json.push_str(mut buf, a.changed_digest)
+    buf.push_str(",\"clusters\":[")
+    for i in 0..clusters.len {
+        if i > 0 { buf.push_byte(',') }
+        buf.push_str("{\"cluster_id\":")
+        std.json.push_str(mut buf, format_cluster_id(i))
+        buf.push_str(",\"files\":[")
+        let files: view Vec<str> = clusters[i]
+        for j in 0..files.len() {
+            if j > 0 { buf.push_byte(',') }
+            std.json.push_str(mut buf, files[j])
+        }
+        buf.push_str("]}")
+    }
+    buf.push_str("],\"head_oid\":")
+    std.json.push_str(mut buf, a.head_oid)
+    buf.push_str(",\"merge_base_oid\":")
+    std.json.push_str(mut buf, a.merge_base_oid)
+    buf.push_str(",\"repo_id\":")
+    std.json.push_str(mut buf, a.repo_id)
+    buf.push_str(",\"version\":1}")
+    std.enc.hex_str(std.crypto.sha256(buf.view_of()))
+}
+
+/// Executes `POST /v1/review-plan`.
+pub fn handle(
+    store: rgraphd.bare.Store, body: [u8], pins: Option<rgraphd.residency.Pins>, require_pins: bool,
+) -> std.bytes.Bytes
+    needs { std.sys.Fs, std.os.Libc, rgraphd.residency.C } fails { rgraphd.bare.Refused } {
+    let a = std.json.decode_bytes<PlanAsk>(body) catch { _ => fail refuse("the body isn't what this endpoint takes") }
+    let visit = store.enter_strict(a.repo_id, a.storage_path, pins, require_pins)?
+    defer store.leave(move visit)
+    let r = rgraphd.bare.open(visit)?
+    let head_oid = r.oid(a.head_oid)?
+    let base_oid = r.oid(a.base_oid)?
+    let merge_base_oid = r.oid(a.merge_base_oid)?
+    let head_tree = r.tree(head_oid)?
+    if !rgraphd.bare.is_empty_tree(base_oid) { let _ = r.tree(base_oid)? }
+    let merge_base_tree: Option<git.Oid> = if rgraphd.bare.is_empty_tree(merge_base_oid) { .None } else { .Some(r.tree(merge_base_oid)?) }
+
+    for p in a.changed_files {
+        if !rgraphd.bare.valid_path(p) { fail refuse("invalid relative path") }
+    }
+    if a.changed_files.len() > MAX_CHANGED_FILES {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"status\":\"over_review_cap\",\"reason\":\"too_many_changed_files\",\"repo_id\":")
+        std.json.push_str(mut out, a.repo_id)
+        out.push_str(",\"head_oid\":")
+        std.json.push_str(mut out, a.head_oid)
+        out.push_str(",\"total_changed_files\":${a.changed_files.len()},\"max_changed_files\":$MAX_CHANGED_FILES,\"clusters\":[]}")
+        return out
+    }
+
+    // Deduplicate and sort changed files deterministically.
+    let seen: Set<str> = Set.new()
+    let files: Vec<str> = []
+    for p in a.changed_files {
+        if seen.insert(p.clone()) { files.push(p.clone()) }
+    }
+    files.sort()
+
+    let n = files.len()
+    let est: Vec<u64> = []
+    let index_of: Map<str, u64> = Map.new()
+    let probe_budget = PLAN_PROBE_BUDGET
+    for i in 0..n {
+        index_of.insert(files[i].clone(), i)
+        est.push(estimate_file_bytes(mut r, merge_base_tree, head_tree, files[i], mut probe_budget)?)
+    }
+
+    // Union-find initialized to each file.
+    let parent: Vec<u64> = []
+    let sz: Vec<u64> = []
+    let bytes: Vec<u64> = []
+    for i in 0..n {
+        parent.push(i)
+        sz.push(1)
+        bytes.push(est[i])
+    }
+
+    // 1-hop graph connectivity grouping when a warm snapshot is already cached (never blocks/builds).
+    if store.read_cached_graph(r, head_oid) is .Some(held) {
+        let s: view rgraphd.snap.Snapshot = held.s
+        for i in 0..n {
+            let fid = s.find_file(files[i])
+            if fid == rgraphd.snap.NONE { continue }
+            let f = s.file(fid)
+            for nid in f.lo..f.hi {
+                // Outgoing and incoming 1-hop calls/references/imports.
+                for incoming in [false, true] {
+                    let (lo, hi) = s.edge_range(nid, incoming)
+                    for ei in lo..hi {
+                        let e = s.edge(ei, incoming)
+                        if e.kind != rgraphd.facts.CALLS && e.kind != rgraphd.facts.REFERENCES && e.kind != rgraphd.facts.IMPORTS { continue }
+                        let target_file = s.node(e.target).file
+                        if target_file == fid { continue }
+                        let tpath = std.text.from_utf8_lossy(s.file_path(target_file))
+                        if index_of.lookup(tpath) is .Some(j) {
+                            uf_try_union(mut parent, mut sz, mut bytes, i, j)
+                        }
+                    }
+                }
+            }
+        }
+        store.release(move held)
+    }
+
+    // Collect graph components, each keyed by its deterministic crate/top-2-dir prefix + first file.
+    let comp_files: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..n {
+        let root = uf_find(mut parent, i)
+        let list = comp_files.remove(root) ?? []
+        list.push(i)
+        comp_files.insert(root, move list)
+    }
+    let comps: Vec<(str, str, Vec<u64>, u64)> = []
+    for (_root, idxs) in move comp_files.entries() {
+        idxs.sort()
+        let total: u64 = 0
+        for idx in idxs { total += est[idx] }
+        let first = files[idxs[0]].clone()
+        let pref = bucket_prefix(first)
+        comps.push((pref, first, move idxs, total))
+    }
+    comps.sort_by() { x, y =>
+        let c = std.text.cmp(x.0, y.0)
+        if !(c is .Equal) { c } else { std.text.cmp(x.1, y.1) }
+    }
+
+    // Pack components with the same prefix first, then pack adjacent components while respecting bounds.
+    let packed_idxs: Vec<(str, Vec<u64>, u64)> = []
+    for (pref, _first, idxs, total) in move comps {
+        let placed = false
+        if packed_idxs.len() > 0 {
+            let last = packed_idxs.len() - 1
+            if packed_idxs[last].0 == pref
+                && packed_idxs[last].1.len() + idxs.len() <= MAX_CLUSTER_FILES
+                && packed_idxs[last].2 + total <= MAX_CLUSTER_BYTES
+            {
+                for idx in idxs { packed_idxs[last].1.push(idx) }
+                packed_idxs[last].2 += total
+                placed = true
+            }
+        }
+        if !placed { packed_idxs.push((pref, move idxs, total)) }
+    }
+
+    // If prefix buckets still exceed MAX_CLUSTERS (or to coalesce tiny single-file buckets cleanly when >16),
+    // deterministically merge adjacent small buckets that fit within cluster limits.
+    let clusters: Vec<Vec<str>> = []
+    if packed_idxs.len() > MAX_CLUSTERS {
+        let merged: Vec<(Vec<u64>, u64)> = []
+        for (_pref, idxs, total) in move packed_idxs {
+            if merged.len() > 0 {
+                let last = merged.len() - 1
+                if merged[last].0.len() + idxs.len() <= MAX_CLUSTER_FILES
+                    && merged[last].1 + total <= MAX_CLUSTER_BYTES
+                {
+                    for idx in idxs { merged[last].0.push(idx) }
+                    merged[last].1 += total
+                    continue
+                }
+            }
+            merged.push((move idxs, total))
+        }
+        for (idxs, _total) in move merged {
+            let fs: Vec<str> = []
+            for idx in idxs { fs.push(files[idx].clone()) }
+            fs.sort()
+            clusters.push(move fs)
+        }
+    } else {
+        for (_pref, idxs, _total) in move packed_idxs {
+            let fs: Vec<str> = []
+            for idx in idxs { fs.push(files[idx].clone()) }
+            fs.sort()
+            clusters.push(move fs)
+        }
+    }
+
+    clusters.sort_by() { x, y =>
+        if x.len() == 0 && y.len() == 0 { .Equal }
+        else if x.len() == 0 { .Less }
+        else if y.len() == 0 { .Greater }
+        else { std.text.cmp(x[0], y[0]) }
+    }
+
+    if clusters.len() > MAX_CLUSTERS {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"status\":\"over_review_cap\",\"reason\":\"too_many_clusters\",\"repo_id\":")
+        std.json.push_str(mut out, a.repo_id)
+        out.push_str(",\"head_oid\":")
+        std.json.push_str(mut out, a.head_oid)
+        out.push_str(",\"total_changed_files\":$n,\"cluster_count\":${clusters.len()},\"max_clusters\":$MAX_CLUSTERS,\"clusters\":[]}")
+        return out
+    }
+
+    let digest = canonical_plan_digest(a, clusters.view_of())
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"status\":\"ok\",\"repo_id\":")
+    std.json.push_str(mut out, a.repo_id)
+    out.push_str(",\"head_oid\":")
+    std.json.push_str(mut out, a.head_oid)
+    out.push_str(",\"plan_digest\":")
+    std.json.push_str(mut out, digest)
+    out.push_str(",\"total_changed_files\":$n,\"clusters\":[")
+    for i in 0..clusters.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"cluster_id\":")
+        std.json.push_str(mut out, format_cluster_id(i))
+        out.push_str(",\"files\":[")
+        let fs: view Vec<str> = clusters[i]
+        for j in 0..fs.len() {
+            if j > 0 { out.push_byte(',') }
+            std.json.push_str(mut out, fs[j])
+        }
+        out.push_str("]}")
+    }
+    out.push_str("]}")
+    out
+}

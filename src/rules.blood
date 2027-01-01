@@ -1,0 +1,560 @@
+/// Dedicated CST rule walker for Stage-0 deterministic review checks.
+///
+/// Kept completely separate from `rgraphd.facts` so graph cache files never bloat.
+/// Only emits mechanically verifiable rules on added/changed lines, skipping test files
+/// and `#[cfg(test)]` blocks so blocking rules maintain 0 false positives on clean code.
+namespace rgraphd.rules
+
+pub struct RuleHit {
+    pub severity: str
+    pub rule: str
+    pub line: u32
+    pub end_line: u32
+    pub title: str
+    pub symbol: str
+}
+
+/// Whether `path` is a test, benchmark, or example file where blocking security/safety rules are skipped.
+pub fn is_test_path(path: str) -> bool {
+    if path.starts_with("tests/") || path.contains("/tests/")
+        || path.starts_with("benches/") || path.contains("/benches/")
+        || path.starts_with("examples/") || path.contains("/examples/")
+        || path.starts_with("test_") || path.contains("/test_")
+    {
+        return true
+    }
+    path.ends_with("_test.rs") || path.ends_with("_tests.rs")
+        || path.ends_with("_test.go")
+        || path.ends_with(".test.ts") || path.ends_with(".test.tsx")
+        || path.ends_with(".test.js") || path.ends_with(".test.jsx")
+        || path.ends_with(".spec.ts") || path.ends_with(".spec.tsx")
+        || path.ends_with(".spec.js") || path.ends_with(".spec.jsx")
+        || path.ends_with("_test.py") || path.ends_with("_tests.blood")
+}
+
+/// Checks whether a line range `[lo, hi]` (1-based inclusive) intersects `changed_lines`.
+priv fn touches_changed(lo: u32, hi: u32, changed: Set<u32>) -> bool {
+    if changed.is_empty() { return false }
+    let a = if lo == 0 { 1u32 } else { lo }
+    let b = if hi < a { a } else { hi }
+    for line in a..b + 1 {
+        if changed.contains(line) { return true }
+    }
+    false
+}
+
+/// Byte start offset of each 1-based line (index `l - 1`), plus final sentinel `src.len`.
+priv fn line_starts(src: [u8]) -> Vec<u64> {
+    let starts: Vec<u64> = [0]
+    let at: u64 = 0
+    while at < src.len {
+        let nl = std.bytes.find_byte(src, at, src.len, '\n')
+        if nl >= src.len {
+            starts.push(src.len)
+            break
+        }
+        at = nl + 1
+        starts.push(at)
+    }
+    starts
+}
+
+/// Returns the bytes of 1-based line `line`, or empty slice if out of bounds.
+priv fn line_slice(src: [u8], starts: [u64], line: u32) -> [u8] {
+    if line == 0 { return b"" }
+    let idx = (line - 1).to_u64()
+    if idx + 1 >= starts.len { return b"" }
+    src[starts[idx]..starts[idx + 1]]
+}
+
+priv fn ascii_lower_contains(hay: [u8], needle_lower: [u8]) -> bool {
+    if needle_lower.len == 0 { return true }
+    if hay.len < needle_lower.len { return false }
+    let limit = hay.len - needle_lower.len + 1
+    for i in 0..limit {
+        let ok = true
+        for j in 0..needle_lower.len {
+            let c = hay[i + j]
+            let lc = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+            if lc != needle_lower[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn trimmed(b: [u8]) -> [u8] {
+    let lo: u64 = 0
+    let hi = b.len
+    while lo < hi && (b[lo] == ' ' || b[lo] == '\t' || b[lo] == '\r' || b[lo] == '\n') { lo += 1 }
+    while hi > lo && (b[hi - 1] == ' ' || b[hi - 1] == '\t' || b[hi - 1] == '\r' || b[hi - 1] == '\n') { hi -= 1 }
+    b[lo..hi]
+}
+
+/// Checks if a Rust `unsafe` on 1-based `line` has an adjacent `// SAFETY:` comment on the same line,
+/// within the 3 preceding lines, or in the contiguous comment/attribute block immediately above it.
+priv fn has_safety_comment(src: [u8], starts: [u64], line: u32) -> bool {
+    // Check same line first.
+    let cur = line_slice(src, starts, line)
+    if (std.bytes.find(cur, 0, cur.len, b"//") < cur.len || std.bytes.find(cur, 0, cur.len, b"/*") < cur.len)
+        && ascii_lower_contains(cur, b"safety:")
+    {
+        return true
+    }
+    // Check up to 3 preceding lines unconditionally, then keep walking while inside a contiguous
+    // comment/attribute block above the unsafe item so multi-line SAFETY comments never false-positive.
+    let l = line
+    let dist: u32 = 0
+    while l > 1 {
+        l -= 1
+        dist += 1
+        let raw = trimmed(line_slice(src, starts, l))
+        let is_comment = std.bytes.starts_with(raw, b"//") || std.bytes.starts_with(raw, b"/*") || std.bytes.starts_with(raw, b"*")
+        if is_comment && ascii_lower_contains(raw, b"safety:") { return true }
+        if dist <= 3 { continue }
+        let is_attr = std.bytes.starts_with(raw, b"#[")
+        if !is_comment && !is_attr { break }
+    }
+    false
+}
+
+/// Whether `attr_text` marks a test module or test function (`#[cfg(test)]`, `#[test]`, `#[tokio::test]`, etc.).
+priv fn is_test_attr(b: [u8]) -> bool {
+    if std.bytes.find(b, 0, b.len, b"cfg(test)") < b.len { return true }
+    if std.bytes.find(b, 0, b.len, b"cfg(any(") < b.len && std.bytes.find(b, 0, b.len, b"test") < b.len { return true }
+    if std.bytes.find(b, 0, b.len, b"[test]") < b.len || std.bytes.find(b, 0, b.len, b"::test]") < b.len
+        || std.bytes.find(b, 0, b.len, b"::test(") < b.len
+    {
+        return true
+    }
+    false
+}
+
+@derive(Copy, Eq)
+priv enum NKind {
+    Other
+    Comment
+    StringLit
+    Attribute
+    UnsafeBlock
+    FnItem
+    FnModifiers
+    Call
+    MacroCall
+    Arguments
+    FieldAssign
+}
+
+priv struct RuleLang {
+    lang: u8
+    ptr: u64
+    aliases: rgraphd.ts.Aliases
+    kinds: Vec<NKind>
+    f_function: u16
+    f_arguments: u16
+    f_macro: u16
+}
+
+priv fn classify(lang: u8, name: str) -> NKind {
+    match name {
+        "line_comment" | "block_comment" | "comment" | "doc_comment" => return .Comment,
+        "string_literal" | "raw_string_literal" | "interpreted_string_literal" | "raw_string" | "string" | "string_content" => return .StringLit,
+        "attribute_item" => return .Attribute,
+        _ => {},
+    }
+    if lang == rgraphd.grammar.RUST {
+        match name {
+            "unsafe_block" => .UnsafeBlock,
+            "function_item" => .FnItem,
+            "function_modifiers" => .FnModifiers,
+            "call_expression" => .Call,
+            "macro_invocation" => .MacroCall,
+            "arguments" => .Arguments,
+            _ => .Other,
+        }
+    } else if lang == rgraphd.grammar.GO {
+        match name {
+            "call_expression" => .Call,
+            "argument_list" => .Arguments,
+            _ => .Other,
+        }
+    } else if lang == rgraphd.grammar.TYPESCRIPT || lang == rgraphd.grammar.TSX || lang == rgraphd.grammar.JAVASCRIPT {
+        match name {
+            "call_expression" => .Call,
+            "arguments" => .Arguments,
+            _ => .Other,
+        }
+    } else if lang == rgraphd.grammar.PYTHON {
+        match name {
+            "call" => .Call,
+            "argument_list" => .Arguments,
+            _ => .Other,
+        }
+    } else if lang == rgraphd.grammar.BLOOD {
+        match name {
+            "field_init" | "struct_field" | "field" => .FieldAssign,
+            _ => .Other,
+        }
+    } else {
+        .Other
+    }
+}
+
+priv fn load_lang(lang: u8) -> RuleLang needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    let ptr = match lang {
+        1 => rgraphd.ts.C.lang_rust(),
+        2 => rgraphd.ts.C.lang_go(),
+        3 => rgraphd.ts.C.lang_typescript(),
+        4 => rgraphd.ts.C.lang_tsx(),
+        5 => rgraphd.ts.C.lang_javascript(),
+        6 => rgraphd.ts.C.lang_python(),
+        7 => rgraphd.ts.C.lang_elixir(),
+        _ => rgraphd.ts.C.lang_blood(),
+    }
+    let kinds: Vec<NKind> = []
+    for i in 0..rgraphd.ts.C.symbol_count(ptr) {
+        let k: NKind = .Other
+        if rgraphd.ts.C.symbol_name(ptr, i.to_u16()) is .Some(c) {
+            let name = c.to_str() catch { _ => "" }
+            k = classify(lang, name)
+        }
+        kinds.push(k)
+    }
+    RuleLang {
+        lang: lang,
+        ptr: ptr,
+        aliases: rgraphd.ts.Aliases.of(ptr),
+        kinds: kinds,
+        f_function: rgraphd.ts.C.field_id(ptr, b"function", 8),
+        f_arguments: rgraphd.ts.C.field_id(ptr, b"arguments", 9),
+        f_macro: rgraphd.ts.C.field_id(ptr, b"macro", 5),
+    }
+}
+
+priv fn RuleLang.kind(rl: RuleLang, n: rgraphd.ts.Node) -> NKind needs { rgraphd.ts.Mem } {
+    let s = n.symbol()
+    if s < rl.kinds.len() { rl.kinds[s] } else { .Other }
+}
+
+priv fn field_node(tree: u64, n: rgraphd.ts.Node, fid: u16) -> Option<rgraphd.ts.Node> needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    if fid == 0 { return .None }
+    let c = rgraphd.ts.C.child_by_field(n.to_c(tree), fid)
+    if c.id == 0 { .None } else { .Some(rgraphd.ts.Node.from_c(c)) }
+}
+
+priv fn slice_of(src: [u8], n: rgraphd.ts.Node) -> [u8] needs { rgraphd.ts.Mem } {
+    let lo = std.num.min(n.byte.to_u64(), src.len)
+    let hi = std.num.min(n.end_byte().to_u64(), src.len)
+    if hi < lo { b"" } else { src[lo..hi] }
+}
+
+/// Searches CST subtree for a `macro_invocation` invoking `format!`.
+priv fn has_format_macro(rl: RuleLang, tree: u64, src: [u8], n: rgraphd.ts.Node, depth: u64) -> bool needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    if depth > 32 { return false }
+    let k = rl.kind(n)
+    if k is .Comment || k is .StringLit { return false }
+    if k is .MacroCall {
+        if field_node(tree, n, rl.f_macro) is .Some(m) {
+            let txt = trimmed(slice_of(src, m))
+            if std.bytes.eq(txt, b"format") || std.bytes.ends_with(txt, b"::format") { return true }
+        }
+    }
+    let kids = n.kids(rl.aliases)
+    while !kids.done() {
+        let c = kids.next()
+        if has_format_macro(rl, tree, src, c, depth + 1) { return true }
+    }
+    false
+}
+
+/// Whether `args` contains a shell interpreter string literal `"sh"`, `"/bin/sh"`, `"bash"`, or `"/bin/bash"`.
+priv fn has_shell_bin_arg(b: [u8]) -> bool {
+    std.bytes.find(b, 0, b.len, b"\"sh\"") < b.len
+        || std.bytes.find(b, 0, b.len, b"\"/bin/sh\"") < b.len
+        || std.bytes.find(b, 0, b.len, b"\"bash\"") < b.len
+        || std.bytes.find(b, 0, b.len, b"\"/bin/bash\"") < b.len
+}
+
+/// Whether `b` contains `"-c"`.
+priv fn has_dash_c(b: [u8]) -> bool {
+    std.bytes.find(b, 0, b.len, b"\"-c\"") < b.len
+}
+
+/// Whether a Rust statement/chain starting at `call_end` (up to next `;` or `}` or 512 bytes) has `"-c"`.
+priv fn chain_has_dash_c(src: [u8], call_end: u64) -> bool {
+    let hi = std.num.min(src.len, call_end + 512)
+    let semi = std.bytes.find_byte(src, call_end, hi, ';')
+    let stop = std.num.min(hi, semi)
+    has_dash_c(src[call_end..stop])
+}
+
+/// Whether `args` has `shell=True` (ignoring spaces around `=`).
+priv fn has_python_shell_true(b: [u8]) -> bool {
+    let at: u64 = 0
+    while at < b.len {
+        let pos = std.bytes.find(b, at, b.len, b"shell")
+        if pos >= b.len { return false }
+        // Check identifier boundary before `shell`.
+        let before_ok = pos == 0 || !((b[pos - 1] >= 'a' && b[pos - 1] <= 'z') || (b[pos - 1] >= 'A' && b[pos - 1] <= 'Z') || (b[pos - 1] >= '0' && b[pos - 1] <= '9') || b[pos - 1] == '_')
+        if before_ok {
+            let p = pos + 5
+            while p < b.len && (b[p] == ' ' || b[p] == '\t') { p += 1 }
+            if p < b.len && b[p] == '=' {
+                p += 1
+                while p < b.len && (b[p] == ' ' || b[p] == '\t') { p += 1 }
+                if p + 4 <= b.len && std.bytes.eq(b[p..p + 4], b"True") {
+                    let after_ok = p + 4 == b.len || !((b[p + 4] >= 'a' && b[p + 4] <= 'z') || (b[p + 4] >= 'A' && b[p + 4] <= 'Z') || (b[p + 4] >= '0' && b[p + 4] <= '9') || b[p + 4] == '_')
+                    if after_ok { return true }
+                }
+            }
+        }
+        at = pos + 5
+    }
+    false
+}
+
+priv fn ends_with_ident(hay: [u8], suffix: [u8]) -> bool {
+    if !std.bytes.ends_with(hay, suffix) { return false }
+    if hay.len == suffix.len { return true }
+    let prev = hay[hay.len - suffix.len - 1]
+    prev == '.' || prev == ':' || prev == ' ' || prev == '\t' || prev == '\n'
+}
+
+priv fn is_rust_sql_callee(fn_txt: [u8]) -> bool {
+    std.bytes.ends_with(fn_txt, b"sqlx::query")
+        || std.bytes.ends_with(fn_txt, b"sqlx::query_as")
+        || std.bytes.ends_with(fn_txt, b"sqlx::query_scalar")
+        || std.bytes.ends_with(fn_txt, b"sqlx::raw_sql")
+        || std.bytes.ends_with(fn_txt, b".execute")
+}
+
+priv fn looks_like_sql(b: [u8]) -> bool {
+    ascii_lower_contains(b, b"select ")
+        || ascii_lower_contains(b, b"insert ")
+        || ascii_lower_contains(b, b"update ")
+        || ascii_lower_contains(b, b"delete ")
+        || ascii_lower_contains(b, b"drop ")
+        || ascii_lower_contains(b, b"alter ")
+}
+
+priv struct WalkCtx {
+    rl: RuleLang
+    tree: u64
+    starts: Vec<u64>
+    changed: Set<u32>
+    is_package_blood: bool
+    skip_non_blood: bool
+    hits: Vec<RuleHit>
+    seen_keys: Set<str>
+}
+
+priv fn WalkCtx.emit(mut ctx: WalkCtx, severity: str, rule: str, line: u32, end_line: u32, title: str, symbol: str) {
+    let key = "$rule:$line"
+    if !ctx.seen_keys.insert(key) { return }
+    ctx.hits.push(RuleHit {
+        severity: severity.clone(),
+        rule: rule.clone(),
+        line: line,
+        end_line: if end_line < line { line } else { end_line },
+        title: title.clone(),
+        symbol: symbol.clone(),
+    })
+}
+
+priv fn WalkCtx.walk(mut ctx: WalkCtx, src: [u8], n: rgraphd.ts.Node, in_test: bool, depth: u64) needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    if depth > 512 { return }
+    let k = ctx.rl.kind(n)
+    if k is .Comment || k is .StringLit { return }
+
+    // Package.blood `allow_ffi: true` check.
+    if ctx.is_package_blood && ctx.rl.lang == rgraphd.grammar.BLOOD {
+        let line = n.row + 1
+        let end_line = n.end_row() + 1
+        if touches_changed(line, end_line, ctx.changed) {
+            let txt = trimmed(slice_of(src, n))
+            if std.bytes.starts_with(txt, b"allow_ffi") && txt.len < 64 {
+                let colon = std.bytes.find_byte(txt, 0, txt.len, ':')
+                if colon < txt.len {
+                    let key_part = trimmed(txt[0..colon])
+                    let val_part = trimmed(txt[colon + 1..txt.len])
+                    if std.bytes.eq(key_part, b"allow_ffi")
+                        && (std.bytes.eq(val_part, b"true") || std.bytes.starts_with(val_part, b"true,"))
+                    {
+                        ctx.emit("major", "blood/allow-ffi-added", line, end_line, "allow_ffi: true added in package.blood", "package.blood")
+                    }
+                }
+            }
+        }
+    }
+
+    if !in_test && !ctx.skip_non_blood {
+        if ctx.rl.lang == rgraphd.grammar.RUST {
+            if k is .UnsafeBlock {
+                let line = n.row + 1
+                if ctx.changed.contains(line) && !has_safety_comment(src, ctx.starts.view_of(), line) {
+                    ctx.emit("major", "rust/unsafe-missing-safety-comment", line, n.end_row() + 1, "unsafe block added without adjacent // SAFETY: comment", "unsafe")
+                }
+            } else if k is .FnItem {
+                // Check if function has `unsafe` in its `function_modifiers` child.
+                let kids = n.kids(ctx.rl.aliases)
+                while !kids.done() {
+                    let c = kids.next()
+                    if ctx.rl.kind(c) is .FnModifiers {
+                        let mtxt = slice_of(src, c)
+                        if std.bytes.find(mtxt, 0, mtxt.len, b"unsafe") < mtxt.len {
+                            let line = c.row + 1
+                            if ctx.changed.contains(line) && !has_safety_comment(src, ctx.starts.view_of(), line) {
+                                ctx.emit("major", "rust/unsafe-missing-safety-comment", line, line, "unsafe fn added without adjacent // SAFETY: comment", "unsafe_fn")
+                            }
+                        }
+                        break
+                    }
+                }
+            } else if k is .Call {
+                let line = n.row + 1
+                let end_line = n.end_row() + 1
+                if touches_changed(line, end_line, ctx.changed) {
+                    if field_node(ctx.tree, n, ctx.rl.f_function) is .Some(fn_n) && field_node(ctx.tree, n, ctx.rl.f_arguments) is .Some(args_n) {
+                        let fn_txt = trimmed(slice_of(src, fn_n))
+                        let args_txt = slice_of(src, args_n)
+                        // Rule: Command::new("sh"|"bash") with "-c".
+                        if (std.bytes.eq(fn_txt, b"Command::new") || std.bytes.ends_with(fn_txt, b"::Command::new"))
+                            && has_shell_bin_arg(args_txt)
+                            && chain_has_dash_c(src, n.end_byte().to_u64())
+                        {
+                            ctx.emit("major", "security/shell-exec", line, end_line, "shell execution via Command::new(\"sh\"|\"bash\") with -c", "Command::new")
+                        }
+                        // Rule: format! inside SQL query.
+                        if is_rust_sql_callee(fn_txt) && has_format_macro(ctx.rl, ctx.tree, src, args_n, 0) {
+                            ctx.emit("major", "security/sql-format-interpolation", line, end_line, "format! macro interpolated into SQL query/execute call", "sql_query")
+                        }
+                    }
+                }
+            }
+        } else if ctx.rl.lang == rgraphd.grammar.GO && k is .Call {
+            let line = n.row + 1
+            let end_line = n.end_row() + 1
+            if touches_changed(line, end_line, ctx.changed) {
+                if field_node(ctx.tree, n, ctx.rl.f_function) is .Some(fn_n) && field_node(ctx.tree, n, ctx.rl.f_arguments) is .Some(args_n) {
+                    let fn_txt = trimmed(slice_of(src, fn_n))
+                    let args_txt = slice_of(src, args_n)
+                    if (ends_with_ident(fn_txt, b"exec.Command") || ends_with_ident(fn_txt, b"exec.CommandContext"))
+                        && has_shell_bin_arg(args_txt) && has_dash_c(args_txt)
+                    {
+                        ctx.emit("major", "security/shell-exec", line, end_line, "shell execution via exec.Command(\"sh\"|\"bash\", \"-c\", ...)", "exec.Command")
+                    }
+                    if (std.bytes.ends_with(fn_txt, b".Query") || std.bytes.ends_with(fn_txt, b".QueryRow")
+                        || std.bytes.ends_with(fn_txt, b".Exec") || std.bytes.ends_with(fn_txt, b".QueryContext")
+                        || std.bytes.ends_with(fn_txt, b".ExecContext"))
+                        && std.bytes.find(args_txt, 0, args_txt.len, b"fmt.Sprintf(") < args_txt.len
+                    {
+                        ctx.emit("major", "security/sql-format-interpolation", line, end_line, "fmt.Sprintf interpolated into SQL database call", "sql_query")
+                    }
+                }
+            }
+        } else if ctx.rl.lang == rgraphd.grammar.PYTHON && k is .Call {
+            let line = n.row + 1
+            let end_line = n.end_row() + 1
+            if touches_changed(line, end_line, ctx.changed) {
+                if field_node(ctx.tree, n, ctx.rl.f_function) is .Some(fn_n) && field_node(ctx.tree, n, ctx.rl.f_arguments) is .Some(args_n) {
+                    let fn_txt = trimmed(slice_of(src, fn_n))
+                    let args_txt = slice_of(src, args_n)
+                    if std.bytes.starts_with(fn_txt, b"subprocess.") && has_python_shell_true(args_txt) {
+                        ctx.emit("major", "security/shell-exec", line, end_line, "shell execution via subprocess with shell=True", "subprocess")
+                    }
+                    if (std.bytes.ends_with(fn_txt, b".execute") || std.bytes.ends_with(fn_txt, b".executemany"))
+                        && (std.bytes.find(args_txt, 0, args_txt.len, b"f\"") < args_txt.len
+                            || std.bytes.find(args_txt, 0, args_txt.len, b"f'") < args_txt.len
+                            || std.bytes.find(args_txt, 0, args_txt.len, b".format(") < args_txt.len)
+                        && looks_like_sql(args_txt)
+                    {
+                        ctx.emit("major", "security/sql-format-interpolation", line, end_line, "formatted string interpolated into SQL execute call", "sql_query")
+                    }
+                }
+            }
+        } else if (ctx.rl.lang == rgraphd.grammar.TYPESCRIPT || ctx.rl.lang == rgraphd.grammar.TSX || ctx.rl.lang == rgraphd.grammar.JAVASCRIPT) && k is .Call {
+            let line = n.row + 1
+            let end_line = n.end_row() + 1
+            if touches_changed(line, end_line, ctx.changed) {
+                if field_node(ctx.tree, n, ctx.rl.f_function) is .Some(fn_n) && field_node(ctx.tree, n, ctx.rl.f_arguments) is .Some(args_n) {
+                    let fn_txt = trimmed(slice_of(src, fn_n))
+                    let args_txt = slice_of(src, args_n)
+                    if std.bytes.eq(fn_txt, b"child_process.exec") || std.bytes.eq(fn_txt, b"child_process.execSync")
+                        || std.bytes.ends_with(fn_txt, b".child_process.exec")
+                    {
+                        ctx.emit("major", "security/shell-exec", line, end_line, "shell execution via child_process.exec", "child_process.exec")
+                    }
+                    if (std.bytes.ends_with(fn_txt, b".query") || std.bytes.ends_with(fn_txt, b".execute"))
+                        && std.bytes.find(args_txt, 0, args_txt.len, b"`") < args_txt.len
+                        && std.bytes.find(args_txt, 0, args_txt.len, b"${") < args_txt.len
+                        && looks_like_sql(args_txt)
+                    {
+                        ctx.emit("major", "security/sql-format-interpolation", line, end_line, "template interpolation inside SQL query call", "sql_query")
+                    }
+                }
+            }
+        }
+    }
+
+    // Walk children, flattening invisible tree-sitter repeat nodes so `#[cfg(test)]` / `#[test]`
+    // attributes propagate cleanly to the immediately following sibling item.
+    if n.has_visible_children() {
+        let next_is_test = false
+        ctx.level(src, n, in_test, mut next_is_test, depth + 1)
+    }
+}
+
+priv fn WalkCtx.level(mut ctx: WalkCtx, src: [u8], n: rgraphd.ts.Node, in_test: bool, mut next_is_test: bool, depth: u64) needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    if depth > 512 { return }
+    let kids = n.kids(ctx.rl.aliases)
+    while !kids.done() {
+        let c = kids.next()
+        if !c.visible() {
+            if c.has_visible_children() { ctx.level(src, c, in_test, mut next_is_test, depth + 1) }
+            continue
+        }
+        let ck = ctx.rl.kind(c)
+        if ck is .Comment { continue }
+        if ck is .Attribute {
+            if ctx.rl.lang == rgraphd.grammar.RUST && is_test_attr(slice_of(src, c)) {
+                next_is_test = true
+            }
+            continue
+        }
+        ctx.walk(src, c, in_test || next_is_test, depth)
+        next_is_test = false
+    }
+}
+
+/// Runs all deterministic CST rules on `src` at `path`, firing only on `changed_lines` (1-based).
+pub fn check_file(path: str, lang: u8, src: [u8], changed_lines: Set<u32>) -> Vec<RuleHit>
+    needs { rgraphd.ts.C, rgraphd.ts.Mem } {
+    if lang == 0 || src.len == 0 || changed_lines.is_empty() { return [] }
+    let is_pkg = path == "package.blood" || path.ends_with("/package.blood")
+    let skip = is_test_path(path)
+    if skip && !is_pkg { return [] }
+    let rl = load_lang(lang)
+    let parser = rgraphd.ts.C.parser_new()
+    if parser == 0 { return [] }
+    defer rgraphd.ts.C.parser_delete(parser)
+    if !rgraphd.ts.C.parser_set_language(parser, rl.ptr) { return [] }
+    let tree = rgraphd.ts.C.parse(parser, 0, src, src.len.to_u32())
+    if tree == 0 { return [] }
+    defer rgraphd.ts.C.tree_delete(tree)
+    let root = rgraphd.ts.Node.from_c(rgraphd.ts.C.root(tree))
+    let ctx = WalkCtx {
+        rl: rl,
+        tree: tree,
+        starts: line_starts(src),
+        changed: changed_lines.clone(),
+        is_package_blood: is_pkg,
+        skip_non_blood: skip,
+        hits: [],
+        seen_keys: Set.new(),
+    }
+    ctx.walk(src, root, false, 0)
+    ctx.hits
+}

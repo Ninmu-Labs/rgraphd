@@ -24,13 +24,18 @@ pub struct Store {
     turns: Vec<std.sync.Semaphore>
     /// How many graphs may be built at once.
     builds: std.sync.Semaphore
+    /// Active or waiting foreground builds (`/v1/impact`, `/v1/index-ref`) so background jobs yield.
+    fg_builds: std.sync.Atomic<u64>
     workers: u64
 }
 
 pub fn Store.new(root: str, move residency: rgraphd.residency.Residency, move disk: rgraphd.disk.Disk, builds: u64, workers: u64) -> Store {
     let turns: Vec<std.sync.Semaphore> = []
     for _ in 0..TURNS { turns.push(std.sync.Semaphore.new(1)) }
-    Store { root: root.clone(), residency: move residency, disk: std.sync.Mutex.new<rgraphd.disk.Disk>(move disk), turns: move turns, builds: std.sync.Semaphore.new(builds), workers: workers }
+    Store {
+        root: root.clone(), residency: move residency, disk: std.sync.Mutex.new<rgraphd.disk.Disk>(move disk),
+        turns: move turns, builds: std.sync.Semaphore.new(builds), fg_builds: std.sync.Atomic.new(0u64), workers: workers,
+    }
 }
 
 pub fn Store.close(move st: Store) {
@@ -43,17 +48,19 @@ pub fn Store.close(move st: Store) {
 pub linear struct Visit { id: str, path: str, pass: rgraphd.residency.Pass }
 
 /// A repository that is open for one request. `dir` is the descriptor that its `Visit` holds.
-pub struct Repo { id: str, dir: i32, repo: git.Repo, format: git.ObjectFormat, objects: git.object.Store }
+pub struct Repo { pub id: str, dir: i32, repo: git.Repo, format: git.ObjectFormat, objects: git.object.Store, packs: Option<git.pack.Set> }
 
 /// A graph that is being read.
-linear struct Held { s: rgraphd.snap.Snapshot, pin: u64 }
+pub linear struct Held { pub s: rgraphd.snap.Snapshot, priv pin: u64 }
 
-priv fn let_go(st: Store, move h: Held) {
+pub fn Store.release(st: Store, move h: Held) {
     let Held { s, pin } = move h
     // Unmap it first: only then is its room free.
     rgraphd.snap.Snapshot.close(move s)
     st.disk.with { mut d => d.unpin(pin) }
 }
+
+priv fn let_go(st: Store, move h: Held) { st.release(move h) }
 
 priv fn refuse(why: str) -> Refused { Refused { why: why.clone() } }
 
@@ -77,6 +84,15 @@ pub fn movable(path: str) -> Option<str> {
 priv fn cache_name(id: str, pins: Option<rgraphd.residency.Pins>) -> str fails { Refused } {
     if !rgraphd.disk.valid_id(id) { fail refuse("invalid repository ID") }
     if pins is .Some(p) { rgraphd.residency.cache_name(p, id) } else { id.clone() }
+}
+
+/// Admits a request, refusing unpinned access when residency pins are required or `.repo-residency` is present.
+pub fn Store.enter_strict(st: Store, id: str, storage: str, pins: Option<rgraphd.residency.Pins>, require_pins: bool) -> Visit
+    needs { std.sys.Fs, std.os.Libc, rgraphd.residency.C } fails { Refused } {
+    if (require_pins || st.residency.has_marks()) && pins is .None {
+        fail Refused { why: "residency pins are required", status: .BadRequest }
+    }
+    st.enter(id, storage, pins)?
 }
 
 /// Admits a request that reads the repository at `storage`.
@@ -127,12 +143,18 @@ pub fn open(v: Visit) -> Repo needs { std.sys.Fs, std.os.Libc, rgraphd.residency
             }
         }
         let objects = git.object.Store.open(repo) catch { _ => fail refuse("unreadable object store") }
-        Repo { id: v.id.clone(), dir: dir, repo: repo, format: format, objects: objects }
+        Repo { id: v.id.clone(), dir: dir, repo: repo, format: format, objects: objects, packs: .None }
     }
 }
 
+priv fn Repo.ensure_packs(mut r: Repo) needs { std.sys.Fs } fails { Refused } {
+    if r.packs is .Some(_) { return }
+    let ps = git.pack.Set.open_dir(r.format, r.repo.packs_dir()) catch { _ => fail refuse("unreadable pack store") }
+    r.packs = .Some(ps)
+}
+
 /// The id that `hex` stands for, in the repository's own format.
-priv fn Repo.oid(r: Repo, hex: str) -> git.Oid fails { Refused } {
+pub fn Repo.oid(r: Repo, hex: str) -> git.Oid fails { Refused } {
     if !rgraphd.disk.valid_oid(hex) { fail refuse("invalid commit OID") }
     let .Some(o) = git.Oid.try_from_hex(hex) else { fail refuse("invalid commit OID") }
     if o.format() != r.format { fail refuse("commit OID length does not match repository object format") }
@@ -140,10 +162,157 @@ priv fn Repo.oid(r: Repo, hex: str) -> git.Oid fails { Refused } {
 }
 
 /// The tree of a commit.
-priv fn Repo.tree(mut r: Repo, commit: git.Oid) -> git.Oid needs { std.sys.Fs, std.os.Libc, rgraphd.residency.C } fails { Refused } {
+pub fn Repo.tree(mut r: Repo, commit: git.Oid) -> git.Oid needs { std.sys.Fs, std.os.Libc, rgraphd.residency.C } fails { Refused } {
     provide { rgraphd.residency.Within(r.dir) } {
         let c = r.objects.read_commit(commit) catch { _ => fail refuse("no such commit") }
         c.tree
+    }
+}
+
+/// Kind of a Git tree entry.
+@derive(Copy, Eq)
+pub enum EntryKind { File, Symlink, Gitlink, Other }
+
+/// Inspected tree entry metadata.
+pub struct TreeEntryInfo {
+    pub kind: EntryKind
+    pub mode: u32
+    pub oid: git.Oid
+}
+
+/// Looks up a path in a tree, explicitly preserving file, symlink (`120000`), and gitlink (`160000`) kinds.
+pub fn Repo.tree_entry(mut r: Repo, tree: git.Oid, path: str) -> Option<TreeEntryInfo>
+    needs { std.sys.Fs, std.os.Libc, rgraphd.residency.C } fails { Refused } {
+    provide { rgraphd.residency.Within(r.dir) } {
+        let e = r.objects.read_tree_path(tree, path) catch {
+            git.Error.PathNotFound => return .None,
+            _ => fail refuse("unreadable tree"),
+        }
+        let kind: EntryKind = if e.is_file() {
+            .File
+        } else if e.is_symlink() {
+            .Symlink
+        } else if e.is_gitlink() {
+            .Gitlink
+        } else {
+            .Other
+        }
+        .Some(TreeEntryInfo { kind: kind, mode: e.mode, oid: e.oid })
+    }
+}
+
+/// Pre-inflation bounded header size of a blob object, or `.None` if unreadable/non-blob/budget exhausted.
+/// Bounds both packed (including delta chains) and loose objects to `max_bytes` and decrements `probe_budget`.
+pub fn Repo.blob_header_size(mut r: Repo, oid: git.Oid, max_bytes: u64, mut probe_budget: u64) -> Option<u64>
+    needs { std.sys.Fs, std.os.Libc, rgraphd.residency.C } {
+    if probe_budget == 0 { return .None }
+    provide { rgraphd.residency.Within(r.dir) } {
+        r.ensure_packs() catch { _ => return .None }
+        if std.mem.take(mut r.packs) is .Some(ps) {
+            let found = ps.locate(oid) is .Some(_)
+            if found {
+                let cap = std.num.min(max_bytes, probe_budget)
+                ps.max_object_bytes = cap
+                ps.max_delta_depth = 16
+                let over = false
+                let over_sz: u64 = 0
+                let bad = false
+                let (kind, size) = ps.read_header(oid) catch {
+                    git.Error.ObjectTooLarge { size } => {
+                        over = true
+                        over_sz = size
+                        (git.ObjectKind.Blob, size)
+                    },
+                    _ => {
+                        bad = true
+                        (git.ObjectKind.Blob, 0u64)
+                    },
+                }
+                r.packs = .Some(ps)
+                if over {
+                    probe_budget = if probe_budget > cap { probe_budget - cap } else { 0 }
+                    return .Some(std.num.min(over_sz, max_bytes))
+                }
+                if bad { return .None }
+                probe_budget = if probe_budget > size { probe_budget - size } else { 0 }
+                return if kind is git.ObjectKind.Blob { .Some(size) } else { .None }
+            }
+            r.packs = .Some(ps)
+        }
+        let hdr = r.objects.read_header(oid) catch { _ => return .None }
+        if hdr.kind is git.ObjectKind.Blob { .Some(hdr.size) } else { .None }
+    }
+}
+
+/// Result of a pre-inflation bounded blob read.
+pub enum BlobRead {
+    Ok { bytes: Vec<u8> }
+    Oversized { size: u64 }
+}
+
+/// Reads a blob only if its pre-inflation header size AND inflated bytes are <= `max_bytes`.
+/// Enforces `max_bytes` on BOTH packed objects (including OFS_DELTA / REF_DELTA chains via a bounded
+/// `git.pack.Set`) and loose objects (via `read_header` + `max_object_bytes`) before allocating/inflating.
+pub fn Repo.read_blob_limited(mut r: Repo, oid: git.Oid, max_bytes: u64) -> BlobRead
+    needs { std.sys.Fs, std.os.Libc, rgraphd.residency.C } fails { Refused } {
+    provide { rgraphd.residency.Within(r.dir) } {
+        r.ensure_packs()?
+        // Packed path: cap `packs.max_object_bytes = max_bytes` so non-delta AND delta objects fail
+        // immediately with `ObjectTooLarge` before inflating/applying deltas past `max_bytes`.
+        if std.mem.take(mut r.packs) is .Some(ps) {
+            if ps.locate(oid) is .Some(_) {
+                ps.max_object_bytes = max_bytes
+                let oversized = false
+                let over_size: u64 = 0
+                let failed = false
+                let raw = ps.read(oid) catch {
+                    git.Error.ObjectTooLarge { size } => {
+                        oversized = true
+                        over_size = size
+                        git.pack.RawObject { kind: git.ObjectKind.Blob, data: [] }
+                    },
+                    _ => {
+                        failed = true
+                        git.pack.RawObject { kind: git.ObjectKind.Blob, data: [] }
+                    },
+                }
+                r.packs = .Some(ps)
+                if failed { fail refuse("unreadable file content") }
+                if oversized { return .Oversized { size: over_size } }
+                if !(raw.kind is git.ObjectKind.Blob) { fail refuse("object is not a blob") }
+                if raw.data.len() > max_bytes { return .Oversized { size: raw.data.len() } }
+                return .Ok { bytes: raw.data }
+            }
+            r.packs = .Some(ps)
+        }
+        // Loose path: check 64-byte header prefix first, then cap `max_object_bytes` during inflation.
+        let hdr = r.objects.read_header(oid) catch {
+            git.Error.ObjectTooLarge { size } => return .Oversized { size: size },
+            _ => fail refuse("unreadable file content"),
+        }
+        if !(hdr.kind is git.ObjectKind.Blob) { fail refuse("object is not a blob") }
+        if hdr.size > max_bytes { return .Oversized { size: hdr.size } }
+        let prev = r.objects.max_object_bytes
+        r.objects.max_object_bytes = max_bytes
+        let oversized = false
+        let over_size: u64 = 0
+        let failed = false
+        let bytes = r.objects.read_blob(oid) catch {
+            git.Error.ObjectTooLarge { size } => {
+                oversized = true
+                over_size = size
+                []
+            },
+            _ => {
+                failed = true
+                []
+            },
+        }
+        r.objects.max_object_bytes = prev
+        if failed { fail refuse("unreadable file content") }
+        if oversized { return .Oversized { size: over_size } }
+        if bytes.len() > max_bytes { return .Oversized { size: bytes.len() } }
+        .Ok { bytes: bytes }
     }
 }
 
@@ -163,12 +332,69 @@ priv fn Repo.blob(mut r: Repo, tree: git.Oid, path: str) -> Option<Vec<u8>> need
 // Graphs
 // ---------------------------------------------------------------------------------------------
 
+/// Cache-only warm graph lookup. Never triggers a synchronous build.
+pub fn Store.read_cached_graph(st: Store, r: Repo, commit: git.Oid) -> Option<Held> needs { std.sys.Fs } {
+    let path = "${st.disk.with { mut d => d.root.clone() }}/${r.id}/${commit.to_hex()}.csr"
+    st.read(path, r.id)
+}
+
+/// Outcome of a background graph build.
+pub enum BuildBgResult {
+    Built
+    AlreadyCached
+    CapacityExceeded
+    Failed { why: str }
+}
+
+/// Waits until no foreground `/v1/impact` builds are active AND acquires BOTH `st.turns[turn]`
+/// and `st.builds` in the exact same lock order (`turns[turn] -> builds`) as foreground builds,
+/// using non-blocking `try_acquire` BEFORE the background worker acquires any residency pin.
+/// Returns `false` if the queue was closed.
+priv fn Store.wait_for_bg_build_slot(st: Store, q: IndexQueue, turn: u64) -> bool needs { std.sys.Clock } {
+    while true {
+        if q.is_closed() { return false }
+        if st.fg_builds.load(.SeqCst) == 0 && st.turns[turn].try_acquire(1) {
+            if st.fg_builds.load(.SeqCst) == 0 && st.builds.try_acquire(1) {
+                if st.fg_builds.load(.SeqCst) == 0 { return true }
+                st.builds.release(1)
+            }
+            st.turns[turn].release(1)
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+/// Builds a commit graph in the background while the caller ALREADY holds BOTH `st.turns[turn]`
+/// and `st.builds` permits (acquired in `turns -> builds` order before pinning).
+priv fn Store.build_background_held(st: Store, mut r: Repo, commit: git.Oid) -> BuildBgResult
+    needs { std.sys.Fs, std.tasks.Tasks, std.os.Libc, rgraphd.residency.C, rgraphd.ts.C, rgraphd.ts.Mem } {
+    let path = "${st.disk.with { mut d => d.root.clone() }}/${r.id}/${commit.to_hex()}.csr"
+    if st.read(path, r.id) is .Some(h) {
+        st.release(move h)
+        return .AlreadyCached
+    }
+    let tree = r.tree(commit) catch { e => return .Failed { why: e.why } }
+    let done = try st.build_inner(mut r, commit, tree, path)
+    rgraphd.ts.Mem.trim()
+    match done {
+        .Ok(.Pinned { id }) => {
+            st.disk.with { mut d => d.unpin(id) }
+            .Built
+        },
+        .Ok(.CapacityExceeded) => .CapacityExceeded,
+        .Err(e) => .Failed { why: e.why.clone() },
+    }
+}
+
 /// The graph of a commit, from the cache or built now.
 priv fn Store.graph(st: Store, mut r: Repo, commit: git.Oid) -> Held
     needs { std.sys.Fs, std.tasks.Tasks, std.os.Libc, rgraphd.residency.C, rgraphd.ts.C, rgraphd.ts.Mem } fails { Refused } {
     let tree = r.tree(commit)?
     let path = "${st.disk.with { mut d => d.root.clone() }}/${r.id}/${commit.to_hex()}.csr"
     let turn = std.hash.wyhash(std.bytes.of_str(r.id), 0) % TURNS
+    let _ = st.fg_builds.fetch_add(1, .SeqCst)
+    defer { let _ = st.fg_builds.fetch_sub(1, .SeqCst) }
     let got = st.turns[turn].with_permit(1) { try st.graph_now(mut r, commit, tree, path) }
     move got?
 }
@@ -176,9 +402,12 @@ priv fn Store.graph(st: Store, mut r: Repo, commit: git.Oid) -> Held
 priv fn Store.graph_now(st: Store, mut r: Repo, commit: git.Oid, tree: git.Oid, path: str) -> Held
     needs { std.sys.Fs, std.tasks.Tasks, std.os.Libc, rgraphd.residency.C, rgraphd.ts.C, rgraphd.ts.Mem } fails { Refused } {
     if st.read(path, r.id) is .Some(h) { return move h }
-    let done = st.builds.with_permit(1) { try st.build(mut r, commit, tree, path) }
+    let done = st.builds.with_permit(1) { try st.build_inner(mut r, commit, tree, path) }
     rgraphd.ts.Mem.trim()
-    let pin = done?
+    let pin = match done? {
+        .Pinned { id } => id,
+        .CapacityExceeded => fail refuse("the graph exceeds the disk cache budget"),
+    }
     let .Some(h) = st.hold(path, r.id, pin, true) else { fail refuse("cannot read the graph that was just written") }
     move h
 }
@@ -208,8 +437,13 @@ priv fn Store.hold(st: Store, path: str, id: str, pin: u64, sound: bool) -> Opti
 
 struct Part { of: Vec<u32>, facts: Vec<rgraphd.facts.Facts>, records: std.bytes.Bytes, unreadable: bool }
 
+priv enum BuildOutcome {
+    Pinned { id: u64 }
+    CapacityExceeded
+}
+
 /// Builds and stores a graph, and pins its file.
-priv fn Store.build(st: Store, mut r: Repo, commit: git.Oid, tree: git.Oid, path: str) -> u64
+priv fn Store.build_inner(st: Store, mut r: Repo, commit: git.Oid, tree: git.Oid, path: str) -> BuildOutcome
     needs { std.sys.Fs, std.tasks.Tasks, std.os.Libc, rgraphd.residency.C, rgraphd.ts.C, rgraphd.ts.Mem } fails { Refused } {
     let (entries, ids) = provide { rgraphd.residency.Within(r.dir) } { rgraphd.index.list_code(mut r.objects, tree) catch { _ => fail refuse("unreadable tree") } }
     // Identical files share one entry in `keys`.
@@ -271,9 +505,9 @@ priv fn Store.build(st: Store, mut r: Repo, commit: git.Oid, tree: git.Oid, path
     }
     let (r2, pin) = move wrote
     let fits = r2? catch { _ => fail refuse("cannot write to the cache directory") }
-    if fits && pin is .Some((id, _sound)) { return id }
+    if fits && pin is .Some((id, _sound)) { return .Pinned { id: id } }
     if pin is .Some((id, _sound)) { st.disk.with { mut d => d.unpin(id) } }
-    fail refuse("the graph exceeds the disk cache budget")
+    .CapacityExceeded
 }
 
 /// Stores what was just read from files, for the next commit. It may take half of the room; past
@@ -492,7 +726,7 @@ priv fn reach(mut m: Map<str, u32>, name: str, steps: u32) {
 priv struct Gone { priv path: str, priv names: Set<str> }
 
 /// The empty tree, which stands for the base of a first push.
-priv fn is_empty_tree(o: git.Oid) -> bool { o == git.Oid.hash_object(o.format(), .Tree, b"") }
+pub fn is_empty_tree(o: git.Oid) -> bool { o == git.Oid.hash_object(o.format(), .Tree, b"") }
 
 /// Compares the changed files of two commits symbol by symbol and follows calls, references and
 /// imports from what changed, at most `depth` steps. Gives the fields of the answer, without braces,
@@ -896,4 +1130,155 @@ pub fn Store.keep_scip(st: Store, v: Visit, commit: str, bytes: Vec<u8>) needs {
     let wrote = st.disk.with { mut d => try d.write("${d.root}/${v.id}/${o.to_hex()}.scip", bytes) }
     let fits = wrote? catch { _ => fail refuse("cannot write to the cache directory") }
     if !fits { fail refuse("the upload exceeds the disk cache budget") }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Deduplicated bounded background index queue
+// ---------------------------------------------------------------------------------------------
+
+priv const MAX_BG_PENDING: u64 = 2
+priv const MAX_CAP_EXCEEDED: u64 = 256
+
+pub struct IndexJob {
+    pub key: str
+    pub repo_id: str
+    pub storage_path: str
+    pub commit_oid: str
+    pub pins: Option<rgraphd.residency.Pins>
+    pub require_pins: bool
+}
+
+@derive(Copy, Eq)
+pub enum EnqueueResult {
+    Queued
+    AlreadyQueued
+    Full
+    CapacityExceeded
+}
+
+struct QueueState {
+    pending: Vec<IndexJob>
+    in_flight: Option<str>
+    capacity_exceeded: Set<str>
+    closed: bool
+}
+
+pub struct IndexQueue {
+    priv state: std.sync.Mutex<QueueState>
+    priv wake: std.sync.Channel<u8>
+}
+
+pub fn IndexQueue.new() -> IndexQueue {
+    IndexQueue {
+        state: std.sync.Mutex.new<QueueState>(QueueState { pending: [], in_flight: .None, capacity_exceeded: Set.new(), closed: false }),
+        wake: std.sync.Channel.new<u8>(8),
+    }
+}
+
+pub fn IndexQueue.close(q: IndexQueue) {
+    q.state.with { mut s => s.closed = true }
+    std.sync.Channel.close(q.wake)
+}
+
+pub fn IndexQueue.destroy(move q: IndexQueue) {
+    let IndexQueue { state, wake } = move q
+    std.sync.Channel.close_drain(move wake) { move _ => () }
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+pub fn IndexQueue.is_closed(q: IndexQueue) -> bool {
+    q.state.with { mut s => s.closed }
+}
+
+pub fn IndexQueue.is_capacity_exceeded(q: IndexQueue, key: str) -> bool {
+    q.state.with { mut s => s.capacity_exceeded.contains(key) }
+}
+
+pub fn IndexQueue.enqueue(q: IndexQueue, move job: IndexJob) -> EnqueueResult {
+    let res = q.state.with { mut s =>
+        if s.capacity_exceeded.contains(job.key) { return .CapacityExceeded }
+        if s.in_flight is .Some(k) && k == job.key { return .AlreadyQueued }
+        for i in 0..s.pending.len() {
+            if s.pending[i].key == job.key { return .AlreadyQueued }
+        }
+        if s.pending.len() >= MAX_BG_PENDING { return .Full }
+        s.pending.push(move job)
+        .Queued
+    }
+    if res is .Queued { let _ = q.wake.try_send(1u8) }
+    res
+}
+
+/// Runs on the dedicated background indexing worker task until `q.close()` is called.
+pub fn run_indexer(store: Store, q: IndexQueue)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc, rgraphd.residency.C, rgraphd.ts.C, rgraphd.ts.Mem } {
+    while true {
+        let next: Option<IndexJob> = q.state.with { mut s =>
+            if s.pending.len() > 0 {
+                if (try s.pending.remove(0)) is .Ok(job) {
+                    s.in_flight = .Some(job.key.clone())
+                    .Some(move job)
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        }
+        let .Some(job) = move next else {
+            let closed = q.state.with { mut s => s.closed }
+            if closed { break }
+            let sig = try q.wake.recv()
+            if sig is .Err(_) {
+                let more = q.state.with { mut s => s.pending.len() > 0 }
+                if !more { break }
+            }
+            continue
+        }
+        // Wait for foreground builds to finish and acquire a build slot BEFORE acquiring residency pins.
+        let cap_hit = run_bg_job(store, q, job)
+        q.state.with { mut s =>
+            if cap_hit {
+                if s.capacity_exceeded.len() >= MAX_CAP_EXCEEDED { s.capacity_exceeded = Set.new() }
+                let _ = s.capacity_exceeded.insert(job.key.clone())
+            }
+            s.in_flight = .None
+        }
+    }
+}
+
+priv fn run_bg_job(store: Store, q: IndexQueue, job: IndexJob) -> bool
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc, rgraphd.residency.C, rgraphd.ts.C, rgraphd.ts.Mem } {
+    let cname = cache_name(job.repo_id, job.pins) catch { e => {
+        std.sys.Stdio.write_err_bytes("serve-bare bg-index ${job.key}: ${e.why}\n") catch { _ => () }
+        return false
+    } }
+    let turn = std.hash.wyhash(std.bytes.of_str(cname), 0) % TURNS
+    if !store.wait_for_bg_build_slot(q, turn) { return false }
+    defer store.turns[turn].release(1)
+    defer store.builds.release(1)
+    let visit = store.enter_strict(job.repo_id, job.storage_path, job.pins, job.require_pins) catch { e => {
+        std.sys.Stdio.write_err_bytes("serve-bare bg-index ${job.key}: ${e.why}\n") catch { _ => () }
+        return false
+    } }
+    defer store.leave(move visit)
+    let r = open(visit) catch { e => {
+        std.sys.Stdio.write_err_bytes("serve-bare bg-index ${job.key}: ${e.why}\n") catch { _ => () }
+        return false
+    } }
+    let oid = r.oid(job.commit_oid) catch { e => {
+        std.sys.Stdio.write_err_bytes("serve-bare bg-index ${job.key}: ${e.why}\n") catch { _ => () }
+        return false
+    } }
+    match store.build_background_held(mut r, oid) {
+        .Built | .AlreadyCached => false,
+        .CapacityExceeded => {
+            std.sys.Stdio.write_err_bytes("serve-bare bg-index ${job.key}: cache capacity exceeded\n") catch { _ => () }
+            true
+        },
+        .Failed { why } => {
+            std.sys.Stdio.write_err_bytes("serve-bare bg-index ${job.key}: $why\n") catch { _ => () }
+            false
+        },
+    }
 }

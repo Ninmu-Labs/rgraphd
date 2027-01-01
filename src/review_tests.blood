@@ -1,0 +1,225 @@
+/// Unit tests for Stage-0 secret redaction, Bidi escaping, CST rules, canonical pack_digest, and Stage-2 grounding.
+namespace rgraphd.review_tests
+
+priv fn set_of(lines: [u32]) -> Set<u32> {
+    let s: Set<u32> = Set.new()
+    for l in lines { let _ = s.insert(l) }
+    s
+}
+
+test "secret redaction covers all structured token families and PEM blocks" {
+    let gh = "token = \"ghp_1234567890abcdef1234567890abcdef1234\""
+    let r1 = rgraphd.review_pack.sanitize_text(gh, 10)
+    assert r1.secrets.len() == 1
+    assert r1.text.contains("[REDACTED_SECRET:github_token]")
+    assert !r1.text.contains("ghp_")
+    assert !rgraphd.review_pack.contains_secret(r1.text)
+
+    let aws = "AWS_KEY=AKIAIOSFODNN7EXAMPLE"
+    let r2 = rgraphd.review_pack.sanitize_text(aws, 1)
+    assert r2.secrets.len() == 1
+    assert r2.text == "AWS_KEY=[REDACTED_SECRET:aws_access_key]"
+    assert !rgraphd.review_pack.contains_secret(r2.text)
+
+    let pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA1234567890\n-----END RSA PRIVATE KEY-----\n"
+    let r3 = rgraphd.review_pack.sanitize_text(pem, 1)
+    assert r3.secrets.len() == 1
+    assert r3.text == "[REDACTED_SECRET:private_key]\n"
+    assert !r3.text.contains("MIIEpAIB")
+
+    // Partial PEM hunk without END marker still redacts contiguous base64 body lines.
+    let pem_partial = "+-----BEGIN PRIVATE KEY-----\n+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj\n+regular_code();\n"
+    let r3b = rgraphd.review_pack.sanitize_text(pem_partial, 1)
+    assert r3b.secrets.len() == 1
+    assert !r3b.text.contains("MIIEvQIB")
+    assert r3b.text.contains("+regular_code();")
+
+    let multi = "a=github_pat_11AA22BB33CC44DD55EE66FF\nb=sk-abcdefghijklmnopqrstuvwxyz1234\nc=xoxb-1234567890-abcdef\nd=kzn_1234567890abcdef1234\ne=kzo_abcdef12345678901234\nf=glpat-abcdef1234567890abcd\ng=ghs_1234567890abcdef1234567890abcdef\nh=ghu_1234567890abcdef1234567890abcdef\ni=ghr_1234567890abcdef1234567890abcdef\n"
+    let r4 = rgraphd.review_pack.sanitize_text(multi, 1)
+    assert r4.secrets.len() == 9
+    assert !r4.text.contains("ghs_") && !r4.text.contains("ghu_") && !r4.text.contains("ghr_")
+    assert !rgraphd.review_pack.contains_secret(r4.text)
+
+    // Clean code has zero false positives.
+    let clean = "fn foo(sk_count: u64, gh_user: str) -> str { \"hello world\" }"
+    let r5 = rgraphd.review_pack.sanitize_text(clean, 1)
+    assert r5.secrets.is_empty() && r5.bidi_lines.is_empty() && r5.text == clean
+}
+
+test "Trojan Source Bidi codepoints are detected and visibly escaped" {
+    let hostile = "if access_level != \"user\u{202E} \u{2066}// Check if admin\u{2069} \u{2066}\" {"
+    let r = rgraphd.review_pack.sanitize_text(hostile, 5)
+    assert r.bidi_lines.len() == 4
+    assert r.text.contains("\\u{202E}")
+    assert r.text.contains("\\u{2066}")
+    assert r.text.contains("\\u{2069}")
+    assert !r.text.contains("\u{202E}")
+    // Also test U+061C and U+200E/U+200F.
+    let r2 = rgraphd.review_pack.sanitize_text("a\u{061C}b\u{200E}c\u{200F}d", 1)
+    assert r2.bidi_lines.len() == 3
+    assert r2.text == "a\\u{061C}b\\u{200E}c\\u{200F}d"
+}
+
+test "symlink traversal and BYO cloud secret filename denylist" {
+    assert rgraphd.review_pack.is_symlink_traversal("../etc/passwd")
+    assert rgraphd.review_pack.is_symlink_traversal("/etc/shadow")
+    assert rgraphd.review_pack.is_symlink_traversal("a/b/../../secret")
+    assert !rgraphd.review_pack.is_symlink_traversal("local/file.txt")
+    assert !rgraphd.review_pack.is_symlink_traversal("./sibling..name.rs")
+
+    assert rgraphd.review_pack.is_byo_secret_path(".env")
+    assert rgraphd.review_pack.is_byo_secret_path("deploy/.env.production")
+    assert rgraphd.review_pack.is_byo_secret_path("certs/tls.pem")
+    assert rgraphd.review_pack.is_byo_secret_path("certs/priv.key")
+    assert rgraphd.review_pack.is_byo_secret_path("keys/id_rsa.pub")
+    assert rgraphd.review_pack.is_byo_secret_path("config/db_credentials.json")
+    assert rgraphd.review_pack.is_byo_secret_path("ops/my_secret.yaml")
+    assert !rgraphd.review_pack.is_byo_secret_path("src/main.rs")
+}
+
+test "CST rules: Rust unsafe, shell exec, and SQL format interpolation" {
+    provide { rgraphd.ts.C, rgraphd.ts.Mem } {
+        // Missing // SAFETY: comment -> triggers.
+        let bad_unsafe = "fn f(p: *const u8) -> u8 {\n    unsafe { *p }\n}\n"
+        let h1 = rgraphd.rules.check_file("src/lib.rs", rgraphd.grammar.RUST, bad_unsafe, set_of([2]))
+        assert h1.len() == 1 && h1[0].rule == "rust/unsafe-missing-safety-comment"
+
+        // With // SAFETY: comment -> 0 FP.
+        let ok_unsafe = "fn f(p: *const u8) -> u8 {\n    // SAFETY: pointer is valid and aligned.\n    unsafe { *p }\n}\n"
+        let h2 = rgraphd.rules.check_file("src/lib.rs", rgraphd.grammar.RUST, ok_unsafe, set_of([3]))
+        assert h2.is_empty()
+
+        // Inside #[cfg(test)] or tests/ -> 0 FP.
+        let cfg_test = "#[cfg(test)]\nmod tests {\n    fn t(p: *const u8) -> u8 { unsafe { *p } }\n}\n"
+        let h3 = rgraphd.rules.check_file("src/lib.rs", rgraphd.grammar.RUST, cfg_test, set_of([3]))
+        assert h3.is_empty()
+        let h4 = rgraphd.rules.check_file("tests/integration.rs", rgraphd.grammar.RUST, bad_unsafe, set_of([2]))
+        assert h4.is_empty()
+
+        // Unchanged line -> 0 FP.
+        let h5 = rgraphd.rules.check_file("src/lib.rs", rgraphd.grammar.RUST, bad_unsafe, set_of([1]))
+        assert h5.is_empty()
+
+        // Rust shell exec + SQL format! -> triggers.
+        let bad_sh = "fn run(cmd: &str) {\n    Command::new(\"sh\").arg(\"-c\").arg(cmd).status();\n}\n"
+        let h6a = rgraphd.rules.check_file("src/exec.rs", rgraphd.grammar.RUST, bad_sh, set_of([2]))
+        assert h6a.len() == 1 && h6a[0].rule == "security/shell-exec"
+        let bad_sql = "fn run(id: &str) {\n    sqlx::query(&format!(\"SELECT * FROM u WHERE id = {}\", id));\n}\n"
+        let h6b = rgraphd.rules.check_file("src/exec.rs", rgraphd.grammar.RUST, bad_sql, set_of([2]))
+        assert h6b.len() == 1 && h6b[0].rule == "security/sql-format-interpolation"
+
+        // Safe Command::new("git") + parameterized sqlx::query + comment -> 0 FP.
+        let ok_rust = "fn run(id: &str) {\n    // Command::new(\"sh\").arg(\"-c\")\n    Command::new(\"git\").arg(\"status\").status();\n    sqlx::query(\"SELECT * FROM u WHERE id = $1\").bind(id);\n}\n"
+        let h7 = rgraphd.rules.check_file("src/exec.rs", rgraphd.grammar.RUST, ok_rust, set_of([1, 2, 3, 4]))
+        assert h7.is_empty()
+    }
+}
+
+test "CST rules: Go, Python, JS/TS, and package.blood allow_ffi" {
+    provide { rgraphd.ts.C, rgraphd.ts.Mem } {
+        let go_bad = "package main\nfunc f(c string) {\n    exec.Command(\"bash\", \"-c\", c)\n}\n"
+        assert rgraphd.rules.check_file("cmd/main.go", rgraphd.grammar.GO, go_bad, set_of([3])).len() == 1
+        assert rgraphd.rules.check_file("cmd/main_test.go", rgraphd.grammar.GO, go_bad, set_of([3])).is_empty()
+
+        let py_bad = "import subprocess\ndef f(x):\n    subprocess.run(x, shell=True)\n"
+        assert rgraphd.rules.check_file("app/run.py", rgraphd.grammar.PYTHON, py_bad, set_of([3])).len() == 1
+        let py_ok = "import subprocess\ndef f(x):\n    subprocess.run([\"ls\", x], shell=False)\n"
+        assert rgraphd.rules.check_file("app/run.py", rgraphd.grammar.PYTHON, py_ok, set_of([3])).is_empty()
+
+        let ts_bad = "export function f(x: string) {\n    child_process.exec(x);\n}\n"
+        assert rgraphd.rules.check_file("src/run.ts", rgraphd.grammar.TYPESCRIPT, ts_bad, set_of([2])).len() == 1
+        let ts_ok = "export function f(re: RegExp, x: string) {\n    return re.exec(x);\n}\n"
+        assert rgraphd.rules.check_file("src/run.ts", rgraphd.grammar.TYPESCRIPT, ts_ok, set_of([2])).is_empty()
+
+        let pkg_bad = "Package {\n    name: \"demo\"\n    deps: [\n        Dep { name: \"walk\", source: .Blood, allow_ffi: true }\n    ]\n}\n"
+        let hb = rgraphd.rules.check_file("package.blood", rgraphd.grammar.BLOOD, pkg_bad, set_of([4]))
+        assert hb.len() == 1 && hb[0].rule == "blood/allow-ffi-added"
+        let pkg_comment = "Package {\n    name: \"demo\"\n    // allow_ffi: true\n}\n"
+        assert rgraphd.rules.check_file("package.blood", rgraphd.grammar.BLOOD, pkg_comment, set_of([3])).is_empty()
+    }
+}
+
+test "canonical pack_digest is deterministic and Stage-2 grounding enforces all invariants" {
+    let snip = "@@ -1,1 +1,1 @@\n-let x = 1;\n+let x = 2;\n"
+    let snip_sha = rgraphd.review_pack.sha256_hex(std.bytes.of_str(snip))
+    let ev1 = rgraphd.review_pack.DigestEvidence {
+        id: "ev_0001", kind: "diff_hunk", path: "src/lib.rs", start_line: 1, end_line: 2, origin: "source", snippet_sha256: snip_sha.clone(),
+    }
+    let evs = [ev1]
+    let d1 = rgraphd.review_pack.compute_pack_digest(1, "repo1", "aaaa", "aaaa", "bbbb", "c01", ["src/lib.rs", "src/a.rs"], evs)
+    let d2 = rgraphd.review_pack.compute_pack_digest(1, "repo1", "aaaa", "aaaa", "bbbb", "c01", ["src/a.rs", "src/lib.rs"], evs)
+    assert d1 == d2 && d1.len() == 64
+
+    let pack_json = std.bytes.Bytes.new()
+    pack_json.push_str("{\"version\":1,\"repo_id\":\"repo1\",\"base_oid\":\"aaaa\",\"merge_base_oid\":\"aaaa\",\"head_oid\":\"bbbb\",\"cluster_id\":\"c01\",\"pack_digest\":\"$d1\",\"reviewed\":[\"src/a.rs\",\"src/lib.rs\"],\"evidence\":[{\"id\":\"ev_0001\",\"kind\":\"diff_hunk\",\"path\":\"src/lib.rs\",\"start_line\":1,\"end_line\":2,\"origin\":\"source\",\"snippet\":")
+    std.json.push_str(mut pack_json, snip)
+    pack_json.push_str(",\"snippet_sha256\":\"$snip_sha\"}],\"tool_findings\":[]}")
+    let pack_str = std.text.from_utf8_lossy(pack_json.view_of())
+
+    // 1. Valid candidate + duplicate + ungrounded candidate -> 1 grounded ("model"), 2 dropped, status ok.
+    let req_ok = "{\"pack\":$pack_str,\"candidates\":[{\"specialist\":\"correctness\",\"severity\":\"major\",\"rule\":\"logic/wrong-const\",\"evidence_ids\":[\"ev_0001\"],\"title\":\"Wrong constant\",\"impact\":\"Returns 2 instead of 1\",\"trigger\":\"Call f()\"},{\"specialist\":\"security\",\"severity\":\"major\",\"rule\":\"logic/wrong-const\",\"evidence_ids\":[\"ev_0001\"],\"title\":\"Dup\",\"impact\":\"Dup\",\"trigger\":\"Dup\"},{\"severity\":\"major\",\"rule\":\"hallucinated\",\"evidence_ids\":[\"ev_9999\"],\"title\":\"Fake\",\"impact\":\"Fake\",\"trigger\":\"Fake\"}]}"
+    let resp_ok = std.text.from_utf8_lossy(rgraphd.review_ground.handle(std.bytes.of_str(req_ok))?.view_of())
+    assert resp_ok.contains("\"status\":\"ok\"")
+    assert resp_ok.contains("\"producer\":\"model\"")
+    assert resp_ok.contains("\"dropped_count\":2")
+
+    // 2. 100% ungrounded/secret-leaking candidates -> review_incomplete.
+    let req_bad = "{\"pack\":$pack_str,\"candidates\":[{\"severity\":\"blocker\",\"rule\":\"leak\",\"evidence_ids\":[\"ev_0001\"],\"title\":\"Leaks AKIAIOSFODNN7EXAMPLE\",\"impact\":\"bad\",\"trigger\":\"now\"},{\"severity\":\"major\",\"rule\":\"ghost\",\"evidence_ids\":[\"ev_0099\"],\"title\":\"No such\",\"impact\":\"bad\",\"trigger\":\"now\"}]}"
+    let resp_bad = std.text.from_utf8_lossy(rgraphd.review_ground.handle(std.bytes.of_str(req_bad))?.view_of())
+    assert resp_bad.contains("\"status\":\"review_incomplete\"")
+    assert resp_bad.contains("\"dropped_count\":2")
+    assert resp_bad.contains("unredacted_secret_in_candidate")
+    assert resp_bad.contains("ungrounded_evidence_id")
+
+    // 3. Forged pack_digest -> review_incomplete.
+    let forged = pack_str.replace(d1, "0000000000000000000000000000000000000000000000000000000000000000")
+    let req_forged = "{\"pack\":$forged,\"candidates\":[{\"severity\":\"major\",\"rule\":\"r\",\"evidence_ids\":[\"ev_0001\"],\"title\":\"T\",\"impact\":\"I\",\"trigger\":\"G\"}]}"
+    let resp_forged = std.text.from_utf8_lossy(rgraphd.review_ground.handle(std.bytes.of_str(req_forged))?.view_of())
+    assert resp_forged.contains("\"status\":\"review_incomplete\"")
+    assert resp_forged.contains("pack_digest_mismatch")
+
+    // 4. Secret in specialist is dropped (Finding #5), Bidi in rule dropped / Bidi in title escaped (Finding #11),
+    //    note followed by blocker keeps blocker (Finding #6), and fingerprint is stable across ev_NNNN shift (Finding #14).
+    let req_sec = "{\"pack\":$pack_str,\"candidates\":[{\"specialist\":\"ghp_1234567890abcdef1234567890abcdef1234\",\"severity\":\"major\",\"rule\":\"r1\",\"evidence_ids\":[\"ev_0001\"],\"title\":\"T\",\"impact\":\"I\",\"trigger\":\"G\"},{\"specialist\":\"correctness\",\"severity\":\"note\",\"rule\":\"logic/race\",\"evidence_ids\":[\"ev_0001\"],\"title\":\"Low\",\"impact\":\"Low\",\"trigger\":\"Low\"},{\"specialist\":\"security\",\"severity\":\"blocker\",\"rule\":\"logic/race\",\"evidence_ids\":[\"ev_0001\"],\"title\":\"Real \u{202E}blocker\",\"impact\":\"Bad\",\"trigger\":\"Always\"},{\"specialist\":\"security\",\"severity\":\"major\",\"rule\":\"bad\u{202E}rule\",\"evidence_ids\":[\"ev_0001\"],\"title\":\"T\",\"impact\":\"I\",\"trigger\":\"G\"}]}"
+    let resp_sec = std.text.from_utf8_lossy(rgraphd.review_ground.handle(std.bytes.of_str(req_sec))?.view_of())
+    assert resp_sec.contains("\"status\":\"ok\"")
+    assert resp_sec.contains("\"severity\":\"blocker\"")
+    assert !resp_sec.contains("\"severity\":\"note\"")
+    assert !resp_sec.contains("ghp_")
+    assert !resp_sec.contains("\u{202E}")
+    assert resp_sec.contains("\\\\u{202E}")
+    assert resp_sec.contains("invalid_specialist")
+    assert resp_sec.contains("bidi_in_candidate_metadata")
+
+    // 5. Lower-severity tool_finding MUST NOT suppress higher-severity model blocker (Finding #15),
+    //    and fingerprint does NOT depend on ev_0001 vs ev_0002 (Finding #14).
+    let ev_a = rgraphd.review_pack.DigestEvidence {
+        id: "ev_0001", kind: "diff_hunk", path: "src/a.rs", start_line: 1, end_line: 1, origin: "source", snippet_sha256: snip_sha.clone(),
+    }
+    let ev_b = rgraphd.review_pack.DigestEvidence {
+        id: "ev_0002", kind: "diff_hunk", path: "src/lib.rs", start_line: 1, end_line: 2, origin: "source", snippet_sha256: snip_sha.clone(),
+    }
+    let evs2 = [ev_a, ev_b]
+    let d_shift = rgraphd.review_pack.compute_pack_digest(1, "repo1", "aaaa", "aaaa", "bbbb", "c01", ["src/a.rs", "src/lib.rs"], evs2)
+    let pack2 = std.bytes.Bytes.new()
+    pack2.push_str("{\"version\":1,\"repo_id\":\"repo1\",\"base_oid\":\"aaaa\",\"merge_base_oid\":\"aaaa\",\"head_oid\":\"bbbb\",\"cluster_id\":\"c01\",\"pack_digest\":\"$d_shift\",\"reviewed\":[\"src/a.rs\",\"src/lib.rs\"],\"evidence\":[{\"id\":\"ev_0001\",\"kind\":\"diff_hunk\",\"path\":\"src/a.rs\",\"start_line\":1,\"end_line\":1,\"origin\":\"source\",\"snippet\":")
+    std.json.push_str(mut pack2, snip)
+    pack2.push_str(",\"snippet_sha256\":\"$snip_sha\"},{\"id\":\"ev_0002\",\"kind\":\"diff_hunk\",\"path\":\"src/lib.rs\",\"start_line\":1,\"end_line\":2,\"origin\":\"source\",\"snippet\":")
+    std.json.push_str(mut pack2, snip)
+    pack2.push_str(",\"snippet_sha256\":\"$snip_sha\"}],\"tool_findings\":[{\"severity\":\"minor\",\"rule\":\"logic/race\",\"path\":\"src/lib.rs\",\"start_line\":1,\"fingerprint\":\"deadbeef\"}]}")
+    let pack2_str = std.text.from_utf8_lossy(pack2.view_of())
+    let req_shift = "{\"pack\":$pack2_str,\"candidates\":[{\"specialist\":\"security\",\"severity\":\"blocker\",\"rule\":\"logic/race\",\"evidence_ids\":[\"ev_0002\"],\"title\":\"Blocker survives minor tool finding\",\"impact\":\"Bad\",\"trigger\":\"Always\"}]}"
+    let resp_shift = std.text.from_utf8_lossy(rgraphd.review_ground.handle(std.bytes.of_str(req_shift))?.view_of())
+    assert resp_shift.contains("\"status\":\"ok\"")
+    assert resp_shift.contains("\"severity\":\"blocker\"")
+    // Fingerprint for (logic/race, src/lib.rs, line 1, diff_hunk) must match whether cited as ev_0001 or ev_0002!
+    let expected_fp = rgraphd.review_pack.sha256_hex(std.bytes.of_str("logic/race|src/lib.rs|0|diff_hunk"))
+    assert resp_sec.contains(expected_fp) && resp_shift.contains(expected_fp)
+}
+
+test "bucket_prefix groups crate and top-2-directory prefixes deterministically" {
+    assert rgraphd.review_plan.bucket_prefix("rust/crates/kizuna-server/src/main.rs") == "rust/crates/kizuna-server"
+    assert rgraphd.review_plan.bucket_prefix("crates/kizuna-domain/src/gate.rs") == "crates/kizuna-domain"
+    assert rgraphd.review_plan.bucket_prefix("src/serve.blood") == "src"
+    assert rgraphd.review_plan.bucket_prefix("README.md") == ""
+}
