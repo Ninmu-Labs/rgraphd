@@ -1,0 +1,187 @@
+/// Which symbols of a file use a name that the file imports.
+///
+/// The graph's edges say so only where a use could be linked. What sits in a macro, an attribute or
+/// the head of an `impl` has none. So this reads the text and takes every symbol that has the name
+/// in it. Where the text doesn't tell whom a use belongs to, the answer is the whole file.
+namespace rgraphd.uses
+
+/// A symbol of the file: its name with what it is in, as in `Type::method`, and its lines.
+pub struct Item { pub qual: str, pub start: u32, pub end: u32, pub kind: u8 }
+
+/// Whether `users` knows how this language imports.
+pub fn knows(lang: u8) -> bool { lang == rgraphd.grammar.RUST || lang == rgraphd.grammar.PYTHON }
+
+/// The places in `items` of the symbols that use one of `names`; `.None` stands for all of them.
+pub fn users(src: [u8], lang: u8, items: [Item], names: Set<str>) -> Option<Vec<u32>> {
+    let rust = lang == rgraphd.grammar.RUST
+    // Imports, and what the names are called here.
+    let wanted = names.clone()
+    let imports: Vec<rgraphd.text.R> = []
+    let at: u64 = 0
+    while at < src.len {
+        let nl = std.bytes.find_byte(src, at, src.len, '\n')
+        if import_end(src, at, rust) is .Some(end) {
+            let r = rgraphd.text.R { lo: at, hi: end }
+            renamed(src, r, names, mut wanted)
+            imports.push(r)
+            at = end
+            continue
+        }
+        at = nl + 1
+    }
+    let hit: Set<u32> = Set.new()
+    let line: u32 = 1
+    let next_import: u64 = 0
+    at = 0
+    while at < src.len {
+        let nl = std.bytes.find_byte(src, at, src.len, '\n')
+        let text = rgraphd.text.trim_start(src, rgraphd.text.R { lo: at, hi: nl })
+        let comment = if rust { rgraphd.text.starts(src, text, b"//") } else { rgraphd.text.starts(src, text, b"#") }
+        let i = text.lo
+        while !comment && i < nl {
+            let e = rgraphd.text.ident_end(src, i, nl)
+            if e == i {
+                i += rgraphd.text.char_len(src[i])
+                continue
+            }
+            if wanted.contains_bytes(src[i..e]) {
+                while next_import < imports.len() && imports[next_import].hi <= i { next_import += 1 }
+                let imported = next_import < imports.len() && imports[next_import].lo <= i
+                if !mark(src, rust, items, line, rgraphd.text.R { lo: i, hi: e }, imported, mut hit) { return .None }
+            }
+            i = e
+        }
+        at = nl + 1
+        line += 1
+    }
+    let out = hit.items()
+    out.sort()
+    .Some(out)
+}
+
+/// Marks whom a use belongs to. False when that isn't clear.
+priv fn mark(src: [u8], rust: bool, items: [Item], line: u32, r: rgraphd.text.R, imported: bool, mut hit: Set<u32>) -> bool {
+    let inner = items.len
+    for k in 0..items.len {
+        let y: view Item = items[k]
+        // What is in a module doesn't have to do with the rest of it.
+        if y.start > line || y.end < line || y.kind == rgraphd.facts.MODULE { continue }
+        let _ = hit.insert(k.to_u32())
+        if inner == items.len || y.start >= items[inner].start && y.end <= items[inner].end { inner = k }
+    }
+    if inner < items.len {
+        let y: view Item = items[inner]
+        // What a class or trait is based on matters to all that is in it.
+        if y.kind == rgraphd.facts.CLASS || y.kind == rgraphd.facts.TRAIT {
+            for k in 0..items.len { if items[k].start >= y.start && items[k].end <= y.end { let _ = hit.insert(k.to_u32()) } }
+        }
+        return true
+    }
+    if imported { return true }
+    // Above a symbol, as an attribute or a decorator is, or in the head of an `impl`.
+    let next = items.len
+    for k in 0..items.len { if items[k].start > line && (next == items.len || items[k].start < items[next].start) { next = k } }
+    let at = line_start(src, r.lo)
+    if !rust {
+        if next == items.len || src[rgraphd.text.trim_start(src, rgraphd.text.R { lo: at, hi: r.lo + 1 }).lo] != '@' { return false }
+        let _ = hit.insert(next.to_u32())
+        return true
+    }
+    let i = r.hi
+    let row = line
+    while i < src.len {
+        let c = src[i]
+        if c == '\n' {
+            row += 1
+            if next < items.len && items[next].start == row {
+                for k in 0..items.len { if items[k].start == row { let _ = hit.insert(k.to_u32()) } }
+                return true
+            }
+        }
+        if c == ';' || c == '}' { return false }
+        if c == '{' { return head(src, items, r.lo, i, mut hit) }
+        i += 1
+    }
+    false
+}
+
+/// Marks the types that the head of an `impl` names, and what is in them. `open` is its brace.
+priv fn head(src: [u8], items: [Item], at: u64, open: u64, mut hit: Set<u32>) -> bool {
+    let lo = at
+    while lo > 0 && src[lo - 1] != ';' && src[lo - 1] != '}' && src[lo - 1] != '{' { lo -= 1 }
+    let words: Set<str> = Set.new()
+    let i = lo
+    while i < open {
+        let e = rgraphd.text.ident_end(src, i, open)
+        if e > i { let _ = words.insert(std.text.from_utf8_lossy(src[i..e])) }
+        i = if e > i { e } else { i + rgraphd.text.char_len(src[i]) }
+    }
+    if !words.contains("impl") { return false }
+    let any = false
+    for k in 0..items.len {
+        for part in std.text.split_views(items[k].qual, "::") {
+            if words.contains(part) {
+                let _ = hit.insert(k.to_u32())
+                any = true
+                break
+            }
+        }
+    }
+    any
+}
+
+priv fn line_start(src: [u8], at: u64) -> u64 {
+    let i = at
+    while i > 0 && src[i - 1] != '\n' { i -= 1 }
+    i
+}
+
+/// Where the import that starts on the line at `at` ends, if one does.
+priv fn import_end(src: [u8], at: u64, rust: bool) -> Option<u64> {
+    let r = rgraphd.text.trim_start(src, rgraphd.text.R { lo: at, hi: src.len })
+    if !rust {
+        if !rgraphd.text.starts(src, r, b"from ") && !rgraphd.text.starts(src, r, b"import ") { return .None }
+        let open = false
+        for i in r.lo..src.len {
+            let c = src[i]
+            if c == '(' { open = true }
+            if c == ')' { open = false }
+            if c == ';' { return .Some(i) }
+            if c == '\n' && !open && src[i - 1] != '\\' { return .Some(i) }
+        }
+        return .Some(src.len)
+    }
+    if rgraphd.text.starts(src, r, b"pub") {
+        r.lo += 3
+        if r.lo < r.hi && src[r.lo] == '(' { r.lo = std.num.min(rgraphd.text.find_byte(src, r, ')') + 1, r.hi) }
+        r = rgraphd.text.trim_start(src, r)
+    }
+    if !rgraphd.text.starts(src, r, b"use ") { return .None }
+    for i in r.lo..src.len {
+        let c = src[i]
+        if c == ';' { return .Some(i) }
+        // Anything else, and it only looks like one, such as in a text.
+        let fine = c >= 0x80 || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == ':' || c == ','
+            || c == '{' || c == '}' || c == '*' || c == '#' || c == ' ' || c == '\t' || c == '\r' || c == '\n'
+        if !fine { return .None }
+    }
+    .None
+}
+
+/// Adds `b` for each `a as b` in an import.
+priv fn renamed(src: [u8], r: rgraphd.text.R, names: Set<str>, mut wanted: Set<str>) {
+    let before = rgraphd.text.EMPTY
+    let last = rgraphd.text.EMPTY
+    let i = r.lo
+    while i < r.hi {
+        let e = rgraphd.text.ident_end(src, i, r.hi)
+        if e == i {
+            i += rgraphd.text.char_len(src[i])
+            continue
+        }
+        if rgraphd.text.is(src, last, b"as") && names.contains_bytes(src[before.lo..before.hi]) { let _ = wanted.insert(std.text.from_utf8_lossy(src[i..e])) }
+        before = last
+        last = rgraphd.text.R { lo: i, hi: e }
+        i = e
+    }
+}

@@ -6,8 +6,15 @@ pub const IGNORED: [str; 17] = [
     ".codex-notes", ".elixir_ls", ".venv", "__pycache__", ".pytest_cache", ".mypy_cache",
 ]
 
-pub fn ignored(name: str) -> bool {
-    for i in IGNORED { if i == name { return true } }
+/// Whether what is called `name` in the directory `parent` is never indexed. Below `src` a `build`
+/// is a module like any other, not what a build leaves behind.
+pub fn ignored(parent: str, name: str) -> bool {
+    for i in IGNORED {
+        if i != name { continue }
+        if name != "build" && name != "target" && name != "deps" { return true }
+        for part in std.text.split_views(parent, "/") { if part == "src" { return false } }
+        return true
+    }
     false
 }
 
@@ -22,7 +29,7 @@ priv fn walk_tree(mut store: git.object.Store, tree: git.Oid, prefix: str, mut o
     needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     let t = store.read_tree(tree)?
     for e in t.entries {
-        if ignored(e.name) { continue }
+        if ignored(prefix, e.name) { continue }
         let path = if prefix.is_empty() { e.name.clone() } else { "$prefix/${e.name}" }
         if e.is_dir() {
             walk_tree(mut store, e.oid, path, mut out)?
@@ -52,7 +59,7 @@ priv fn walk_code(mut store: git.object.Store, tree: git.Oid, prefix: str, mut o
     needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     let t = store.read_tree(tree)?
     for e in t.entries {
-        if ignored(e.name) { continue }
+        if ignored(prefix, e.name) { continue }
         let path = if prefix.is_empty() { e.name.clone() } else { "$prefix/${e.name}" }
         if e.is_dir() {
             walk_code(mut store, e.oid, path, mut out)?
@@ -294,6 +301,11 @@ priv fn read_files(
 
 /// Whether a directory on the way to `path` is one that is never indexed.
 pub fn ignored_path(path: str) -> bool {
-    for part in std.text.split_views(path, "/") { if ignored(part.to_owned()) { return true } }
+    let parent = ""
+    for part in std.text.split_views(path, "/") {
+        if ignored(parent, part.to_owned()) { return true }
+        parent.push("/")
+        parent.push(part)
+    }
     false
 }

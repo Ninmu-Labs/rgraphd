@@ -217,8 +217,9 @@ def answers(fmt):
         took = time.time() - t
         check(f"{fmt}: impact in under a second", took < 1, took)
         check(f"{fmt}: changed symbols", code == 200 and r["changed_symbols"] == ["crate::changed", "src::math::add"], r)
+        # Of a Rust or Python file that imports a changed name, only what uses it is affected.
         want = {
-            "impacted_symbols": ["crate::caller::caller", "crate::tests::caller_test::caller_test", "src::math.test::adds", "crate::rust_imports::untouched", "src::imports::untouched"],
+            "impacted_symbols": ["crate::caller::caller", "crate::tests::caller_test::caller_test", "src::math.test::adds", "src::imports::untouched"],
             "affected_files": ["src/lib.rs", "src/caller.rs", "tests/caller_test.rs", "src/math.ts", "src/math.test.ts", "src/rust_imports.rs",
                                "src/imports.ts", "src/module-only.ts", "src/barrel.ts", "src/barrel-user.ts"],
             "affected_targets": ["bare-fixture", "src/math.test.ts"],
@@ -281,7 +282,8 @@ def changes():
         check("lists end at 512", code == 200 and len(r["changed_symbols"]) == 512 and r["changed_symbols"][0] == "src::many::f0000", r)
         check("and say so", r["truncated"] == {"changed_symbols": True, "impacted_symbols": False, "affected_files": False, "affected_targets": False}
               and r["totals"] == {"changed_symbols": 700, "impacted_symbols": 0, "affected_files": 1, "affected_targets": 0}, r)
-        last = distance(f, s, oid)
+        last = narrow(f, s)
+        last = distance(f, s, last)
         code, r = s.post("/v1/impact", ask(f, last, oid, "src/long.ts"))
         check("names end at 512 bytes, between characters", code == 200 and all(500 < len(x.encode()) <= 512 for x in r["changed_symbols"]), r)
         check("refuses 4,097 files, takes 4,096", [s.post("/v1/impact", ask(f, last, oid, *["none.ts"] * n))[0] for n in (4096, 4097)] == [200, 400])
@@ -334,6 +336,29 @@ def distance(f, s, last):
     code, r = s.post("/v1/impact", ask(f, two, three, "good.py"))
     check("Python's imports, and a test file outside of packages", r["affected_files"] == ["good.py", "test_good.py"] and r["affected_targets"] == ["test_good.py"], r)
     return three
+
+
+def narrow(f, s):
+    """Of a file that imports a changed name only what uses it, also where no link could be made."""
+    files = {
+        "Cargo.toml": '[package]\nname = "root"\n',
+        "src/lib.rs": "pub mod kinds;\npub mod user;\npub mod apart;\n",
+        "src/kinds.rs": "pub struct Kind { pub n: u32 }\nimpl Kind {\n    pub fn reset(&self) -> u32 { 1 }\n}\npub trait Loud {\n    fn shout(&self) -> u32;\n}\nimpl Loud for Kind {\n    fn shout(&self) -> u32 { 1 }\n}\n",
+        "src/user.rs": "use crate::kinds::{Kind, Loud as Noisy};\npub fn takes(k: Kind) { }\npub fn quiet() { }\npub fn opaque() { each(|k| k.reset()); }\npub fn heard(v: &dyn Noisy) { v.shout(); }\npub struct Holder { kind: Kind }\nimpl From<Kind> for Holder {\n    fn from(k: u32) -> Self { todo!() }\n}\n",
+        "src/apart.rs": "pub fn stranger() { each(|k| k.reset()); }\n",
+    }
+    one = f.push(files)
+    last = lambda r: sorted(x.split("::", 2)[2] for x in r["impacted_symbols"])
+    for what, old, new, want, without in [
+        ("a type", "pub n: u32", "pub n: u64", ["Holder", "Holder::from", "takes"], ["quiet", "stranger"]),
+        ("a method that is called on something unknown", "reset(&self) -> u32 { 1 }", "reset(&self) -> u32 { 2 }", ["opaque"], ["quiet", "stranger", "takes"]),
+        ("a trait's method", "shout(&self) -> u32 { 1 }", "shout(&self) -> u32 { 2 }", ["heard"], ["quiet", "stranger", "takes"]),
+    ]:
+        two = f.push({"src/kinds.rs": files["src/kinds.rs"].replace(old, new)})
+        code, r = s.post("/v1/impact", ask(f, one, two, "src/kinds.rs"))
+        got = last(r) if code == 200 else []
+        check(f"{what}: what uses it, and nothing else", set(want) <= set(got) and not set(without) & set(got), r)
+    return two
 
 
 def uploads():

@@ -40,6 +40,8 @@ pub struct Walker {
     priv fun_lo: u64
     /// How many of `parents` there were when the innermost module began, itself included.
     priv module_at: u64
+    /// How many modules inside of the file are around the current place.
+    priv modules: u64
     /// Type parameters around the current node and what they must be, as in `<S: Store>`.
     priv bounds: Vec<(rgraphd.text.R, rgraphd.text.R)>
     priv pre: Vec<Pre>
@@ -61,7 +63,7 @@ pub fn Walker.new() -> Walker needs { rgraphd.ts.C, rgraphd.ts.Mem } {
     for _ in 0..8 { gs.push(rgraphd.grammar.Grammar.none()) }
     Walker {
         parser: rgraphd.ts.C.parser_new(), current: 0, grammars: gs, tree: 0, dirty: false,
-        f: rgraphd.facts.Facts {}, scope: [], parents: [], owner: rgraphd.facts.NO_SPAN, fun_lo: 0, module_at: 0, bounds: [], switched: rgraphd.text.EMPTY, pre: [], spans: [], deep: 0, env: [], env_base: 0,
+        f: rgraphd.facts.Facts {}, scope: [], parents: [], owner: rgraphd.facts.NO_SPAN, fun_lo: 0, module_at: 0, modules: 0, bounds: [], switched: rgraphd.text.EMPTY, pre: [], spans: [], deep: 0, env: [], env_base: 0,
         env_txt: std.bytes.Bytes.new(), note: std.bytes.Bytes.new(),
     }
 }
@@ -125,6 +127,7 @@ priv fn Walker.walk(mut w: Walker, lang: u8, src: [u8], tree: u64) needs { rgrap
     w.parents.clear()
     w.owner = rgraphd.facts.NO_SPAN
     w.module_at = 0
+    w.modules = 0
     w.bounds.clear()
     w.pre.clear()
     w.env.clear()
@@ -423,7 +426,8 @@ priv fn Walker.value_ref(mut w: Walker, src: [u8], n: rgraphd.ts.Node) needs { r
             if at >= r.lo { break }
             let before = at > 0 && is_name(src, rgraphd.text.R { lo: at - 1, hi: at })
             let after = at + r.len() < src.len && is_name(src, rgraphd.text.R { lo: at + r.len(), hi: at + r.len() + 1 })
-            if !before && !after { return }
+            // `/unlink` in `.route("/unlink", post(unlink))` is text.
+            if !before && !after && !(at > 0 && src[at - 1] == '/') { return }
             at += 1
         }
         w.push_ref(src, c.target, rgraphd.facts.NO_SPAN, rgraphd.facts.VALUE, line_of(n))
@@ -442,10 +446,10 @@ priv fn Walker.value_ref(mut w: Walker, src: [u8], n: rgraphd.ts.Node) needs { r
 priv fn Walker.qualifier(mut w: Walker, src: [u8], before: rgraphd.text.R) -> rgraphd.facts.Span {
     let q = rgraphd.infer.path_end(src, before)
     // `crate::a::b`: the whole path tells which `b`.
-    if q.lo > before.lo && q.hi == before.hi && before.len() < 100 && src[before.lo] != '<' { return w.add(src, before) }
+    if q.lo > before.lo && q.hi == before.hi && before.len() < 100 && src[before.lo] != '<' { return w.add_path(src, before) }
     if rgraphd.text.is(src, q, b"Self") && w.parents.len() > 0 { return w.parent() }
     for b in w.bounds { if rgraphd.text.is(src, b.0, src[q.lo..q.hi]) { return w.add(src, b.1) } }
-    if q.empty() { rgraphd.facts.NO_SPAN } else { w.add(src, q) }
+    if q.empty() { rgraphd.facts.NO_SPAN } else { w.add_path(src, q) }
 }
 
 /// The note of what a method is called on, in the facts' text; `?` when nothing is known.
@@ -834,7 +838,7 @@ priv fn Walker.rust(mut w: Walker, src: [u8], g: rgraphd.grammar.Grammar, n: rgr
         .TypeName => {
             let r = w.range(src, n)
             if r.len() > 1 && !rgraphd.grammar.is_builtin(g.lang, src[r.lo..r.hi]) {
-                let from = w.name_before(src, r, b"::")
+                let from = w.path_before(src, r)
                 w.push_ref(src, r, from, rgraphd.facts.REFERENCES, line_of(n))
             }
             false
@@ -842,6 +846,10 @@ priv fn Walker.rust(mut w: Walker, src: [u8], g: rgraphd.grammar.Grammar, n: rgr
         .Call => {
             if w.field_text(src, n, g.f.function) is .Some(text) { w.push_call(src, text, rgraphd.facts.CALLS, line_of(n)) }
             w.values(src, g, n)
+            false
+        },
+        .FieldValue => {
+            if w.field(n, g.f.value) is .Some(v) { w.value_ref(src, v) }
             false
         },
         .MacroCall => {
@@ -937,8 +945,10 @@ priv fn Walker.rust(mut w: Walker, src: [u8], g: rgraphd.grammar.Grammar, n: rgr
             w.scope.push(idx)
             let module_at = w.module_at
             w.module_at = w.parents.len() + 1
+            w.modules += 1
             w.owning(src, g, n, Frame { in_test: is_test, ..fr }, name)
             w.module_at = module_at
+            w.modules -= 1
             w.scope.truncate(w.scope.len() - 1)
             true
         },
@@ -991,6 +1001,33 @@ priv fn Walker.name_before(mut w: Walker, src: [u8], r: rgraphd.text.R, sep: [u8
     if lo == hi { rgraphd.facts.NO_SPAN } else { w.add(src, rgraphd.text.R { lo: lo, hi: hi }) }
 }
 
+/// The path in front of `::name`: all of it, or just the one word.
+priv fn Walker.path_before(mut w: Walker, src: [u8], r: rgraphd.text.R) -> rgraphd.facts.Span {
+    if r.lo < 3 || src[r.lo - 1] != ':' || src[r.lo - 2] != ':' { return rgraphd.facts.NO_SPAN }
+    let hi = r.lo - 2
+    let lo = hi
+    while lo > 0 && hi - lo < 100 && (src[lo - 1] == ':' || (src[lo - 1] < 0x80 && is_name(src, rgraphd.text.R { lo: lo - 1, hi: lo }))) { lo -= 1 }
+    if lo == hi || src[lo] == ':' || hi - lo >= 100 { return w.name_before(src, r, b"::") }
+    w.add_path(src, rgraphd.text.R { lo: lo, hi: hi })
+}
+
+/// Adds a path to the facts' text. In a module inside of the file the first `super::` lead only to
+/// what is around it, which is the same file.
+priv fn Walker.add_path(mut w: Walker, src: [u8], path: rgraphd.text.R) -> rgraphd.facts.Span {
+    let r = path
+    let left = w.modules
+    while left > 0 && rgraphd.text.starts(src, r, b"super::") {
+        r.lo += 7
+        left -= 1
+    }
+    if left > 0 && rgraphd.text.is(src, r, b"super") { return w.f.add(b"self") }
+    if r.lo == path.lo || rgraphd.text.starts(src, r, b"super") { return w.add(src, r) }
+    let out = std.bytes.Bytes.new()
+    out.push_str("self::")
+    out.push_bytes(src[r.lo..r.hi])
+    w.f.add(out)
+}
+
 /// Finds calls in what a macro is given, such as `assert_eq!(cart.total(), 3)`: the grammar only
 /// sees single words there.
 priv fn Walker.rust_macro(mut w: Walker, src: [u8], r: rgraphd.text.R, first_line: u32) {
@@ -1022,7 +1059,17 @@ priv fn Walker.rust_macro(mut w: Walker, src: [u8], r: rgraphd.text.R, first_lin
         i = e
         let next = e
         if rgraphd.text.starts(src, rgraphd.text.R { lo: e, hi: r.hi }, b"::<") { next = std.num.min(rgraphd.infer.angle(src, e + 2, r.hi) + 1, r.hi) }
-        if next >= r.hi || src[next] != '(' { continue }
+        if next >= r.hi || src[next] != '(' {
+            // `Kind::One` and `Point { .. }`; not the `Kind` of the first, which comes with it.
+            if name.len() > 1 && rgraphd.text.starts_upper(src, name) && !(next + 1 < r.hi && src[next] == ':' && src[next + 1] == ':') && !rgraphd.grammar.is_builtin(rgraphd.grammar.RUST, src[name.lo..name.hi]) {
+                let from = w.path_before(src, name)
+                w.push_ref(src, name, from, rgraphd.facts.REFERENCES, line)
+            } else if name.len() > 2 && next < r.hi && src[next] == ')' && name.lo > r.lo && src[name.lo - 1] == '(' && rgraphd.text.ident_at(src, name.lo, name.hi) > 0 && !w.knows(src[name.lo..name.hi]) {
+                // `.map(to_json)`; whether it is a function shows when it is linked.
+                w.push_ref(src, name, rgraphd.facts.NO_SPAN, rgraphd.facts.VALUE, line)
+            }
+            continue
+        }
         let word = std.text.from_utf8_lossy(src[name.lo..name.hi])
         match word { "Some" | "Ok" | "Err" | "if" | "while" | "match" | "return" | "in" | "for" | "move" | "fn" | "let" | "await" | "not" => continue, _ => {} }
         w.push_call(src, rgraphd.text.R { lo: before_name(src, r.lo, name.lo), hi: name.hi }, rgraphd.facts.CALLS, line)
@@ -1112,6 +1159,11 @@ priv fn Walker.rust_use(mut w: Walker, src: [u8], g: rgraphd.grammar.Grammar, n:
         if renames {
             renames = false
             if last.empty() || rgraphd.text.is(src, t, b"_") { continue }
+            // In a function it must not hide what the file calls so.
+            if w.scope.len() > 0 && w.names(src[t.lo..t.hi]) {
+                w.rust_name(src, front, last, reexport, line_of(n))
+                continue
+            }
             let key = w.add(src, t)
             let value = w.add(src, last)
             w.f.aliases.push(rgraphd.facts.Pair { key: key, value: value })
@@ -1134,8 +1186,22 @@ priv fn Walker.rust_use(mut w: Walker, src: [u8], g: rgraphd.grammar.Grammar, n:
         } else {
             last = t
         }
+        // `a as b` brings in `b` only, but `a as _` has no other name than `a`.
+        let next = i
+        while next < r.hi && std.bytes.find_byte(b" \t\r\n", 0, 4, src[next]) < 4 { next += 1 }
+        if next > i && next + 3 < r.hi && src[next] == 'a' && src[next + 1] == 's' && std.bytes.find_byte(b" \t\r\n", 0, 4, src[next + 2]) < 4 {
+            let to = next + 3
+            while to < r.hi && std.bytes.find_byte(b" \t\r\n", 0, 4, src[to]) < 4 { to += 1 }
+            if !rgraphd.text.is(src, rgraphd.text.R { lo: to, hi: rgraphd.text.ident_end(src, to, r.hi) }, b"_") { continue }
+        }
         w.rust_name(src, front, last, reexport, line_of(n))
     }
+}
+
+/// Whether an import so far brings in `name`.
+priv fn Walker.names(w: Walker, name: [u8]) -> bool {
+    for n in w.f.names { if std.bytes.eq(w.f.str(n), name) { return true } }
+    false
 }
 
 priv fn Walker.rust_name(mut w: Walker, src: [u8], front: Vec<rgraphd.text.R>, name: rgraphd.text.R, reexport: bool, line: u32) {
@@ -2025,7 +2091,12 @@ priv fn Walker.blood(mut w: Walker, src: [u8], g: rgraphd.grammar.Grammar, n: rg
 // Simple `macro_rules!` calls are expanded first, so that what they generate is indexed.
 // ---------------------------------------------------------------------------------------------
 
-priv struct Rule { priv name: rgraphd.text.R, priv param: rgraphd.text.R, priv body: rgraphd.text.R }
+priv struct Rule {
+    priv name: rgraphd.text.R
+    /// The names in `($a:ident, $b:ty)`. In anything less simple the first stands for all of it.
+    priv params: Vec<rgraphd.text.R>
+    priv body: rgraphd.text.R
+}
 
 /// Whether `r`, which starts at the `!` of a macro call, is a block of functions.
 priv fn items_in(src: [u8], r: rgraphd.text.R) -> bool {
@@ -2089,12 +2160,17 @@ priv fn Walker.macro_rules(w: Walker, src: [u8], g: rgraphd.grammar.Grammar, roo
     for c in list {
         if !(g.kind(c) is .Macro) { continue }
         let .Some(name) = w.field_text(src, c, g.f.name) else { continue }
+        // Only macros with one rule are simple enough to write out.
+        let parts: Vec<rgraphd.ts.Node> = []
+        visible_children(g, c, mut parts)
+        let count: u64 = 0
+        for x in parts { if g.is_named(x) && x.has_visible_children() { count += 1 } }
+        if count != 1 { continue }
         let full = w.range(src, c)
         let arrow = rgraphd.text.find(src, full, b"=>")
         if arrow >= full.hi { continue }
         let dollar = rgraphd.text.find_byte(src, rgraphd.text.R { lo: full.lo, hi: arrow }, '$')
         if dollar >= arrow { continue }
-        let param = rgraphd.text.R { lo: dollar + 1, hi: rgraphd.text.ident_end(src, dollar + 1, arrow) }
         let rhs = rgraphd.text.R { lo: arrow + 2, hi: full.hi }
         let open = rgraphd.text.find_byte(src, rhs, '{')
         let close = rgraphd.text.rfind_byte(src, rhs, '}')
@@ -2102,9 +2178,47 @@ priv fn Walker.macro_rules(w: Walker, src: [u8], g: rgraphd.grammar.Grammar, roo
         let body = rgraphd.text.trim(src, rgraphd.text.R { lo: open + 1, hi: close })
         let last = rgraphd.text.rfind_byte(src, body, '}')
         if last < body.hi { body = rgraphd.text.trim(src, rgraphd.text.R { lo: body.lo, hi: last }) }
-        if !param.empty() && !body.empty() { rules.push(Rule { name: name, param: param, body: body }) }
+        if body.empty() { continue }
+        let (params, simple) = rule_params(src, rgraphd.text.R { lo: dollar, hi: arrow })
+        // One that takes more is written out for the functions that it makes. In the middle of an
+        // expression half of it would only break what is around it.
+        if params.len() == 0 || ((params.len() > 1 || !simple) && !rgraphd.text.has(src, body, b"fn ")) { continue }
+        rules.push(Rule { name: name, params: params, body: body })
     }
     rules
+}
+
+/// What `$a:ident, $b:ty` names, and whether that is all there is.
+priv fn rule_params(src: [u8], pattern: rgraphd.text.R) -> (Vec<rgraphd.text.R>, bool) {
+    let out: Vec<rgraphd.text.R> = []
+    let i = pattern.lo
+    while i < pattern.hi && src[i] == '$' {
+        let e = rgraphd.text.ident_end(src, i + 1, pattern.hi)
+        if e == i + 1 || e >= pattern.hi || src[e] != ':' { return (out, false) }
+        out.push(rgraphd.text.R { lo: i + 1, hi: e })
+        i = rgraphd.text.ident_end(src, e + 1, pattern.hi)
+        while i < pattern.hi && (src[i] == ',' || rgraphd.text.is_ws(src, i, pattern.hi)) { i += 1 }
+    }
+    let rest = rgraphd.text.trim(src, rgraphd.text.R { lo: i, hi: pattern.hi })
+    (out, rest.len() == 1)
+}
+
+/// The parts of `a, b(c, d)`.
+priv fn arguments(src: [u8], r: rgraphd.text.R) -> Vec<rgraphd.text.R> {
+    let out: Vec<rgraphd.text.R> = []
+    let lo = r.lo
+    let depth: u64 = 0
+    for i in r.lo..r.hi {
+        let c = src[i]
+        if c == '(' || c == '[' || c == '{' { depth += 1 }
+        if (c == ')' || c == ']' || c == '}') && depth > 0 { depth -= 1 }
+        if c == ',' && depth == 0 {
+            out.push(rgraphd.text.trim(src, rgraphd.text.R { lo: lo, hi: i }))
+            lo = i + 1
+        }
+    }
+    out.push(rgraphd.text.trim(src, rgraphd.text.R { lo: lo, hi: r.hi }))
+    out
 }
 
 priv fn Walker.macro_calls(
@@ -2142,14 +2256,18 @@ priv fn Walker.macro_call(
         let close = rgraphd.text.rfind_byte(src, full, ')')
         if open >= full.hi || close >= full.hi || close <= open { return false }
         let arg = rgraphd.text.trim(src, rgraphd.text.R { lo: open + 1, hi: close })
-        let p = rules[i].param
+        let args: Vec<rgraphd.text.R> = if rules[i].params.len() > 1 { arguments(src, arg) } else { [arg] }
         let body = rules[i].body
         let text: Vec<u8> = []
         let at = body.lo
         while at < body.hi {
-            let e = at + 1 + p.len()
-            if src[at] == '$' && e <= body.hi && std.bytes.eq(src[at + 1..e], src[p.lo..p.hi]) {
-                text.push_bytes(src[arg.lo..arg.hi])
+            let e = if src[at] == '$' { rgraphd.text.ident_end(src, at + 1, body.hi) } else { at }
+            let which = args.len()
+            if e > at + 1 {
+                for k in 0..std.num.min(rules[i].params.len(), args.len()) { if rgraphd.text.is(src, rules[i].params[k], src[at + 1..e]) { which = k } }
+            }
+            if which < args.len() {
+                text.push_bytes(src[args[which].lo..args[which].hi])
                 at = e
             } else {
                 text.push(src[at])

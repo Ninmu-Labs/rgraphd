@@ -261,6 +261,20 @@ pub fn Snapshot.named(s: Snapshot, name: [u8]) -> Vec<u32> {
     out
 }
 
+/// Every symbol with exactly this name.
+pub fn Snapshot.called(s: Snapshot, name: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let h = rgraphd.graph.fnv_lower(name)
+    let i = s.lower_bound(NAMES, h)
+    while i < s.count[NAMES] {
+        let (hash, id) = s.entry(NAMES, i)
+        if hash != h { break }
+        if std.bytes.eq(s.str(s.node(id).name), name) { out.push(id) }
+        i += 1
+    }
+    out
+}
+
 /// The files that import `name` from the file at `path`.
 pub fn Snapshot.importers(s: Snapshot, path: [u8], name: [u8]) -> Vec<u32> { s.importers_at(rgraphd.graph.name_hash(path, name)) }
 

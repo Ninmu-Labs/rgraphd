@@ -1,0 +1,66 @@
+/// Which symbols of a file use what the file imports.
+namespace rgraphd.uses_tests
+
+priv fn item(move qual: str, start: u32, end: u32, kind: u8) -> rgraphd.uses.Item { rgraphd.uses.Item { qual: qual, start: start, end: end, kind: kind } }
+
+/// The names of the symbols of `src` that use `name`; `*` for the whole file.
+priv fn using(src: str, lang: u8, items: [rgraphd.uses.Item], name: str) -> str {
+    let names: Set<str> = Set.new()
+    let _ = names.insert(name.clone())
+    let .Some(got) = rgraphd.uses.users(std.bytes.of_str(src), lang, items, names) else { return "*" }
+    let out = ""
+    for k in got {
+        if !out.is_empty() { out.push(" ") }
+        out.push(items[k.to_u64()].qual)
+    }
+    out
+}
+
+test "Rust: only what has the name in it" {
+    let src = "use crate::a::{Cart, pay as settle};
+fn one() { settle(1); }
+fn two() { other(); } // not Cart: pay
+// Cart
+#[derive(Cart)]
+struct Three { x: u32 }
+impl From<Cart> for Three {
+    fn from(c: u32) -> Three { Three { x: 1 } }
+}
+fn four() { m!(Cart); }
+"
+    let f = rgraphd.facts.FUNCTION
+    let items = [
+        item("one", 2, 2, f), item("two", 3, 3, f), item("Three", 6, 6, rgraphd.facts.STRUCT),
+        item("Three::from", 8, 8, rgraphd.facts.METHOD), item("four", 10, 10, f),
+    ]
+    assert using(src, rgraphd.grammar.RUST, items, "pay") == "one two"
+    assert using(src, rgraphd.grammar.RUST, items, "Cart") == "two Three Three::from four"
+    assert using(src, rgraphd.grammar.RUST, items, "nothing") == ""
+}
+
+test "Rust: where it isn't clear it is the whole file" {
+    let items = [item("one", 3, 3, rgraphd.facts.FUNCTION)]
+    assert using("use a::make;\nmake! { a, b }\nfn one() {}\n", rgraphd.grammar.RUST, items, "make") == "*"
+}
+
+test "Python: decorators, classes and code outside of functions" {
+    let src = "from a import wrap, Base as B, go
+@wrap
+def one():
+    pass
+class Two(B):
+    def run(self):
+        pass
+def three():
+    pass
+"
+    let items = [
+        item("one", 3, 4, rgraphd.facts.FUNCTION), item("Two", 5, 7, rgraphd.facts.CLASS),
+        item("Two::run", 6, 7, rgraphd.facts.METHOD), item("three", 8, 9, rgraphd.facts.FUNCTION),
+    ]
+    assert using(src, rgraphd.grammar.PYTHON, items, "wrap") == "one"
+    // What a class is based on matters to its methods.
+    assert using(src, rgraphd.grammar.PYTHON, items, "Base") == "Two Two::run"
+    assert using(src, rgraphd.grammar.PYTHON, items, "go") == ""
+    assert using("from a import go\ngo()\ndef three():\n    pass\n", rgraphd.grammar.PYTHON, [item("three", 3, 4, rgraphd.facts.FUNCTION)], "go") == "*"
+}

@@ -5,7 +5,7 @@
 /// an edge is there once for each line, and the top bit of its line says that it is a guess.
 namespace rgraphd.graph
 
-pub const SCHEMA: u32 = 3
+pub const SCHEMA: u32 = 4
 pub const PARTS: u64 = 14
 pub const HEADER_LEN: u64 = 264
 /// Set in an edge's line when only the name fits.
@@ -26,7 +26,7 @@ pub fn fnv(h: u64, b: [u8]) -> u64 {
 pub const FNV_START: u64 = 0xcbf29ce484222325
 
 @overflow(wrap)
-priv fn fnv_lower(b: [u8]) -> u64 {
+pub fn fnv_lower(b: [u8]) -> u64 {
     let x = FNV_START
     for c in b { x = (x ^ (if c >= 'A' && c <= 'Z' { c + 32 } else { c }).to_u64()) * 0x100000001b3 }
     x

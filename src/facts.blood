@@ -2,7 +2,7 @@
 namespace rgraphd.facts
 
 /// Bump when the extractor's output changes.
-pub const VERSION: u32 = 5
+pub const VERSION: u32 = 6
 
 pub const NONE: u32 = 0xFFFFFFFF
 

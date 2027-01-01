@@ -72,6 +72,52 @@ test "Rust: modules, imports, macros and types lead to the function meant" {
     }
 }
 
+test "Rust: names that a module passes on, renames or shares with another" {
+    provide { std.sys.Host, std.tasks.PoolTasks, rgraphd.ts.C, rgraphd.ts.Mem } {
+        check("names", [
+            ("Cargo.toml", "[workspace]\n"),
+            ("front/Cargo.toml", "[package]\nname = \"front\"\n"),
+            ("front/src/lib.rs", "mod build;\nmod merging;\nmod near;\nmod far;\n#[path = \"odd/place.rs\"]\nmod placed;\nuse merging::*;\npub fn route() { get(crate::merging::gate); crate::build::redact(1); }\npub fn reply() { json!({ \"a\": list.iter().map(to_json) }); check!(Kind::One, Point { x: 1 }); }\npub fn to_json(x: &u32) {}\npub enum Kind { One, Two }\npub struct Point { x: u32 }\npub fn boxed() { Maker::of().name(\"a\").finish(); }\npub struct Maker { name: u32 }\nimpl Maker {\n    pub fn of() -> Maker { Maker { name: 1 } }\n    pub fn name(self, n: &str) -> Maker { self }\n    pub fn finish(self) {}\n}\npub struct Work { claim: fn() }\npub fn work() -> Work { Work { claim: claim_it } }\npub fn claim_it() {}\nmod inner {\n    pub fn up() { super::claim_it(); }\n}\n"),
+            ("front/src/build.rs", "mod git;\npub(crate) use git::{redact, State};\n"),
+            ("front/src/build/git.rs", "pub(crate) fn redact(x: u32) {}\npub struct State;\nimpl State { pub fn start() {} }\n"),
+            ("front/src/merging.rs", "mod gate;\nmod other;\nuse other::*;\npub(crate) use gate::*;\n"),
+            ("front/src/merging/gate.rs", "use super::*;\npub fn gate() {}\n"),
+            ("front/src/merging/other.rs", "use super::*;\npub fn other() {}\n"),
+            ("front/src/near.rs", "use crate::build::State as Theirs;\npub struct State;\nimpl State { pub fn start() {} }\npub fn ours() { State::start(); }\npub fn theirs() { Theirs::start(); }\n"),
+            ("front/src/far.rs", "use base::tool::run;\npub fn far() { run(); }\n"),
+            ("front/src/odd/place.rs", "pub fn placed() { super::claim_it(); }\n"),
+            ("base/Cargo.toml", "[package]\nname = \"base\"\n"),
+            ("base/src/lib.rs", "pub use core_tools::*;\n"),
+            ("core_tools/Cargo.toml", "[package]\nname = \"core_tools\"\n"),
+            ("core_tools/src/lib.rs", "pub mod tool;\n"),
+            ("core_tools/src/tool.rs", "pub fn run() {}\n"),
+        ], [
+            // The function, not the module that it is in.
+            ("find_usages", "{\"id\":\"front/src/merging/gate.rs::gate\"}", ["lib.rs::route"]),
+            ("get_callers", "{\"id\":\"front/src/build/git.rs::redact\",\"depth\":1}", ["lib.rs::route"]),
+            ("find_usages", "{\"id\":\"front/src/lib.rs::to_json\"}", ["lib.rs::reply"]),
+            ("find_usages", "{\"id\":\"front/src/lib.rs::Kind::One\"}", ["lib.rs::reply"]),
+            ("find_usages", "{\"id\":\"front/src/lib.rs::Point\"}", ["lib.rs::reply"]),
+            ("get_callers", "{\"id\":\"front/src/lib.rs::Maker::finish\",\"depth\":1}", ["lib.rs::boxed"]),
+            ("find_usages", "{\"id\":\"front/src/lib.rs::Maker\"}", ["lib.rs::boxed"]),
+            ("find_usages", "{\"id\":\"front/src/lib.rs::claim_it\"}", ["lib.rs::work", "inner::up", "place.rs::placed"]),
+            ("get_callers", "{\"id\":\"front/src/near.rs::State::start\",\"depth\":1}", ["near.rs::ours", "!near.rs::theirs"]),
+            ("get_callers", "{\"id\":\"front/src/build/git.rs::State::start\",\"depth\":1}", ["near.rs::theirs", "!near.rs::ours"]),
+            ("get_callers", "{\"id\":\"core_tools/src/tool.rs::run\",\"depth\":1}", ["far.rs::far"]),
+        ])?
+    }
+}
+
+test "Rust: macros don't hide the functions around them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, rgraphd.ts.C, rgraphd.ts.Mem } {
+        check("macros", [
+            ("src/lib.rs", "macro_rules! labels {\n    ($$($$k:expr => $$v:expr),* $$(,)?) => { Map::from([$$(($$k, $$v)),*]) };\n}\nmacro_rules! pick {\n    (a $$x:expr) => { $$x };\n    (b $$x:expr) => { $$x + 1 };\n}\nmacro_rules! route {\n    ($$name:ident, $$of:ident) => { pub fn $$name() { $$of(); } };\n}\nroute!(shown, target);\npub fn target() {}\npub fn first() { let l = labels! { \"a\" => 1, \"b\" => 2 }; pick!(a 1); target(); }\npub fn second() { target(); }\n"),
+        ], [
+            ("get_callers", "{\"id\":\"src/lib.rs::target\",\"depth\":1}", ["lib.rs::first", "lib.rs::second", "lib.rs::shown"]),
+        ])?
+    }
+}
+
 test "Go: embedded structs, type switches and values passed as functions" {
     provide { std.sys.Host, std.tasks.PoolTasks, rgraphd.ts.C, rgraphd.ts.Mem } {
         check("go", [
