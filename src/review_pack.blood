@@ -1,0 +1,1177 @@
+/// `POST /v1/review-pack`: Stage-0 deterministic review pack assembly.
+///
+/// Cache-only warm graph lookup (cold miss enqueues deduplicated background build and returns
+/// 202 `index_pending`), pre-inflation bounded blob reads (256 KiB/blob, 1 MiB/cluster),
+/// explicit symlink/gitlink entries, CST rule execution, 1-hop graph context with macro-span
+/// confirmation, full-bundle secret redaction, Trojan Source Bidi visible escaping, and
+/// canonical `pack_digest`.
+namespace rgraphd.review_pack
+
+pub const MAX_BLOB_BYTES: u64 = 262144
+pub const MAX_CLUSTER_BLOB_BYTES: u64 = 1048576
+pub const MAX_SYMLINK_BYTES: u64 = 4096
+pub const MAX_PACK_JSON_BYTES: u64 = 262144
+priv const MAX_FILE_SUBSET: u64 = 2000
+priv const MAX_CONTEXT_PER_DIR: u64 = 4
+priv const MAX_TOTAL_CONTEXT: u64 = 24
+priv const MAX_SNIPPET_LINES: u32 = 20
+
+@derive(std.Json)
+pub struct PackAsk {
+    pub repo_id: str
+    pub storage_path: str
+    pub base_oid: str
+    pub merge_base_oid: str
+    pub head_oid: str
+    pub cluster_id: str
+    pub file_subset: Vec<str>
+    pub byo_cloud: Option<bool>
+}
+
+pub struct PackReply {
+    pub status: rgraphd.http.Status
+    pub body: std.bytes.Bytes
+}
+
+pub struct DigestEvidence {
+    pub id: str
+    pub kind: str
+    pub path: str
+    pub start_line: u32
+    pub end_line: u32
+    pub origin: str
+    pub snippet_sha256: str
+}
+
+priv struct FileMeta {
+    path: str
+    kind: str
+    is_binary: bool
+    old_oid: str
+    new_oid: str
+    rename_ambiguous: bool
+    old_path: str
+    new_path: str
+}
+
+priv struct SymMeta {
+    path: str
+    name: str
+    kind: str
+    start_line: u32
+    end_line: u32
+    origin: str
+}
+
+priv struct EvidenceItem {
+    id: str
+    kind: str
+    path: str
+    start_line: u32
+    end_line: u32
+    origin: str
+    snippet: str
+    snippet_sha256: str
+}
+
+priv struct ToolFinding {
+    severity: str
+    rule: str
+    path: str
+    start_line: u32
+    end_line: u32
+    title: str
+    fingerprint: str
+}
+
+priv struct RedactionRec {
+    path: str
+    rule: str
+    count: u64
+}
+
+priv struct SpannedFile {
+    bytes: Vec<u8>
+    starts: Vec<u64>
+    lines: u32
+    syms: Set<str>
+}
+
+priv fn refuse(why: str) -> rgraphd.bare.Refused { rgraphd.bare.Refused { why: why.clone() } }
+
+/// Hex SHA-256 of raw bytes.
+pub fn sha256_hex(b: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(b)) }
+
+/// Deterministic tool finding fingerprint (NEVER embeds raw secret bytes).
+pub fn tool_fingerprint(rule_id: str, repo_id: str, path: str, line: u32, symbol_id: str) -> str {
+    let bucket = line / 5
+    sha256_hex(std.bytes.of_str("$rule_id|$repo_id|$path|$bucket|$symbol_id"))
+}
+
+/// Canonical `pack_digest` per Design Appendix A.2 (JCS over fixed sorted keys).
+pub fn compute_pack_digest(
+    version: u64, repo_id: str, base_oid: str, merge_base_oid: str, head_oid: str, cluster_id: str,
+    reviewed: [str], evidence: [DigestEvidence],
+) -> str {
+    let paths: Vec<str> = []
+    for p in reviewed { paths.push(p.clone()) }
+    paths.sort()
+    let evs: Vec<DigestEvidence> = []
+    for e in evidence {
+        evs.push(DigestEvidence {
+            id: e.id.clone(), kind: e.kind.clone(), path: e.path.clone(),
+            start_line: e.start_line, end_line: e.end_line, origin: e.origin.clone(),
+            snippet_sha256: e.snippet_sha256.clone(),
+        })
+    }
+    evs.sort_by() { a, b => std.text.cmp(a.id, b.id) }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"base_oid\":")
+    std.json.push_str(mut buf, base_oid)
+    buf.push_str(",\"cluster_id\":")
+    std.json.push_str(mut buf, cluster_id)
+    buf.push_str(",\"evidence_items_sorted\":[")
+    for i in 0..evs.len() {
+        if i > 0 { buf.push_byte(',') }
+        let e: view DigestEvidence = evs[i]
+        buf.push_str("{\"end_line\":${e.end_line},\"id\":")
+        std.json.push_str(mut buf, e.id)
+        buf.push_str(",\"kind\":")
+        std.json.push_str(mut buf, e.kind)
+        buf.push_str(",\"origin\":")
+        std.json.push_str(mut buf, e.origin)
+        buf.push_str(",\"path\":")
+        std.json.push_str(mut buf, e.path)
+        buf.push_str(",\"snippet_sha256\":")
+        std.json.push_str(mut buf, e.snippet_sha256)
+        buf.push_str(",\"start_line\":${e.start_line}}")
+    }
+    buf.push_str("],\"head_oid\":")
+    std.json.push_str(mut buf, head_oid)
+    buf.push_str(",\"merge_base_oid\":")
+    std.json.push_str(mut buf, merge_base_oid)
+    buf.push_str(",\"repo_id\":")
+    std.json.push_str(mut buf, repo_id)
+    buf.push_str(",\"reviewed_paths_sorted\":[")
+    for i in 0..paths.len() {
+        if i > 0 { buf.push_byte(',') }
+        std.json.push_str(mut buf, paths[i])
+    }
+    buf.push_str("],\"version\":$version}")
+    sha256_hex(buf.view_of())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Secret redaction & Trojan Source Bidi visible escaping
+// ---------------------------------------------------------------------------------------------
+
+pub struct Sanitized {
+    pub text: str
+    pub secrets: Vec<(str, u32)>
+    pub bidi_lines: Vec<u32>
+}
+
+priv fn is_alnum(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+priv fn is_upper_alnum(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+priv fn is_token_char(c: u8, allow_dash: bool, allow_under: bool) -> bool {
+    is_alnum(c) || (allow_dash && c == '-') || (allow_under && c == '_')
+}
+
+/// Checks if `b` starting at `i` is a Trojan Source Bidi UTF-8 sequence.
+/// Returns `(byte_len, visible_escape)` or `(0, "")`.
+priv fn bidi_at(b: [u8], i: u64) -> (u64, str) {
+    let c = b[i]
+    if c == 0xD8 && i + 1 < b.len && b[i + 1] == 0x9C { return (2, "\\u{061C}") }
+    if c == 0xE2 && i + 2 < b.len {
+        let d1 = b[i + 1]
+        let d2 = b[i + 2]
+        if d1 == 0x80 {
+            match d2 {
+                0x8E => return (3, "\\u{200E}"),
+                0x8F => return (3, "\\u{200F}"),
+                0xAA => return (3, "\\u{202A}"),
+                0xAB => return (3, "\\u{202B}"),
+                0xAC => return (3, "\\u{202C}"),
+                0xAD => return (3, "\\u{202D}"),
+                0xAE => return (3, "\\u{202E}"),
+                _ => {},
+            }
+        } else if d1 == 0x81 {
+            match d2 {
+                0xA6 => return (3, "\\u{2066}"),
+                0xA7 => return (3, "\\u{2067}"),
+                0xA8 => return (3, "\\u{2068}"),
+                0xA9 => return (3, "\\u{2069}"),
+                _ => {},
+            }
+        }
+    }
+    (0, "")
+}
+
+/// Attempts to match a secret starting at `i` in `b`.
+/// Returns `(end_idx, rule_id, tag)` where `end_idx > i` on match, else `(i, "", "")`.
+priv fn secret_at(b: [u8], i: u64) -> (u64, str, str) {
+    let n = b.len
+    // Private key PEM header: -----BEGIN ... PRIVATE KEY-----
+    if b[i] == '-' && i + 26 <= n && std.bytes.starts_with(b[i..n], b"-----BEGIN ") {
+        let nl = std.bytes.find_byte(b, i, n, '\n')
+        let line_end = if nl < n { nl } else { n }
+        let pk = std.bytes.find(b, i + 11, line_end, b"PRIVATE KEY-----")
+        if pk < line_end {
+            // If an END marker exists later in the snippet, redact the entire key block.
+            let end_hdr = std.bytes.find(b, pk + 16, n, b"-----END ")
+            if end_hdr < n {
+                let end_nl = std.bytes.find_byte(b, end_hdr, n, '\n')
+                let end_lim = if end_nl < n { end_nl } else { n }
+                let epk = std.bytes.find(b, end_hdr + 9, end_lim, b"PRIVATE KEY-----")
+                if epk < end_lim { return (epk + 16, "security/secret-private-key", "private_key") }
+            }
+            // No END marker in this truncated hunk: also consume contiguous base64 body lines so raw key bytes never leak.
+            let cur = if nl < n { nl + 1 } else { n }
+            let last_body_end = pk + 16
+            while cur < n {
+                let next_nl = std.bytes.find_byte(b, cur, n, '\n')
+                let le = if next_nl < n { next_nl } else { n }
+                let p = cur
+                if p < le && (b[p] == '+' || b[p] == '-' || b[p] == ' ') { p += 1 }
+                while p < le && (b[p] == ' ' || b[p] == '\t') { p += 1 }
+                let q = le
+                while q > p && (b[q - 1] == '\r' || b[q - 1] == ' ' || b[q - 1] == '\t') { q -= 1 }
+                let b64 = q > p && (q - p) >= 16
+                if b64 {
+                    for k in p..q {
+                        let ch = b[k]
+                        if !(is_alnum(ch) || ch == '+' || ch == '/' || ch == '=') {
+                            b64 = false
+                            break
+                        }
+                    }
+                }
+                if !b64 { break }
+                last_body_end = le
+                cur = if next_nl < n { next_nl + 1 } else { n }
+            }
+            return (last_body_end, "security/secret-private-key", "private_key")
+        }
+    }
+
+    // Require non-alnum left boundary for prefix tokens.
+    if i > 0 && is_alnum(b[i - 1]) { return (i, "", "") }
+
+    let c = b[i]
+    if c == 'g' {
+        if std.bytes.starts_with(b[i..n], b"github_pat_") {
+            let j = i + 11
+            while j < n && is_token_char(b[j], false, true) { j += 1 }
+            if j - (i + 11) >= 20 { return (j, "security/secret-github-pat", "github_pat") }
+        }
+        if std.bytes.starts_with(b[i..n], b"ghp_") || std.bytes.starts_with(b[i..n], b"gho_") {
+            let j = i + 4
+            while j < n && is_token_char(b[j], false, true) { j += 1 }
+            if j - (i + 4) >= 20 { return (j, "security/secret-github-token", "github_token") }
+        }
+        if std.bytes.starts_with(b[i..n], b"glpat-") {
+            let j = i + 6
+            while j < n && is_token_char(b[j], true, true) { j += 1 }
+            if j - (i + 6) >= 16 { return (j, "security/secret-gitlab-token", "gitlab_token") }
+        }
+    } else if c == 'A' {
+        if i + 20 <= n && std.bytes.starts_with(b[i..n], b"AKIA") {
+            let ok = true
+            for k in 4..20u64 {
+                if !is_upper_alnum(b[i + k]) {
+                    ok = false
+                    break
+                }
+            }
+            if ok && (i + 20 == n || !is_alnum(b[i + 20])) {
+                return (i + 20, "security/secret-aws-key", "aws_access_key")
+            }
+        }
+    } else if c == 's' || c == 'r' {
+        if std.bytes.starts_with(b[i..n], b"sk_live_") || std.bytes.starts_with(b[i..n], b"rk_live_") {
+            let j = i + 8
+            while j < n && is_alnum(b[j]) { j += 1 }
+            if j - (i + 8) >= 16 { return (j, "security/secret-stripe-key", "stripe_key") }
+        }
+        if c == 's' && std.bytes.starts_with(b[i..n], b"sk-") && (i == 0 || (b[i - 1] != '-' && b[i - 1] != '_')) {
+            let j = i + 3
+            let alnums: u64 = 0
+            while j < n && is_token_char(b[j], true, true) {
+                if is_alnum(b[j]) { alnums += 1 }
+                j += 1
+            }
+            if alnums >= 20 { return (j, "security/secret-openai-key", "openai_key") }
+        }
+    } else if c == 'x' {
+        if i + 5 < n && std.bytes.starts_with(b[i..n], b"xox") && b[i + 4] == '-' {
+            let kind = b[i + 3]
+            if kind == 'b' || kind == 'a' || kind == 'p' || kind == 'r' || kind == 's' {
+                let j = i + 5
+                while j < n && is_token_char(b[j], true, false) { j += 1 }
+                if j - (i + 5) >= 10 { return (j, "security/secret-slack-token", "slack_token") }
+            }
+        }
+    } else if c == 'k' {
+        if std.bytes.starts_with(b[i..n], b"kzn_") || std.bytes.starts_with(b[i..n], b"kzo_") {
+            let j = i + 4
+            while j < n && is_token_char(b[j], true, true) { j += 1 }
+            if j - (i + 4) >= 16 { return (j, "security/secret-kizuna-token", "kizuna_token") }
+        }
+    }
+    (i, "", "")
+}
+
+/// Scans `input`, redacting any secrets to `[REDACTED_SECRET:<tag>]` and visibly escaping any
+/// Trojan Source Bidi control codepoints to `\u{XXXX}`.
+pub fn sanitize_text(input: str, base_line: u32) -> Sanitized {
+    let b: [u8] = input
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let secrets: Vec<(str, u32)> = []
+    let bidi_lines: Vec<u32> = []
+    let line = if base_line == 0 { 1u32 } else { base_line }
+    let i: u64 = 0
+    while i < b.len {
+        let (end_idx, rule, tag) = secret_at(b, i)
+        if end_idx > i {
+            secrets.push((rule, line))
+            out.push_str("[REDACTED_SECRET:$tag]")
+            for k in i..end_idx { if b[k] == '\n' { line += 1 } }
+            i = end_idx
+            continue
+        }
+        let (blen, esc) = bidi_at(b, i)
+        if blen > 0 {
+            bidi_lines.push(line)
+            out.push_str(esc)
+            i += blen
+            continue
+        }
+        if b[i] == '\n' { line += 1 }
+        out.push_byte(b[i])
+        i += 1
+    }
+    Sanitized { text: std.text.from_utf8_lossy(out.view_of()), secrets: secrets, bidi_lines: bidi_lines }
+}
+
+/// Returns `true` if `input` contains any unredacted secret pattern.
+pub fn contains_secret(input: str) -> bool {
+    let b: [u8] = input
+    let i: u64 = 0
+    while i < b.len {
+        let (end_idx, _rule, _tag) = secret_at(b, i)
+        if end_idx > i { return true }
+        i += 1
+    }
+    false
+}
+
+/// Returns `true` if `path` matches the BYO cloud secret filename denylist.
+pub fn is_byo_secret_path(path: str) -> bool {
+    let base = basename_of(path)
+    let lower = ascii_lower_str(base)
+    if lower == ".env" || lower.starts_with(".env.") || lower.starts_with(".env") { return true }
+    if lower.ends_with(".pem") || lower.ends_with(".key") || lower.ends_with(".p12") || lower.ends_with(".jks") { return true }
+    if lower.starts_with("id_rsa") { return true }
+    if lower.contains("secret") || lower.contains("credentials") { return true }
+    false
+}
+
+/// Returns `true` if symlink target `t` escapes via `..` path component or leading `/`.
+pub fn is_symlink_traversal(t: str) -> bool {
+    if t.starts_with("/") { return true }
+    for part in std.text.split_views(t, "/") {
+        if part == ".." { return true }
+    }
+    false
+}
+
+priv fn basename_of(path: str) -> str {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != '/' { i -= 1 }
+    path[i..path.len()].clone()
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    for c in b { out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Line helpers & diff rendering
+// ---------------------------------------------------------------------------------------------
+
+priv fn line_starts(b: [u8]) -> Vec<u64> {
+    let starts: Vec<u64> = [0]
+    let at: u64 = 0
+    while at < b.len {
+        let nl = std.bytes.find_byte(b, at, b.len, '\n')
+        if nl >= b.len {
+            starts.push(b.len)
+            break
+        }
+        at = nl + 1
+        starts.push(at)
+    }
+    starts
+}
+
+priv fn line_bytes(b: [u8], starts: [u64], idx0: u64) -> [u8] {
+    if idx0 + 1 >= starts.len { return b"" }
+    let lo = starts[idx0]
+    let hi = starts[idx0 + 1]
+    if hi > lo && b[hi - 1] == '\n' { hi -= 1 }
+    if hi > lo && b[hi - 1] == '\r' { hi -= 1 }
+    b[lo..hi]
+}
+
+priv fn render_hunk(a: [u8], a_starts: [u64], b: [u8], b_starts: [u64], h: diff.Hunk) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("@@ -${h.a_start},${h.a_count} +${h.b_start},${h.b_count} @@\n")
+    for e in h.edits {
+        match e.op {
+            .Equal => {
+                for k in 0..e.b_len {
+                    out.push_byte(' ')
+                    out.push_bytes(line_bytes(b, b_starts, e.b_start + k))
+                    out.push_byte('\n')
+                }
+            },
+            .Delete => {
+                for k in 0..e.a_len {
+                    out.push_byte('-')
+                    out.push_bytes(line_bytes(a, a_starts, e.a_start + k))
+                    out.push_byte('\n')
+                }
+            },
+            .Insert => {
+                for k in 0..e.b_len {
+                    out.push_byte('+')
+                    out.push_bytes(line_bytes(b, b_starts, e.b_start + k))
+                    out.push_byte('\n')
+                }
+            },
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn extract_lines(b: [u8], starts: [u64], start_line: u32, end_line: u32) -> str {
+    let total = if starts.len > 0 { (starts.len - 1).to_u32() } else { 0u32 }
+    if total == 0 { return "" }
+    let lo = if start_line == 0 { 1u32 } else { std.num.min(start_line, total) }
+    let hi = std.num.min(if end_line < lo { lo } else { end_line }, total)
+    if hi - lo + 1 > MAX_SNIPPET_LINES { hi = lo + MAX_SNIPPET_LINES - 1 }
+    let out = std.bytes.Bytes.new()
+    for l in lo..hi + 1 {
+        out.push_str("$l: ")
+        out.push_bytes(line_bytes(b, starts, (l - 1).to_u64()))
+        out.push_byte('\n')
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn format_ev_id(n: u64) -> str {
+    if n < 10 { "ev_000$n" }
+    else if n < 100 { "ev_00$n" }
+    else if n < 1000 { "ev_0$n" }
+    else { "ev_$n" }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pack builder state
+// ---------------------------------------------------------------------------------------------
+
+priv struct Builder {
+    repo_id: str
+    files: Vec<FileMeta>
+    symbols: Vec<SymMeta>
+    evidence: Vec<EvidenceItem>
+    tool_findings: Vec<ToolFinding>
+    seen_fps: Set<str>
+    redactions: Map<str, RedactionRec>
+    limitations: Vec<str>
+    seen_limits: Set<str>
+    spanned_cache: Map<str, SpannedFile>
+    cumulative_blobs: u64
+    context_count: u64
+}
+
+priv fn Builder.add_limit(mut b: Builder, msg: str) {
+    if b.seen_limits.insert(msg.clone()) { b.limitations.push(msg.clone()) }
+}
+
+priv fn Builder.add_finding(mut b: Builder, severity: str, rule: str, path: str, start_line: u32, end_line: u32, title: str, symbol: str) {
+    let sl = if start_line == 0 { 1u32 } else { start_line }
+    let el = if end_line < sl { sl } else { end_line }
+    let fp = tool_fingerprint(rule, b.repo_id, path, sl, symbol)
+    if !b.seen_fps.insert(fp.clone()) { return }
+    b.tool_findings.push(ToolFinding {
+        severity: severity.clone(), rule: rule.clone(), path: path.clone(),
+        start_line: sl, end_line: el, title: title.clone(), fingerprint: fp,
+    })
+}
+
+priv fn Builder.record_redaction(mut b: Builder, path: str, rule: str) {
+    let key = "$path|$rule"
+    if b.redactions.remove(key) is .Some(rec) {
+        b.redactions.insert(key, RedactionRec { path: rec.path, rule: rec.rule, count: rec.count + 1 })
+    } else {
+        b.redactions.insert(key, RedactionRec { path: path.clone(), rule: rule.clone(), count: 1 })
+    }
+}
+
+priv fn Builder.sanitize_path(mut b: Builder, raw_path: str) -> str {
+    let s = sanitize_text(raw_path, 1)
+    let safe = s.text
+    for (rule, line) in s.secrets {
+        b.record_redaction(safe, rule)
+        b.add_finding("blocker", rule, safe, line, line, "potential secret detected in filename and redacted ($rule)", "filename")
+    }
+    for line in s.bidi_lines {
+        b.add_finding("blocker", "security/trojan-source-bidi", safe, line, line, "Trojan Source bidirectional Unicode control character detected in filename", "filename")
+    }
+    safe
+}
+
+priv fn Builder.sanitize_and_record(mut b: Builder, raw: str, path: str, base_line: u32, symbol: str) -> str {
+    let s = sanitize_text(raw, base_line)
+    for (rule, line) in s.secrets {
+        b.record_redaction(path, rule)
+        b.add_finding("blocker", rule, path, line, line, "potential secret detected and redacted ($rule)", symbol)
+    }
+    for line in s.bidi_lines {
+        b.add_finding("blocker", "security/trojan-source-bidi", path, line, line, "Trojan Source bidirectional Unicode control character detected", symbol)
+    }
+    s.text
+}
+
+priv fn status_reply(status: rgraphd.http.Status, kind: str, repo_id: str, head_oid: str, extra: str = "") -> PackReply {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"status\":")
+    std.json.push_str(mut out, kind)
+    out.push_str(",\"repo_id\":")
+    std.json.push_str(mut out, repo_id)
+    out.push_str(",\"head_oid\":")
+    std.json.push_str(mut out, head_oid)
+    out.push_str(extra)
+    out.push_byte('}')
+    PackReply { status: status, body: out }
+}
+
+priv fn oversized_reply(repo_id: str, head_oid: str, path: str, reason: str, size: u64, limit: u64) -> PackReply {
+    let extra = std.bytes.Bytes.new()
+    extra.push_str(",\"reason\":")
+    std.json.push_str(mut extra, reason)
+    extra.push_str(",\"path\":")
+    std.json.push_str(mut extra, path)
+    extra.push_str(",\"blob_bytes\":$size,\"limit_bytes\":$limit")
+    status_reply(.Ok, "oversized_blob", repo_id, head_oid, std.text.from_utf8_lossy(extra.view_of()))
+}
+
+priv fn load_spanned(
+    mut b: Builder, mut r: rgraphd.bare.Repo, head_tree: git.Oid, mut w: rgraphd.parse.Walker, path: str,
+) -> bool needs { std.sys.Fs, std.os.Libc, rgraphd.residency.C, rgraphd.ts.C, rgraphd.ts.Mem } {
+    if b.spanned_cache.contains(path) { return true }
+    let ent = r.tree_entry(head_tree, path) catch { _ => return false }
+    let .Some(e) = ent else { return false }
+    if !(e.kind is .File) { return false }
+    let read = r.read_blob_limited(e.oid, MAX_BLOB_BYTES) catch { _ => return false }
+    let bytes = match move read {
+        .Ok { bytes } => bytes,
+        .Oversized { .. } => {
+            b.add_limit("skipped_oversized_context_file:$path")
+            return false
+        },
+    }
+    if b.cumulative_blobs + bytes.len() > MAX_CLUSTER_BLOB_BYTES {
+        b.add_limit("cluster_blob_budget_reached_skipping_1hop_context")
+        return false
+    }
+    b.cumulative_blobs += bytes.len()
+    let starts = line_starts(bytes.view_of())
+    let lines = if starts.len() > 0 { (starts.len() - 1).to_u32() } else { 0u32 }
+    let syms: Set<str> = Set.new()
+    let lang = rgraphd.grammar.lang_of(path)
+    if lang != 0 {
+        let (f, _spans) = w.spanned(lang, bytes.view_of())
+        for k in 0..f.syms.len() {
+            let q = rgraphd.overlay.qualified(f, f.syms[k])
+            let _ = syms.insert(q)
+        }
+    }
+    b.spanned_cache.insert(path.clone(), SpannedFile { bytes: move bytes, starts: move starts, lines: lines, syms: move syms })
+    true
+}
+
+priv fn add_neighbor_context(
+    mut b: Builder, mut r: rgraphd.bare.Repo, head_tree: git.Oid, mut w: rgraphd.parse.Walker,
+    s: rgraphd.snap.Snapshot, target_nid: u32, call_line: u32, kind: str, mut seen_ctx: Set<str>,
+) needs { std.sys.Fs, std.os.Libc, rgraphd.residency.C, rgraphd.ts.C, rgraphd.ts.Mem } {
+    if b.context_count >= MAX_TOTAL_CONTEXT { return }
+    let tn = s.node(target_nid)
+    let other_path = std.text.from_utf8_lossy(s.file_path(tn.file))
+    let qual = std.text.from_utf8_lossy(s.str(tn.qual))
+    let ctx_key = "$kind|$other_path|$qual|${tn.start}"
+    if !seen_ctx.insert(ctx_key) { return }
+    if !load_spanned(mut b, mut r, head_tree, mut w, other_path) { return }
+    let safe_other = b.sanitize_path(other_path)
+    let _ = b.sanitize_and_record(qual, safe_other, std.num.max(1u32, tn.start), "symbol")
+    let .Some(sf) = b.spanned_cache.get_view(other_path) else { return }
+    if sf.lines == 0 { return }
+    let confirmed = sf.syms.contains(qual)
+    let origin = if confirmed { "source" } else { "macro_expanded" }
+    let sl = if confirmed {
+        std.num.min(std.num.max(1u32, tn.start), sf.lines)
+    } else if call_line >= 1 && call_line <= sf.lines {
+        call_line
+    } else {
+        std.num.min(std.num.max(1u32, tn.start), sf.lines)
+    }
+    let el = if confirmed {
+        std.num.min(std.num.max(sl, tn.end), sf.lines)
+    } else {
+        std.num.min(sl + 4, sf.lines)
+    }
+    if el - sl + 1 > MAX_SNIPPET_LINES { el = sl + MAX_SNIPPET_LINES - 1 }
+    let raw_snip = extract_lines(sf.bytes.view_of(), sf.starts.view_of(), sl, el)
+    let clean_snip = b.sanitize_and_record(raw_snip, safe_other, sl, qual)
+    let snip_sha = sha256_hex(std.bytes.of_str(clean_snip))
+    b.evidence.push(EvidenceItem {
+        id: "", kind: kind.clone(), path: safe_other, start_line: sl, end_line: el,
+        origin: origin.clone(), snippet: clean_snip, snippet_sha256: snip_sha,
+    })
+    b.context_count += 1
+}
+
+priv fn render_pack_json(
+    a: PackAsk, reviewed: [str], b: Builder, elapsed_ms: u64,
+) -> std.bytes.Bytes {
+    // Assign deterministic evidence IDs (`ev_0001`, ...) and compute canonical `pack_digest`.
+    let dig_items: Vec<DigestEvidence> = []
+    for i in 0..b.evidence.len() {
+        let ev: view EvidenceItem = b.evidence[i]
+        dig_items.push(DigestEvidence {
+            id: ev.id.clone(), kind: ev.kind.clone(), path: ev.path.clone(),
+            start_line: ev.start_line, end_line: ev.end_line, origin: ev.origin.clone(),
+            snippet_sha256: ev.snippet_sha256.clone(),
+        })
+    }
+    let digest = compute_pack_digest(1, a.repo_id, a.base_oid, a.merge_base_oid, a.head_oid, a.cluster_id, reviewed, dig_items.view_of())
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"status\":\"ok\",\"version\":1,\"repo_id\":")
+    std.json.push_str(mut out, a.repo_id)
+    out.push_str(",\"base_oid\":")
+    std.json.push_str(mut out, a.base_oid)
+    out.push_str(",\"merge_base_oid\":")
+    std.json.push_str(mut out, a.merge_base_oid)
+    out.push_str(",\"head_oid\":")
+    std.json.push_str(mut out, a.head_oid)
+    out.push_str(",\"cluster_id\":")
+    std.json.push_str(mut out, a.cluster_id)
+    out.push_str(",\"pack_digest\":")
+    std.json.push_str(mut out, digest)
+
+    out.push_str(",\"reviewed\":[")
+    for i in 0..reviewed.len {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, reviewed[i])
+    }
+
+    out.push_str("],\"files\":[")
+    for i in 0..b.files.len() {
+        if i > 0 { out.push_byte(',') }
+        let f: view FileMeta = b.files[i]
+        out.push_str("{\"path\":")
+        std.json.push_str(mut out, f.path)
+        out.push_str(",\"kind\":")
+        std.json.push_str(mut out, f.kind)
+        out.push_str(",\"is_binary\":${f.is_binary}")
+        if !f.old_oid.is_empty() {
+            out.push_str(",\"old_oid\":")
+            std.json.push_str(mut out, f.old_oid)
+        }
+        if !f.new_oid.is_empty() {
+            out.push_str(",\"new_oid\":")
+            std.json.push_str(mut out, f.new_oid)
+        }
+        if f.rename_ambiguous {
+            out.push_str(",\"rename_ambiguous\":true,\"old_path\":")
+            std.json.push_str(mut out, f.old_path)
+            out.push_str(",\"new_path\":")
+            std.json.push_str(mut out, f.new_path)
+        }
+        out.push_byte('}')
+    }
+
+    out.push_str("],\"symbols\":[")
+    for i in 0..b.symbols.len() {
+        if i > 0 { out.push_byte(',') }
+        let sym: view SymMeta = b.symbols[i]
+        out.push_str("{\"path\":")
+        std.json.push_str(mut out, sym.path)
+        out.push_str(",\"name\":")
+        std.json.push_str(mut out, sym.name)
+        out.push_str(",\"kind\":")
+        std.json.push_str(mut out, sym.kind)
+        out.push_str(",\"start_line\":${sym.start_line},\"end_line\":${sym.end_line},\"origin\":")
+        std.json.push_str(mut out, sym.origin)
+        out.push_byte('}')
+    }
+
+    out.push_str("],\"evidence\":[")
+    for i in 0..b.evidence.len() {
+        if i > 0 { out.push_byte(',') }
+        let ev: view EvidenceItem = b.evidence[i]
+        out.push_str("{\"id\":")
+        std.json.push_str(mut out, ev.id)
+        out.push_str(",\"kind\":")
+        std.json.push_str(mut out, ev.kind)
+        out.push_str(",\"path\":")
+        std.json.push_str(mut out, ev.path)
+        out.push_str(",\"start_line\":${ev.start_line},\"end_line\":${ev.end_line},\"origin\":")
+        std.json.push_str(mut out, ev.origin)
+        out.push_str(",\"snippet\":")
+        std.json.push_str(mut out, ev.snippet)
+        out.push_str(",\"snippet_sha256\":")
+        std.json.push_str(mut out, ev.snippet_sha256)
+        out.push_byte('}')
+    }
+
+    out.push_str("],\"tool_findings\":[")
+    for i in 0..b.tool_findings.len() {
+        if i > 0 { out.push_byte(',') }
+        let tf: view ToolFinding = b.tool_findings[i]
+        out.push_str("{\"producer\":\"tool\",\"severity\":")
+        std.json.push_str(mut out, tf.severity)
+        out.push_str(",\"rule\":")
+        std.json.push_str(mut out, tf.rule)
+        out.push_str(",\"path\":")
+        std.json.push_str(mut out, tf.path)
+        out.push_str(",\"start_line\":${tf.start_line},\"end_line\":${tf.end_line},\"title\":")
+        std.json.push_str(mut out, tf.title)
+        out.push_str(",\"fingerprint\":")
+        std.json.push_str(mut out, tf.fingerprint)
+        out.push_byte('}')
+    }
+
+    out.push_str("],\"redactions\":[")
+    let reds: Vec<RedactionRec> = []
+    for (_k, rec) in b.redactions.entries() {
+        reds.push(RedactionRec { path: rec.path.clone(), rule: rec.rule.clone(), count: rec.count })
+    }
+    reds.sort_by() { x, y =>
+        let c = std.text.cmp(x.path, y.path)
+        if !(c is .Equal) { c } else { std.text.cmp(x.rule, y.rule) }
+    }
+    for i in 0..reds.len() {
+        if i > 0 { out.push_byte(',') }
+        let r: view RedactionRec = reds[i]
+        out.push_str("{\"path\":")
+        std.json.push_str(mut out, r.path)
+        out.push_str(",\"rule\":")
+        std.json.push_str(mut out, r.rule)
+        out.push_str(",\"count\":${r.count}}")
+    }
+
+    out.push_str("],\"limitations\":[")
+    for i in 0..b.limitations.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, b.limitations[i])
+    }
+    out.push_str("],\"elapsed_ms\":$elapsed_ms}")
+    out
+}
+
+priv fn assign_evidence_ids(mut b: Builder) {
+    for i in 0..b.evidence.len() { b.evidence[i].id = format_ev_id(i + 1) }
+}
+
+/// Executes `POST /v1/review-pack`.
+pub fn handle(
+    store: rgraphd.bare.Store, indexer: rgraphd.bare.IndexQueue, body: [u8],
+    pins: Option<rgraphd.residency.Pins>, require_pins: bool,
+) -> PackReply
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, rgraphd.residency.C, rgraphd.ts.C, rgraphd.ts.Mem }
+    fails { rgraphd.bare.Refused } {
+    let began = std.sys.Clock.now()
+    let a = std.json.decode_bytes<PackAsk>(body) catch { _ => fail refuse("the body isn't what this endpoint takes") }
+    if a.file_subset.len() > MAX_FILE_SUBSET { fail refuse("file_subset exceeds limit") }
+    let byo_cloud = a.byo_cloud ?? false
+    let visit = store.enter_strict(a.repo_id, a.storage_path, pins, require_pins)?
+    defer store.leave(move visit)
+    let r = rgraphd.bare.open(visit)?
+    let head_oid = r.oid(a.head_oid)?
+    let base_oid = r.oid(a.base_oid)?
+    let merge_base_oid = r.oid(a.merge_base_oid)?
+    let head_tree = r.tree(head_oid)?
+    if !rgraphd.bare.is_empty_tree(base_oid) { let _ = r.tree(base_oid)? }
+    let merge_base_tree: Option<git.Oid> = if rgraphd.bare.is_empty_tree(merge_base_oid) { .None } else { .Some(r.tree(merge_base_oid)?) }
+
+    for p in a.file_subset {
+        if !rgraphd.bare.valid_path(p) { fail refuse("invalid relative path") }
+    }
+
+    // Cache-only warm graph lookup for `head_oid`. Cold miss enqueues a deduplicated background build.
+    let cache_key = "${r.id}:${head_oid.to_hex()}"
+    let held_opt = store.read_cached_graph(r, head_oid)
+    let .Some(held) = move held_opt else {
+        if indexer.is_capacity_exceeded(cache_key) {
+            return status_reply(.Ok, "cache_capacity_exceeded", a.repo_id, a.head_oid)
+        }
+        let job = rgraphd.bare.IndexJob {
+            key: cache_key, repo_id: a.repo_id.clone(), storage_path: a.storage_path.clone(),
+            commit_oid: head_oid.to_hex(), pins: pins.clone(), require_pins: require_pins,
+        }
+        match indexer.enqueue(move job) {
+            .CapacityExceeded => return status_reply(.Ok, "cache_capacity_exceeded", a.repo_id, a.head_oid),
+            .Full => return status_reply(.Unavailable, "index_pending", a.repo_id, a.head_oid, ",\"error\":\"index queue busy\""),
+            .Queued | .AlreadyQueued => return status_reply(.Accepted, "index_pending", a.repo_id, a.head_oid),
+        }
+    }
+    defer store.release(move held)
+
+    // Deduplicate and sort `file_subset`.
+    let seen_paths: Set<str> = Set.new()
+    let reviewed: Vec<str> = []
+    for p in a.file_subset {
+        if seen_paths.insert(p.clone()) { reviewed.push(p.clone()) }
+    }
+    reviewed.sort()
+
+    let b = Builder {
+        repo_id: a.repo_id.clone(), files: [], symbols: [], evidence: [], tool_findings: [],
+        seen_fps: Set.new(), redactions: Map.new(), limitations: [], seen_limits: Set.new(),
+        spanned_cache: Map.new(), cumulative_blobs: 0, context_count: 0,
+    }
+    let w = rgraphd.parse.Walker.new()
+    defer w.close()
+
+    // Track deleted/added files for ambiguous rename detection.
+    let deleted_files: Vec<(u64, str, str, str)> = [] // (file_meta_idx, path, basename, sha256)
+    let added_files: Vec<(u64, str, str, str)> = []
+    let seen_ctx: Set<str> = Set.new()
+    let reviewed_safe: Vec<str> = []
+
+    for path in reviewed {
+        let safe_path = b.sanitize_path(path)
+        reviewed_safe.push(safe_path.clone())
+
+        let old_ent: Option<rgraphd.bare.TreeEntryInfo> = if merge_base_tree is .Some(t) { r.tree_entry(t, path)? } else { .None }
+        let new_ent = r.tree_entry(head_tree, path)?
+
+        let is_sym = (new_ent is .Some(ne) && ne.kind is .Symlink)
+            || (new_ent is .None && old_ent is .Some(oe) && oe.kind is .Symlink)
+        let is_git = (new_ent is .Some(ne) && ne.kind is .Gitlink)
+            || (new_ent is .None && old_ent is .Some(oe) && oe.kind is .Gitlink)
+
+        if is_sym {
+            let old_target = ""
+            let new_target = ""
+            let old_hex = ""
+            let new_hex = ""
+            if old_ent is .Some(oe) && oe.kind is .Symlink {
+                old_hex = oe.oid.to_hex()
+                match r.read_blob_limited(oe.oid, MAX_SYMLINK_BYTES)? {
+                    .Ok { bytes } => {
+                        if b.cumulative_blobs + bytes.len() > MAX_CLUSTER_BLOB_BYTES {
+                            return oversized_reply(a.repo_id, a.head_oid, safe_path, "cluster_blob_budget_exceeded", b.cumulative_blobs + bytes.len(), MAX_CLUSTER_BLOB_BYTES)
+                        }
+                        b.cumulative_blobs += bytes.len()
+                        old_target = std.text.from_utf8_lossy(bytes.view_of())
+                    },
+                    .Oversized { size } => return oversized_reply(a.repo_id, a.head_oid, safe_path, "oversized_symlink", size, MAX_SYMLINK_BYTES),
+                }
+            }
+            if new_ent is .Some(ne) && ne.kind is .Symlink {
+                new_hex = ne.oid.to_hex()
+                match r.read_blob_limited(ne.oid, MAX_SYMLINK_BYTES)? {
+                    .Ok { bytes } => {
+                        if b.cumulative_blobs + bytes.len() > MAX_CLUSTER_BLOB_BYTES {
+                            return oversized_reply(a.repo_id, a.head_oid, safe_path, "cluster_blob_budget_exceeded", b.cumulative_blobs + bytes.len(), MAX_CLUSTER_BLOB_BYTES)
+                        }
+                        b.cumulative_blobs += bytes.len()
+                        new_target = std.text.from_utf8_lossy(bytes.view_of())
+                    },
+                    .Oversized { size } => return oversized_reply(a.repo_id, a.head_oid, safe_path, "oversized_symlink", size, MAX_SYMLINK_BYTES),
+                }
+                if is_symlink_traversal(new_target) {
+                    b.add_finding("blocker", "security/symlink-traversal", safe_path, 1, 1, "symlink target escapes repository root via '..' or leading '/'", "symlink")
+                }
+            }
+            let raw_snip = if old_target.is_empty() {
+                "symlink -> $new_target"
+            } else if new_target.is_empty() {
+                "symlink (deleted) <- $old_target"
+            } else {
+                "symlink $old_target -> $new_target"
+            }
+            let clean_snip = b.sanitize_and_record(raw_snip, safe_path, 1, "symlink")
+            b.files.push(FileMeta {
+                path: safe_path.clone(), kind: "symlink", is_binary: false, old_oid: old_hex, new_oid: new_hex,
+                rename_ambiguous: false, old_path: "", new_path: "",
+            })
+            b.evidence.push(EvidenceItem {
+                id: "", kind: "symlink", path: safe_path, start_line: 1, end_line: 1, origin: "source",
+                snippet_sha256: sha256_hex(std.bytes.of_str(clean_snip)), snippet: clean_snip,
+            })
+            continue
+        }
+
+        if is_git {
+            let old_hex = if old_ent is .Some(oe) && oe.kind is .Gitlink { oe.oid.to_hex() } else { "" }
+            let new_hex = if new_ent is .Some(ne) && ne.kind is .Gitlink { ne.oid.to_hex() } else { "" }
+            let snip = "gitlink old_oid=$old_hex new_oid=$new_hex"
+            b.files.push(FileMeta {
+                path: safe_path.clone(), kind: "gitlink", is_binary: false, old_oid: old_hex, new_oid: new_hex,
+                rename_ambiguous: false, old_path: "", new_path: "",
+            })
+            b.evidence.push(EvidenceItem {
+                id: "", kind: "gitlink", path: safe_path, start_line: 1, end_line: 1, origin: "source",
+                snippet_sha256: sha256_hex(std.bytes.of_str(snip)), snippet: snip,
+            })
+            continue
+        }
+
+        // Regular file: pre-inflation bounded reads with 256 KiB per-blob & 1 MiB cumulative cap.
+        let old_bytes: Vec<u8> = []
+        let new_bytes: Vec<u8> = []
+        let old_hex = ""
+        let new_hex = ""
+        let had_old = false
+        let has_new = false
+
+        if old_ent is .Some(oe) && oe.kind is .File {
+            had_old = true
+            old_hex = oe.oid.to_hex()
+            match r.read_blob_limited(oe.oid, MAX_BLOB_BYTES)? {
+                .Ok { bytes } => {
+                    if b.cumulative_blobs + bytes.len() > MAX_CLUSTER_BLOB_BYTES {
+                        return oversized_reply(a.repo_id, a.head_oid, safe_path, "cluster_blob_budget_exceeded", b.cumulative_blobs + bytes.len(), MAX_CLUSTER_BLOB_BYTES)
+                    }
+                    b.cumulative_blobs += bytes.len()
+                    old_bytes = move bytes
+                },
+                .Oversized { size } => return oversized_reply(a.repo_id, a.head_oid, safe_path, "oversized_blob", size, MAX_BLOB_BYTES),
+            }
+        }
+        if new_ent is .Some(ne) && ne.kind is .File {
+            has_new = true
+            new_hex = ne.oid.to_hex()
+            match r.read_blob_limited(ne.oid, MAX_BLOB_BYTES)? {
+                .Ok { bytes } => {
+                    if b.cumulative_blobs + bytes.len() > MAX_CLUSTER_BLOB_BYTES {
+                        return oversized_reply(a.repo_id, a.head_oid, safe_path, "cluster_blob_budget_exceeded", b.cumulative_blobs + bytes.len(), MAX_CLUSTER_BLOB_BYTES)
+                    }
+                    b.cumulative_blobs += bytes.len()
+                    new_bytes = move bytes
+                },
+                .Oversized { size } => return oversized_reply(a.repo_id, a.head_oid, safe_path, "oversized_blob", size, MAX_BLOB_BYTES),
+            }
+        }
+
+        let file_idx = b.files.len()
+        if had_old && !has_new {
+            deleted_files.push((file_idx, safe_path.clone(), basename_of(path), sha256_hex(old_bytes.view_of())))
+        } else if !had_old && has_new {
+            added_files.push((file_idx, safe_path.clone(), basename_of(path), sha256_hex(new_bytes.view_of())))
+        }
+
+        // BYO cloud denylist whole-file redaction.
+        if byo_cloud && is_byo_secret_path(path) {
+            b.record_redaction(safe_path, "byo_cloud/secret-filename-denylist")
+            b.add_limit("byo_cloud_redacted_file:$safe_path")
+            let snip = "[REDACTED_BYO_CLOUD_SECRET_FILE]"
+            b.files.push(FileMeta {
+                path: safe_path.clone(), kind: "file", is_binary: false, old_oid: old_hex, new_oid: new_hex,
+                rename_ambiguous: false, old_path: "", new_path: "",
+            })
+            b.evidence.push(EvidenceItem {
+                id: "", kind: "diff_hunk", path: safe_path, start_line: 1, end_line: 1, origin: "source",
+                snippet_sha256: sha256_hex(std.bytes.of_str(snip)), snippet: snip,
+            })
+            continue
+        }
+
+        let bd = git.diff.diff_blobs(old_bytes.view_of(), new_bytes.view_of(), 3)
+        b.files.push(FileMeta {
+            path: safe_path.clone(), kind: "file", is_binary: bd.is_binary, old_oid: old_hex, new_oid: new_hex,
+            rename_ambiguous: false, old_path: "", new_path: "",
+        })
+        if bd.is_binary { continue }
+
+        let old_starts = line_starts(old_bytes.view_of())
+        let new_starts = line_starts(new_bytes.view_of())
+        let new_lines = if new_starts.len() > 0 { (new_starts.len() - 1).to_u32() } else { 0u32 }
+
+        // Collect 1-based added/modified lines in new_bytes and emit diff_hunk evidence items.
+        let changed_lines: Set<u32> = Set.new()
+        let hunk_ranges: Vec<(u32, u32)> = []
+        for h in bd.hunks {
+            for e in h.edits {
+                if e.op is .Insert {
+                    for k in 0..e.b_len { let _ = changed_lines.insert((e.b_start + k + 1).to_u32()) }
+                }
+            }
+            let sl = if h.b_start == 0 { 1u32 } else { h.b_start.to_u32() }
+            let el = if h.b_count > 0 { (h.b_start + h.b_count - 1).to_u32() } else { sl }
+            if el < sl { el = sl }
+            hunk_ranges.push((sl, el))
+            let raw_hunk = render_hunk(old_bytes.view_of(), old_starts.view_of(), new_bytes.view_of(), new_starts.view_of(), h)
+            let clean_hunk = b.sanitize_and_record(raw_hunk, safe_path, sl, "diff_hunk")
+            b.evidence.push(EvidenceItem {
+                id: "", kind: "diff_hunk", path: safe_path.clone(), start_line: sl, end_line: el,
+                origin: "source", snippet_sha256: sha256_hex(std.bytes.of_str(clean_hunk)), snippet: clean_hunk,
+            })
+        }
+
+        // For supported grammar files, run Walker.spanned, CST rules, and 1-hop graph context.
+        let lang = rgraphd.grammar.lang_of(path)
+        if lang != 0 && has_new && new_bytes.len() > 0 {
+            let (f, _spans) = w.spanned(lang, new_bytes.view_of())
+            let spanned_set: Set<str> = Set.new()
+            let touched_quals: Set<str> = Set.new()
+            for k in 0..f.syms.len() {
+                let y = f.syms[k]
+                let q = rgraphd.overlay.qualified(f, y)
+                let _ = spanned_set.insert(q.clone())
+                if y.flags & rgraphd.facts.MEMBER != 0 { continue }
+                let touches = false
+                for (hsl, hel) in hunk_ranges {
+                    if y.start <= hel && y.end >= hsl {
+                        touches = true
+                        break
+                    }
+                }
+                if touches {
+                    let _ = touched_quals.insert(q.clone())
+                    let clean_name = b.sanitize_and_record(rgraphd.bare.qualified(path, q), safe_path, std.num.max(1u32, y.start), "symbol")
+                    b.symbols.push(SymMeta {
+                        path: safe_path.clone(), name: clean_name, kind: rgraphd.snap.kind_name(y.kind),
+                        start_line: std.num.max(1u32, y.start), end_line: std.num.max(std.num.max(1u32, y.start), y.end),
+                        origin: "source",
+                    })
+                }
+            }
+            // Cache this file's spanned data for potential 1-hop references.
+            b.spanned_cache.insert(path.clone(), SpannedFile {
+                bytes: move new_bytes, starts: move new_starts, lines: new_lines, syms: move spanned_set,
+            })
+
+            // Run CST rules on changed lines.
+            if b.spanned_cache.get_view(path) is .Some(sf_cur) {
+                let hits = rgraphd.rules.check_file(path, lang, sf_cur.bytes.view_of(), changed_lines)
+                for hit in hits {
+                    b.add_finding(hit.severity, hit.rule, safe_path, hit.line, hit.end_line, hit.title, hit.symbol)
+                }
+            }
+
+            // Fetch 1-hop callers/callees from warm snapshot for touched symbols.
+            let fid = held.s.find_file(path)
+            if fid != rgraphd.snap.NONE && !touched_quals.is_empty() {
+                let sf_node = held.s.file(fid)
+                for nid in sf_node.lo..sf_node.hi {
+                    let n = held.s.node(nid)
+                    let nq = std.text.from_utf8_lossy(held.s.str(n.qual))
+                    if !touched_quals.contains(nq) { continue }
+                    // Incoming callers (up to MAX_CONTEXT_PER_DIR).
+                    let (rlo, rhi) = held.s.edge_range(nid, true)
+                    let added_callers: u64 = 0
+                    for ei in rlo..rhi {
+                        if added_callers >= MAX_CONTEXT_PER_DIR || b.context_count >= MAX_TOTAL_CONTEXT { break }
+                        let e = held.s.edge(ei, true)
+                        if e.kind != rgraphd.facts.CALLS && e.kind != rgraphd.facts.REFERENCES { continue }
+                        if held.s.node(e.target).file == fid { continue }
+                        let prev = b.context_count
+                        add_neighbor_context(mut b, mut r, head_tree, mut w, held.s, e.target, e.line, "caller_context", mut seen_ctx)
+                        if b.context_count > prev { added_callers += 1 }
+                    }
+                    // Outgoing callees (up to MAX_CONTEXT_PER_DIR).
+                    let (flo, fhi) = held.s.edge_range(nid, false)
+                    let added_callees: u64 = 0
+                    for ei in flo..fhi {
+                        if added_callees >= MAX_CONTEXT_PER_DIR || b.context_count >= MAX_TOTAL_CONTEXT { break }
+                        let e = held.s.edge(ei, false)
+                        if e.kind != rgraphd.facts.CALLS && e.kind != rgraphd.facts.REFERENCES { continue }
+                        if held.s.node(e.target).file == fid { continue }
+                        let prev = b.context_count
+                        add_neighbor_context(mut b, mut r, head_tree, mut w, held.s, e.target, e.line, "callee_context", mut seen_ctx)
+                        if b.context_count > prev { added_callees += 1 }
+                    }
+                }
+            }
+        }
+    }
+
+    // Ambiguous rename detection across deleted & added files in `file_subset`.
+    for (didx, dpath, dbase, dsha) in deleted_files {
+        for (aidx, apath, abase, asha) in added_files {
+            if dbase == abase || dsha == asha {
+                b.files[didx].rename_ambiguous = true
+                b.files[didx].old_path = dpath.clone()
+                b.files[didx].new_path = apath.clone()
+                b.files[aidx].rename_ambiguous = true
+                b.files[aidx].old_path = dpath.clone()
+                b.files[aidx].new_path = apath.clone()
+                b.add_limit("rename_ambiguous:$dpath->$apath")
+                break
+            }
+        }
+    }
+
+    assign_evidence_ids(mut b)
+    let elapsed_ms = (std.sys.Clock.now() - began) / 1000000
+    let out = render_pack_json(a, reviewed_safe.view_of(), b, elapsed_ms)
+
+    // Enforce <= 256 KiB pack JSON cap: drop 1-hop context first, then trim oversized diff snippets.
+    if out.len() > MAX_PACK_JSON_BYTES {
+        let kept: Vec<EvidenceItem> = []
+        let dropped_ctx = false
+        for ev in move b.evidence {
+            if ev.kind == "caller_context" || ev.kind == "callee_context" {
+                dropped_ctx = true
+            } else {
+                kept.push(move ev)
+            }
+        }
+        b.evidence = move kept
+        if dropped_ctx { b.add_limit("truncated_1hop_context_for_pack_size_cap") }
+        assign_evidence_ids(mut b)
+        out = render_pack_json(a, reviewed_safe.view_of(), b, elapsed_ms)
+    }
+
+    if out.len() > MAX_PACK_JSON_BYTES {
+        // Trim snippets deterministically so JSON fits <= 256 KiB while noting limitation.
+        let cap_per: u64 = std.num.max(256u64, (MAX_PACK_JSON_BYTES / 2) / std.num.max(1u64, b.evidence.len()))
+        for i in 0..b.evidence.len() {
+            if b.evidence[i].snippet.len() > cap_per {
+                let cut = b.evidence[i].snippet.floor_char_boundary(cap_per)
+                let trimmed_snip = "${b.evidence[i].snippet[0..cut]}\n...[truncated]"
+                b.evidence[i].snippet_sha256 = sha256_hex(std.bytes.of_str(trimmed_snip))
+                b.evidence[i].snippet = trimmed_snip
+            }
+        }
+        b.add_limit("truncated_diff_hunks_for_pack_size_cap")
+        out = render_pack_json(a, reviewed_safe.view_of(), b, elapsed_ms)
+    }
+
+    // Final hard safety cap: drop trailing evidence items if hundreds of small items still exceed 256 KiB.
+    while out.len() > MAX_PACK_JSON_BYTES && b.evidence.len() > 0 {
+        let _ = try b.evidence.pop()
+        b.add_limit("truncated_evidence_items_for_pack_size_cap")
+        assign_evidence_ids(mut b)
+        out = render_pack_json(a, reviewed_safe.view_of(), b, elapsed_ms)
+    }
+
+    PackReply { status: .Ok, body: out }
+}

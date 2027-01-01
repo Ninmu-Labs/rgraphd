@@ -55,6 +55,15 @@ pub fn Residency.new(root: str) -> Residency needs { std.sys.Random } fails { st
     }
 }
 
+/// Whether `.repo-residency` exists beside the repositories directory. Fails closed on non-NotFound errors.
+pub fn Residency.has_marks(r: Residency) -> bool needs { std.sys.Fs } {
+    let dir = if r.parent == "/" { "/$MARKS" } else { "${r.parent}/$MARKS" }
+    match try std.sys.Fs.stat(dir) {
+        .Err(e) if e.kind is .NotFound => false,
+        _ => true,
+    }
+}
+
 priv fn conflict(why: str) -> rgraphd.bare.Refused { rgraphd.bare.Refused { why: why.clone(), status: .Conflict } }
 priv fn unavailable(why: str) -> rgraphd.bare.Refused { rgraphd.bare.Refused { why: why.clone(), status: .Unavailable } }
 priv fn invalid(why: str) -> rgraphd.bare.Refused { rgraphd.bare.Refused { why: why.clone() } }
