@@ -147,3 +147,8 @@ test "joining text segments drops dead contents" {
         s.close()
     }
 }
+
+test "a module called build is code, a directory called build isn't" {
+    for p in ["src/build/git.rs", "crates/a/src/target/mod.rs", "src/deps/x.rs"] { assert !rgraphd.index.ignored_path(p) }
+    for p in ["build/git.rs", "target/debug/src/x.rs", "a/deps/src/x.rs", "src/node_modules/x.js", "src/vendor/a.go", "web/dist/a.js"] { assert rgraphd.index.ignored_path(p) }
+}

@@ -92,6 +92,8 @@ pub enum Kind {
     Let
     Call
     MacroCall
+    /// `name: value` where a struct is made.
+    FieldValue
     TypeName
     Visibility
     Param
@@ -176,6 +178,7 @@ priv fn kind_of(lang: u8, name: str) -> Kind {
             "field_declaration" => .Member,
             "enum_variant" => .Variant,
             "scoped_identifier" | "scoped_type_identifier" => .Scoped,
+            "field_initializer" => .FieldValue,
             _ => .Other,
         }
     } else if lang == GO {

@@ -518,9 +518,10 @@ pub fn impact(st: Store, mut r: Repo, base: str, head: str, paths: [str], depth:
         seeds(h.s, path, names, mut pending)
         if there { importing(h.s, path, mut modules) }
     }
-    follow(h.s, pending, modules, depth, mut found)
+    let went = try follow(mut r, h.s, head_tree, pending, modules, depth, mut found)
     // Before the next one, so that never two of them are held.
     let_go(st, move h)
+    went?
     if gone.len() > 0 {
         let b = st.graph(mut r, base_id)?
         let pending: Vec<u32> = []
@@ -529,8 +530,9 @@ pub fn impact(st: Store, mut r: Repo, base: str, head: str, paths: [str], depth:
             seeds(b.s, g.path, g.names, mut pending)
             importing(b.s, g.path, mut modules)
         }
-        follow(b.s, pending, modules, depth, mut found)
+        let went = try follow(mut r, b.s, base_tree ?? head_tree, pending, modules, depth, mut found)
         let_go(st, move b)
+        went?
     }
     let lists = [
         ("changed_symbols", found.changed.items(), false),
@@ -616,13 +618,19 @@ priv fn by_file(lang: u8) -> bool { lang == rgraphd.grammar.TYPESCRIPT || lang =
 priv fn importing(s: rgraphd.snap.Snapshot, path: str, mut out: Vec<u32>) { if by_file(rgraphd.grammar.lang_of(path)) { out.append_cloned(s.importing(path)) } }
 
 /// Collects what depends on the symbols `from`, however indirectly, and on the files `by`, which are
-/// one step away already. Goes at most `depth` steps.
-priv fn follow(s: rgraphd.snap.Snapshot, from: Vec<u32>, by: Vec<u32>, depth: u32, mut found: Found) {
+/// one step away already. Goes at most `depth` steps. `tree` is what the graph was built from.
+priv fn follow(mut r: Repo, s: rgraphd.snap.Snapshot, tree: git.Oid, from: Vec<u32>, by: Vec<u32>, depth: u32, mut found: Found)
+    needs { std.sys.Fs, std.os.Libc, rgraphd.residency.C } fails { Refused } {
     let pending = from.clone()
     let modules: Vec<u32> = []
     // What is one step further.
     let next = by.clone()
     let later: Vec<u32> = []
+    // Files with the names that they import from what was just reached, and all of those so far.
+    let partly: Map<u32, Set<str>> = Map.new()
+    let asked: Set<(u32, u32)> = Set.new()
+    let traits: Set<u32> = Set.new()
+    let owners: Map<(u32, str), Owner> = Map.new()
     let seen: Set<u32> = Set.new()
     let imported: Set<u32> = Set.new()
     let reached: Set<u32> = Set.new()
@@ -652,15 +660,42 @@ priv fn follow(s: rgraphd.snap.Snapshot, from: Vec<u32>, by: Vec<u32>, depth: u3
             }
             // Nobody imports a field, but something else with its name.
             if !by_file(s.file(n.file).lang) && n.kind != rgraphd.facts.FIELD && n.kind != rgraphd.facts.VARIANT {
-                next.append_cloned(s.importers(s.file_path(n.file), s.str(n.name)))
+                for file in s.importers(s.file_path(n.file), s.str(n.name)) {
+                    if !rgraphd.uses.knows(s.file(file).lang) {
+                        next.push(file)
+                    } else if !imported.contains(file) && asked.insert((file, n.name)) {
+                        let names = partly.remove(file) ?? Set.new()
+                        let _ = names.insert(std.text.from_utf8_lossy(s.str(n.name)))
+                        // Who imports a trait can call its methods without naming it.
+                        if n.kind == rgraphd.facts.TRAIT {
+                            methods(s, id, mut names)
+                            let _ = traits.insert(file)
+                        }
+                        partly.insert(file, names)
+                    }
+                }
             }
-            let (lo, hi) = s.edge_range(id, true)
-            for i in lo..hi {
-                let e = s.edge(i, true)
-                if e.kind == rgraphd.facts.CALLS || e.kind == rgraphd.facts.REFERENCES || e.kind == rgraphd.facts.IMPORTS { later.push(e.target) }
-            }
+            if n.kind == rgraphd.facts.METHOD { maybe(s, id, mut owners, mut later) }
+            callers(s, id, mut later)
         }
         modules.clear()
+        for (file, names) in partly.entries() {
+            // The file counts even if nothing in it uses the name: it has to compile.
+            if reached.insert(file) {
+                let path = std.text.from_utf8_lossy(s.file_path(file))
+                if steps == depth {
+                    found.more = true
+                    break
+                }
+                reach(mut found.files, path, steps + 1)
+                if has_tests(s, file) { let _ = found.tests.insert(path) }
+            }
+            let some = users(mut r, s, tree, file, names)?
+            // A trait that nothing here seems to use may still be what brings in a method.
+            if some is .Some(ids) && (ids.len() > 0 || !traits.contains(file)) { later.append_cloned(ids) } else { next.push(file) }
+        }
+        partly.clear()
+        traits.clear()
         for file in next { if !imported.contains(file) { modules.push(file) } }
         for id in later { if !seen.contains(id) { pending.push(id) } }
         next.clear()
@@ -672,6 +707,127 @@ priv fn follow(s: rgraphd.snap.Snapshot, from: Vec<u32>, by: Vec<u32>, depth: u3
         }
         steps += 1
     }
+}
+
+/// The types called `qual` that code in `file` can mean: in the file itself, or else the nearest.
+priv fn types(s: rgraphd.snap.Snapshot, file: u32, qual: [u8]) -> Vec<u32> {
+    let at = rgraphd.text.rfind_colons(qual, rgraphd.text.R { lo: 0, hi: qual.len })
+    let own = s.file_path(file)
+    let out: Vec<u32> = []
+    let most: u64 = 0
+    for id in s.called(if at < qual.len { qual[at + 2..qual.len] } else { qual }) {
+        let n = s.node(id)
+        if !listed(n.flags) || n.kind < rgraphd.facts.STRUCT || n.kind > rgraphd.facts.TYPE_ALIAS || n.kind == rgraphd.facts.MODULE { continue }
+        if s.file(n.file).lang != s.file(file).lang { continue }
+        let path = s.file_path(n.file)
+        // How many directories they share, and all of it for the same file.
+        let near: u64 = 1
+        let k: u64 = 0
+        while k < own.len && k < path.len && own[k] == path[k] {
+            if own[k] == '/' { near += 1 }
+            k += 1
+        }
+        if n.file == file { near = own.len + 2 }
+        if near > most { out.clear() }
+        if near >= most { out.push(id) }
+        most = std.num.max(most, near)
+    }
+    out
+}
+
+/// Adds those who use a symbol, as far as that could be linked.
+priv fn callers(s: rgraphd.snap.Snapshot, id: u32, mut out: Vec<u32>) {
+    let (lo, hi) = s.edge_range(id, true)
+    for i in lo..hi {
+        let e = s.edge(i, true)
+        if e.kind == rgraphd.facts.CALLS || e.kind == rgraphd.facts.REFERENCES || e.kind == rgraphd.facts.IMPORTS { out.push(e.target) }
+    }
+}
+
+/// What `maybe` needs to know about a type: the files that use it or one of its traits, the
+/// directory of the modules below it, and the traits.
+priv struct Owner { priv files: Set<u32>, priv below: Vec<u8>, priv traits: Vec<u32> }
+
+/// Adds those who may call a method without an edge that says so: through a trait of its type, or
+/// on a value of which the type isn't known, in a file that uses the type.
+priv fn maybe(s: rgraphd.snap.Snapshot, id: u32, mut owners: Map<(u32, str), Owner>, mut out: Vec<u32>) {
+    let n = s.node(id)
+    let qual = s.str(n.qual)
+    let cut = rgraphd.text.rfind_colons(qual, rgraphd.text.R { lo: 0, hi: qual.len })
+    let key = (n.file, std.text.from_utf8_lossy(qual[0..cut]))
+    if !owners.contains(key) { owners.insert(key.clone(), owner(s, n.file, qual[0..cut])) }
+    let .Some(o) = owners.get_view(key) else { return }
+    for t in o.traits {
+        let y = s.node(t)
+        let f = s.file(y.file)
+        for k in f.lo..f.hi {
+            let m = s.node(k)
+            if k != id && m.name == n.name && m.kind == rgraphd.facts.METHOD && m.start >= y.start && m.end <= y.end { callers(s, k, mut out) }
+        }
+    }
+    for (from, _line) in s.loose(n.name) {
+        let file = s.node(from).file
+        if o.files.contains(file) || (o.below.len() > 0 && std.bytes.starts_with(s.file_path(file), o.below)) { out.push(from) }
+    }
+}
+
+priv fn owner(s: rgraphd.snap.Snapshot, file: u32, qual: [u8]) -> Owner {
+    let o = Owner { files: Set.new(), below: [], traits: [] }
+    let _ = o.files.insert(file)
+    let all = types(s, file, qual)
+    for t in all {
+        let (lo, hi) = s.edge_range(t, false)
+        for i in lo..hi {
+            let e = s.edge(i, false)
+            if e.kind == rgraphd.facts.IMPLEMENTS && !o.traits.contains(e.target) { o.traits.push(e.target) }
+        }
+    }
+    // `a/mod.rs` and `a.rs` have their modules in `a/`, which see what is in them without importing it.
+    if all.len() > 0 && s.file(file).lang == rgraphd.grammar.RUST {
+        let path = s.file_path(s.node(all[0]).file)
+        let own = if std.bytes.ends_with(path, b"/mod.rs") { 7 } else { 3 }
+        o.below.push_bytes(path[0..path.len - std.num.min(own, path.len)])
+        o.below.push('/')
+    }
+    all.append_cloned(o.traits)
+    for t in all {
+        let y = s.node(t)
+        let _ = o.files.insert(y.file)
+        for file in s.importers(s.file_path(y.file), s.str(y.name)) { let _ = o.files.insert(file) }
+        let (lo, hi) = s.edge_range(t, true)
+        for i in lo..hi { let _ = o.files.insert(s.node(s.edge(i, true).target).file) }
+    }
+    o
+}
+
+priv fn has_tests(s: rgraphd.snap.Snapshot, file: u32) -> bool {
+    let f = s.file(file)
+    for id in f.lo..f.hi { if s.node(id).flags & rgraphd.facts.IS_TEST != 0 { return true } }
+    false
+}
+
+/// Adds the names of what is in the symbol `id`.
+priv fn methods(s: rgraphd.snap.Snapshot, id: u32, mut names: Set<str>) {
+    let whole = s.node(id)
+    let f = s.file(whole.file)
+    for k in f.lo..f.hi {
+        let n = s.node(k)
+        if k != id && n.start >= whole.start && n.end <= whole.end && n.kind != rgraphd.facts.MODULE { let _ = names.insert(std.text.from_utf8_lossy(s.str(n.name))) }
+    }
+}
+
+/// The symbols of a file that use one of the names it imports; `.None` when it could be all.
+priv fn users(mut r: Repo, s: rgraphd.snap.Snapshot, tree: git.Oid, file: u32, names: Set<str>) -> Option<Vec<u32>>
+    needs { std.sys.Fs, std.os.Libc, rgraphd.residency.C } fails { Refused } {
+    let .Some(src) = r.blob(tree, std.text.from_utf8_lossy(s.file_path(file)))? else { return .None }
+    let f = s.file(file)
+    let items: Vec<rgraphd.uses.Item> = []
+    for id in f.lo..f.hi {
+        let n = s.node(id)
+        items.push(rgraphd.uses.Item { qual: std.text.from_utf8_lossy(s.str(n.qual)), start: n.start, end: n.end, kind: n.kind })
+    }
+    let .Some(some) = rgraphd.uses.users(src, f.lang, items, names) else { return .None }
+    .Some([f.lo + k for k in some])
 }
 
 /// What to run for the affected files: the packages of Rust files, and test files that are in none.
