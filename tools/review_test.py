@@ -942,6 +942,66 @@ def test_kizuna_clean_commits_and_latency():
             srv_tiny.stop()
 
 
+def test_bg_fg_lock_order_no_deadlock():
+    """Regression test: racing cold /v1/review-pack against /v1/index-ref with --max-concurrent-indexes 1 must never deadlock."""
+    d = TOP + "/bg-fg-race"
+    work, repos = d + "/work", d + "/repos"
+    os.makedirs(work)
+    os.makedirs(repos)
+    git(work, "init", "-q")
+    write(work, {"src/lib.rs": "pub fn v0() -> i32 { 0 }\n"})
+    git(work, "add", "-A")
+    git(work, "commit", "-qm", "init")
+    commits = [git(work, "rev-parse", "HEAD")]
+    for i in range(1, 90):
+        write(work, {"src/lib.rs": f"pub fn v{i}() -> i32 {{ {i} }}\n"})
+        git(work, "add", "-A")
+        git(work, "commit", "-qm", f"c{i}")
+        commits.append(git(work, "rev-parse", "HEAD"))
+    git(work, "clone", "-q", "--bare", ".", repos + "/race.git")
+
+    srv = Server(d, repos, "--max-concurrent-indexes", "1", "--threads", "4")
+    try:
+        hung = False
+        for i in range(1, len(commits)):
+            base_oid = commits[i - 1]
+            head_oid = commits[i]
+            res = {}
+
+            def bg_call():
+                res["pack"] = srv.post("/v1/review-pack", {
+                    "repo_id": "race",
+                    "storage_path": "race.git",
+                    "base_oid": base_oid,
+                    "merge_base_oid": base_oid,
+                    "head_oid": head_oid,
+                    "cluster_id": "c01",
+                    "file_subset": ["src/lib.rs"],
+                })
+
+            def fg_call():
+                res["idx"] = srv.post("/v1/index-ref", {
+                    "repo_id": "race",
+                    "storage_path": "race.git",
+                    "commit_oid": head_oid,
+                })
+
+            t1 = threading.Thread(target=bg_call)
+            t2 = threading.Thread(target=fg_call)
+            t1.start()
+            t2.start()
+            t1.join(timeout=10)
+            t2.join(timeout=10)
+            if t1.is_alive() or t2.is_alive() or res.get("idx", (0, None))[0] != 200:
+                hung = True
+                check(f"bg/fg builds=1 race round {i} completed without deadlock", False, res)
+                break
+        if not hung:
+            check("bg/fg builds=1 race (89 cold rounds) completed with zero deadlocks", True)
+    finally:
+        srv.stop()
+
+
 def main():
     try:
         test_cold_index_and_pack_and_ground()
@@ -950,6 +1010,7 @@ def main():
         test_symlinks_and_gitlinks()
         test_residency_strict_pins()
         test_review_semaphore_priority()
+        test_bg_fg_lock_order_no_deadlock()
         test_kizuna_clean_commits_and_latency()
     finally:
         shutil.rmtree(TOP, ignore_errors=True)

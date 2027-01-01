@@ -346,22 +346,27 @@ pub enum BuildBgResult {
     Failed { why: str }
 }
 
-/// Waits until no foreground `/v1/impact` builds are active AND acquires 1 build permit from `st.builds`,
-/// BEFORE the background worker acquires any residency pin. Returns `false` if the queue was closed.
-priv fn Store.wait_for_bg_build_slot(st: Store, q: IndexQueue) -> bool needs { std.sys.Clock } {
+/// Waits until no foreground `/v1/impact` builds are active AND acquires BOTH `st.turns[turn]`
+/// and `st.builds` in the exact same lock order (`turns[turn] -> builds`) as foreground builds,
+/// using non-blocking `try_acquire` BEFORE the background worker acquires any residency pin.
+/// Returns `false` if the queue was closed.
+priv fn Store.wait_for_bg_build_slot(st: Store, q: IndexQueue, turn: u64) -> bool needs { std.sys.Clock } {
     while true {
         if q.is_closed() { return false }
-        if st.fg_builds.load(.SeqCst) == 0 && st.builds.try_acquire(1) {
-            // Double-check foreground demand after acquiring so foreground builds always win.
-            if st.fg_builds.load(.SeqCst) == 0 { return true }
-            st.builds.release(1)
+        if st.fg_builds.load(.SeqCst) == 0 && st.turns[turn].try_acquire(1) {
+            if st.fg_builds.load(.SeqCst) == 0 && st.builds.try_acquire(1) {
+                if st.fg_builds.load(.SeqCst) == 0 { return true }
+                st.builds.release(1)
+            }
+            st.turns[turn].release(1)
         }
         std.sys.Clock.sleep(std.time.millis(10))
     }
     false
 }
 
-/// Builds a commit graph in the background while the caller ALREADY holds 1 `st.builds` permit.
+/// Builds a commit graph in the background while the caller ALREADY holds BOTH `st.turns[turn]`
+/// and `st.builds` permits (acquired in `turns -> builds` order before pinning).
 priv fn Store.build_background_held(st: Store, mut r: Repo, commit: git.Oid) -> BuildBgResult
     needs { std.sys.Fs, std.tasks.Tasks, std.os.Libc, rgraphd.residency.C, rgraphd.ts.C, rgraphd.ts.Mem } {
     let path = "${st.disk.with { mut d => d.root.clone() }}/${r.id}/${commit.to_hex()}.csr"
@@ -370,22 +375,15 @@ priv fn Store.build_background_held(st: Store, mut r: Repo, commit: git.Oid) -> 
         return .AlreadyCached
     }
     let tree = r.tree(commit) catch { e => return .Failed { why: e.why } }
-    let turn = std.hash.wyhash(std.bytes.of_str(r.id), 0) % TURNS
-    st.turns[turn].with_permit(1) {
-        if st.read(path, r.id) is .Some(h) {
-            st.release(move h)
-            return .AlreadyCached
-        }
-        let done = try st.build_inner(mut r, commit, tree, path)
-        rgraphd.ts.Mem.trim()
-        match done {
-            .Ok(.Pinned { id }) => {
-                st.disk.with { mut d => d.unpin(id) }
-                .Built
-            },
-            .Ok(.CapacityExceeded) => .CapacityExceeded,
-            .Err(e) => .Failed { why: e.why.clone() },
-        }
+    let done = try st.build_inner(mut r, commit, tree, path)
+    rgraphd.ts.Mem.trim()
+    match done {
+        .Ok(.Pinned { id }) => {
+            st.disk.with { mut d => d.unpin(id) }
+            .Built
+        },
+        .Ok(.CapacityExceeded) => .CapacityExceeded,
+        .Err(e) => .Failed { why: e.why.clone() },
     }
 }
 
@@ -395,6 +393,8 @@ priv fn Store.graph(st: Store, mut r: Repo, commit: git.Oid) -> Held
     let tree = r.tree(commit)?
     let path = "${st.disk.with { mut d => d.root.clone() }}/${r.id}/${commit.to_hex()}.csr"
     let turn = std.hash.wyhash(std.bytes.of_str(r.id), 0) % TURNS
+    let _ = st.fg_builds.fetch_add(1, .SeqCst)
+    defer { let _ = st.fg_builds.fetch_sub(1, .SeqCst) }
     let got = st.turns[turn].with_permit(1) { try st.graph_now(mut r, commit, tree, path) }
     move got?
 }
@@ -402,9 +402,7 @@ priv fn Store.graph(st: Store, mut r: Repo, commit: git.Oid) -> Held
 priv fn Store.graph_now(st: Store, mut r: Repo, commit: git.Oid, tree: git.Oid, path: str) -> Held
     needs { std.sys.Fs, std.tasks.Tasks, std.os.Libc, rgraphd.residency.C, rgraphd.ts.C, rgraphd.ts.Mem } fails { Refused } {
     if st.read(path, r.id) is .Some(h) { return move h }
-    let _ = st.fg_builds.fetch_add(1, .SeqCst)
     let done = st.builds.with_permit(1) { try st.build_inner(mut r, commit, tree, path) }
-    let _ = st.fg_builds.fetch_sub(1, .SeqCst)
     rgraphd.ts.Mem.trim()
     let pin = match done? {
         .Pinned { id } => id,
@@ -1095,7 +1093,13 @@ pub fn run_indexer(store: Store, q: IndexQueue)
 
 priv fn run_bg_job(store: Store, q: IndexQueue, job: IndexJob) -> bool
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc, rgraphd.residency.C, rgraphd.ts.C, rgraphd.ts.Mem } {
-    if !store.wait_for_bg_build_slot(q) { return false }
+    let cname = cache_name(job.repo_id, job.pins) catch { e => {
+        std.sys.Stdio.write_err_bytes("serve-bare bg-index ${job.key}: ${e.why}\n") catch { _ => () }
+        return false
+    } }
+    let turn = std.hash.wyhash(std.bytes.of_str(cname), 0) % TURNS
+    if !store.wait_for_bg_build_slot(q, turn) { return false }
+    defer store.turns[turn].release(1)
     defer store.builds.release(1)
     let visit = store.enter_strict(job.repo_id, job.storage_path, job.pins, job.require_pins) catch { e => {
         std.sys.Stdio.write_err_bytes("serve-bare bg-index ${job.key}: ${e.why}\n") catch { _ => () }
