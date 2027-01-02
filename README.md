@@ -11,6 +11,8 @@ JavaScript, Python, Elixir and [Blood](https://blood-lang.org/), and searches al
   and shows edits within 2 seconds, also in code that doesn't compile.
 - **Answers are right.** Checked against compilers, it finds 89% to 99% of call sites, and 97% to
   100% of the callers it names do call the function.
+- **It helps to review code.** An [HTTP server](#http-server) says what a change affects, and prepares
+  pull requests for a reviewer, human or model. It calls no model itself.
 
 It is written in Blood. The earlier version in Rust is on the
 [`rust` branch](https://github.com/Ninmu-Labs/rgraphd/tree/rust); see
@@ -54,7 +56,7 @@ docker run --read-only -p 4200:4200 -v /srv/git:/repos:ro -v rgraphd-cache:/cach
 
 It runs as user 10001, who has to be able to read the repositories and the token. Without Docker, see
 `rgraphd serve-bare --help`. Requests carry `Authorization: Bearer TOKEN` and a JSON body of at most
-1 MiB (32 MiB for uploads):
+1 MiB (32 MiB for uploads, 4 MiB for `review-ground`):
 
 | | Body | Answer |
 |---|---|---|
@@ -64,6 +66,9 @@ It runs as user 10001, who has to be able to read the repositories and the token
 | `POST /v1/impact` | `repo_id`, `storage_path`, `base_oid`, `head_oid`, `changed_files` | `changed_symbols`, `impacted_symbols`, `affected_files`, `affected_targets`, `truncated`, `totals` |
 | `POST /v1/hunk-symbols` | `repo_id`, `storage_path`, `commit_oid`, `file_path`, `hunks` | `mappings`: for each hunk its `symbols` and `ast_hunk_sha256`, which stays the same when the code only moves |
 | `POST /v1/ingest-scip` | `repo_id`, `commit_oid`, `scip_base64` | `documents`, `symbols`; the index is checked and kept, and not used in answers yet |
+| `POST /v1/review-plan` | `repo_id`, `storage_path`, `base_oid`, `merge_base_oid`, `head_oid`, `changed_files`, `changed_digest` | `status`, `plan_digest`, `total_changed_files`, `clusters`; see [below](#reviews) |
+| `POST /v1/review-pack` | `repo_id`, `storage_path`, `base_oid`, `merge_base_oid`, `head_oid`, `cluster_id`, `file_subset`, and `byo_cloud` if wanted | `status`, `pack_digest`, `files`, `symbols`, `evidence`, `tool_findings`, `redactions`, `limitations` |
+| `POST /v1/review-ground` | `pack`, `candidates` | `status`, `grounded_findings`, `dropped_count`, `drop_reasons` |
 
 `storage_path` is relative to the directory of repositories and can't leave it. Commit ids are whole,
 SHA-1 or SHA-256; the empty tree works as a base.
@@ -79,16 +84,17 @@ doesn't tell who uses it, and in other languages, all of them count. Checked aga
 changes of single symbols in two private repositories: 99.5% or more of what depends on them is found,
 in lists that are about a fifteenth as long as with whole files.
 
-Errors are `{"error": …}`; the server's log says more:
+Errors are `{"error": …}`; the server's log says more. Besides 200 there are:
 
 | Status | |
 |---|---|
+| 202 | `review-pack` only: the graph isn't built yet and is being built now; ask again |
 | 400 | the request is wrong, or asks for something that isn't there |
 | 401 | no token, or the wrong one |
 | 404 | no such endpoint |
 | 409 | the repository isn't in the state that the request needs: ask for the state again. Also for one with links, other mounts or alternates in it |
 | 413 | the body is too long |
-| 503 | not now: `--threads` requests are at work and as many wait, or a repository is being moved |
+| 503 | not now: `--threads` requests are at work and as many wait, a repository is being moved, or another `review-plan` or `review-pack` is at work |
 
 Requests at work never keep `GET` waiting, as it has threads of its own.
 
@@ -97,6 +103,27 @@ answer is 409, for every repository and also without the locks below: its object
 that is being moved, and no lock of its own says so. The answer is 409 too when `objects`, or something in it that
 is read, is a link or on another mount; 400 if that only turns up while Git reads. The repository's directory is
 opened once for each request, and everything is read from there, even if its path leads elsewhere meanwhile.
+
+### Reviews
+
+Three steps prepare a pull request for a reviewer and check what comes back. The server calls no model and
+posts nothing; that is for whoever asks.
+
+1. `review-plan` splits the changed files into groups by package, directory and links between them: at most 16
+   groups of up to 32 files. With more than 2,000 files or 16 groups, `status` is `over_review_cap`.
+2. `review-pack` collects what a reviewer needs for one group: the changed lines, callers and callees around
+   them, and findings that need no judgement. Those are `unsafe` without a `// SAFETY:` comment, shell commands,
+   SQL put together from strings, and `allow_ffi: true` in a Blood package, each only on changed lines and not in
+   tests; also secrets and characters that reverse the direction of text. Secrets that it recognizes are
+   replaced before anything leaves the server, and such characters are made visible. With `byo_cloud`, files
+   whose names suggest secrets are named without their contents. Files over 256 KiB, and groups over 1 MiB,
+   are refused before they are unpacked; `limitations` says what is missing from the context.
+3. `review-ground` takes the pack and the findings of a model. It keeps those that cite evidence which is in the
+   pack, and drops duplicates and any that contain a secret. If it has to reject all of them, or the pack was
+   changed, `status` is `review_incomplete`. It reads no repository.
+
+One `review-plan` or `review-pack` runs at a time, so that reviews don't hold up `impact`. With
+`--require-residency-pins`, or when there is a `.repo-residency` directory, both need the four fields described next.
 
 ### Repositories that move
 
@@ -176,6 +203,9 @@ What to keep in mind:
 - Python, JavaScript, Elixir and Blood are not measured, only tested.
 - Rust calls on values whose type only the compiler can tell are left out rather than guessed. They
   show up as `possible_callers` where the name fits.
+
+The speed and accuracy figures were measured in December 2026, before the latest changes to how links are found,
+and have not been measured again in full since.
 
 ## What answers say
 
@@ -264,9 +294,10 @@ names.
 blood check . && blood test .                 # types, ownership and effects; then all tests
 python3 tools/hostile.py build/rgraphd        # tries to break a daemon, in about 20 seconds
 python3 tools/serve.py build/rgraphd          # the same for the HTTP server, in about two minutes
+python3 tools/review_test.py build/rgraphd    # reviews, in about 20 seconds
 ```
 
-`tools/ci.sh` does all of this from nothing, as CI does for each change. It needs `curl`, Git, Python 3
+`tools/ci.sh` does all of this but the last from nothing, as CI does for each change. It needs `curl`, Git, Python 3
 and a C library to link with (`build-essential`), and fetches Blood and, if there is none, clang.
 
 `blood check` already rules out a lot: every use of files, sockets, clocks and C code is in the type
@@ -291,7 +322,8 @@ of the function that does it, and files, mappings and connections have to be clo
 
 `tools/hostile.py` works on a running daemon: deeply nested code, absurd arguments, endless files,
 damaged stores, several writers, odd repositories, too many clients. `tools/serve.py` checks the HTTP
-server's answers with both of Git's hash formats, and does similar things to it; it also plays Kizuna's part with the locks. `tools/callers.py` measures
+server's answers with both of Git's hash formats, and does similar things to it; it also plays Kizuna's part with the locks. `tools/review_test.py` checks
+reviews; its last test needs a checkout of Kizuna at a fixed path and fails without one. `tools/callers.py` measures
 callers against a compiler's index, as above. `tools/parity.py RUST_DIR BLOOD_DIR` asks both versions
 the same questions and reports any field that only the Rust version's answers have; its last run made
 3,969 calls and found none.
@@ -311,5 +343,7 @@ the same questions and reports any field that only the Rust version's answers ha
 | `src/files` | reading files without hanging on them |
 | `src/daemon`, `client`, `mcp`, `main` | the service and the command line |
 | `src/serve`, `http`, `bare`, `disk`, `scip`, `residency` | the HTTP server: connections, requests, answers, its files, uploads, locks |
+| `src/uses` | which symbols of a file use what it imports, for `impact` |
+| `src/review_plan`, `review_pack`, `review_ground`, `rules` | reviews: groups, packs, checking findings, and the fixed rules |
 | `c/` | memory loads for `src/ts`, a few system calls for `src/residency`, and tree-sitter's build |
 | `vendor-blood/` | the Blood grammar |
