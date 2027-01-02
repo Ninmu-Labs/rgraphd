@@ -205,7 +205,7 @@ What to keep in mind:
   show up as `possible_callers` where the name fits.
 
 The speed and accuracy figures were measured in December 2026, before the latest changes to how links are found,
-and have not been measured again since.
+and have not been measured again in full since.
 
 ## What answers say
 
